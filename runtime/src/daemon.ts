@@ -102,6 +102,7 @@ export async function startDaemon(config: RuntimeConfig) {
       options: { compactSoftRatio: config.compactSoftRatio, heartbeatMs: config.heartbeatMs },
       model: config.llm.model,
       onUsage: (model, usage) => tokenCost.record(model, usage),
+      situation: () => engine.situationText(),
     });
     brainGeneration = generation;
     log("system_prompt_fingerprint", { generation, chars: session.systemPrompt.length, sha256: new Bun.CryptoHasher("sha256").update(session.systemPrompt).digest("hex") });

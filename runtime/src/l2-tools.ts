@@ -23,14 +23,15 @@ export interface ToolDeps {
   chatAllowed?: () => boolean;
 }
 
+/**
+ * The game tools. In a persistent single-player world the body is driven by one thing only — `submit_plan` — so the old
+ * whole-task macros (scavenge, shelter, unload, bandage-run, read) are gone from the list; their place is the plan, built
+ * out of player-level actions. The rest are read-only look-ups, owner-facing reports and strategy edits.
+ */
 export const GAME_TOOL_NAMES = [
+  "submit_plan",
+  "inspect_surroundings",
   "get_world_snapshot",
-  "start_scavenge",
-  "start_neighborhood_scavenge",
-  "start_unload",
-  "go_shelter",
-  "maintain_needs",
-  "read_book",
   "say_chat",
   "play_emote",
   "update_wishlist",
@@ -40,6 +41,89 @@ export const GAME_TOOL_NAMES = [
 ] as const;
 
 const text = (value: unknown) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }], details: {} });
+
+const numberish = Type.Union([Type.Number(), Type.String()]);
+const boolish = Type.Union([Type.Boolean(), Type.String()]);
+
+const ACTION_GRAMMAR = [
+  "动作类型与必填字段（其它字段一律不写）：",
+  "move_to{x,y,z?,run?,sneak?,arrivalRadius?} 走到格子坐标；",
+  "flee{distance?,run?} 背向附近僵尸拉开距离，默认 6 米、跑；",
+  "door{key,op,preferSide?} op 只能是 open/close/lock/unlock/curtain_close/curtain_open；preferSide 用 inside 表示从屋里这侧操作；",
+  "climb_window{key} 翻一扇可翻的窗；",
+  "fight_nearest{maxSwings?,targetId?} 打最近的僵尸，默认最多 6 下；",
+  "loot_nearby{containerKey?,take?,maxItems?} 翻箱子或地上那堆，take 是物品编号数组；",
+  "store_loot{containerKey?} 把身上不用的东西放进箱子；",
+  "equip_weapon{itemId?} 拿武器（不填=身上最好的近战）；",
+  "wear_clothing{itemId?} 穿衣物或背包（不填=身上第一件能穿的）；",
+  "maintain_needs{eat?,drink?,bandage?} 吃喝包扎，不填=按体征判断；",
+  "sleep{bedKey?} 上床睡觉；watch_tv{tvKey?} 开电视；wait{seconds?,sit?} 原地等，sit=坐下。",
+].join("\n");
+
+/** The description the model reads for `submit_plan`; the benchmark sends the same text. */
+export const SUBMIT_PLAN_DESCRIPTION = [
+  "把你这一轮的决定整张交上去：1 到 6 步、按顺序执行的一张图。",
+  "每一步是一个玩家级动作（走路/开门/翻窗/打/翻箱/穿衣/吃喝/睡觉/看电视/等），可以给某一步挂分支：遇到什么情况就跳到后面的哪一步，或者 ask_l2:<空档动作> 交回给你、身体同时先做着应急动作。",
+  "只能往后跳（不能指自己或更早的步骤）；不写的分支自动补：正常做完走下一步，突发默认交给 ask_l2。",
+  "只能引用现场清单里给出的门窗 key、容器 key、物品编号；编出来的 key 会被当场拒绝并列出可用的。",
+  ACTION_GRAMMAR,
+].join("\n");
+
+/** The exact schema the model sees for `submit_plan`; the benchmark sends this same object verbatim. */
+export const SUBMIT_PLAN_PARAMETERS = Type.Object({
+  title: Type.String({ description: "这张图要做什么，一句中文，最多 12 个字（会显示在直播画面上）" }),
+  reason: Type.Optional(Type.String({ description: "为什么现在做这件事，一句中文（会显示在直播画面上）" })),
+  default_while_thinking: Type.Optional(
+    Type.String({
+      description: "所有没写明的突发情况先照这个做，然后等你的新图：kite_away 背向拉开 / kite_sprint 快步脱离 / shove_or_fight 迎战推击 / close_nearest_door 顺手关门 / climb_escape_window 翻逃生窗 / hold_and_finish 先做完手头的事 / stand_still 原地警戒。默认 kite_away",
+    }),
+  ),
+  nodes: Type.Array(
+    Type.Object({
+      id: Type.Optional(Type.String({ description: "这一步的 id，例如 n1；不写会自动按顺序补" })),
+      label: Type.Optional(Type.String({ description: "这一步在干什么，纯中文短句，最多 12 个字" })),
+      action: Type.Object(
+        {
+          type: Type.String({
+            description:
+              "动作类型：move_to / flee / door / climb_window / fight_nearest / loot_nearby / store_loot / equip_weapon / wear_clothing / maintain_needs / sleep / watch_tv / wait",
+          }),
+          x: Type.Optional(numberish),
+          y: Type.Optional(numberish),
+          z: Type.Optional(numberish),
+          run: Type.Optional(boolish),
+          sneak: Type.Optional(boolish),
+          arrivalRadius: Type.Optional(numberish),
+          key: Type.Optional(Type.String({ description: "门窗 key，直接用现场清单里给出的那串" })),
+          op: Type.Optional(Type.String({ description: "open / close / lock / unlock / curtain_close / curtain_open" })),
+          preferSide: Type.Optional(Type.String({ description: "inside 或 any" })),
+          distance: Type.Optional(numberish),
+          maxSwings: Type.Optional(numberish),
+          targetId: Type.Optional(numberish),
+          containerKey: Type.Optional(Type.String({ description: "容器 key，直接用现场清单里给出的那串" })),
+          take: Type.Optional(Type.Array(Type.Union([Type.Number(), Type.String()]), { description: "要拿的物品编号" })),
+          maxItems: Type.Optional(numberish),
+          itemId: Type.Optional(numberish),
+          eat: Type.Optional(boolish),
+          drink: Type.Optional(boolish),
+          bandage: Type.Optional(boolish),
+          bedKey: Type.Optional(Type.String()),
+          tvKey: Type.Optional(Type.String()),
+          seconds: Type.Optional(numberish),
+          sit: Type.Optional(boolish),
+        },
+        { description: ACTION_GRAMMAR },
+      ),
+      on: Type.Optional(
+        Type.Record(Type.String(), Type.String(), {
+          description:
+            "这一步遇到情况时去哪：键是 ok / blocked / zombie_1 / zombie_2plus / zombie_unaware / spotted / bleeding / low_endurance；值是后面某一步的 id（不能是这一步自己，也不能指前面的步骤），或 ask_l2:<空档动作>。空档动作只有 kite_away / kite_sprint / shove_or_fight / close_nearest_door / climb_escape_window / hold_and_finish / stand_still 这几个词。不要指向这一步自己（例如打架那一步写 spotted: “n1”）、也不要指前面的步骤，那会被拒绝；后面的步骤想回到前面做过的事，把那种分歧写成 ask_l2:<空档动作>，让下一次交新图。只写你在意的几条，其它会自动补：ok 走下一步，突发默认交给 ask_l2",
+        }),
+      ),
+    }),
+    { description: "1 到 6 步，按顺序执行；分支只能指向后面的步骤，不能回头" },
+  ),
+});
 
 /** The game tools; pi's own coding tools are never enabled. */
 export function createGameTools(deps: ToolDeps): ToolDefinition[] {
@@ -63,75 +147,30 @@ export function createGameTools(deps: ToolDeps): ToolDefinition[] {
 
   const tools = [
     defineTool({
+      name: "submit_plan",
+      label: "Submit a plan",
+      description: SUBMIT_PLAN_DESCRIPTION,
+      parameters: SUBMIT_PLAN_PARAMETERS,
+      async execute(_id, params) {
+        return text(await engine.submitPlan(params));
+      },
+    }),
+    defineTool({
+      name: "inspect_surroundings",
+      label: "Look around",
+      description: "扩大半径再看一圈：周边民宅（里面几只僵尸、几扇门没锁、几扇窗可翻）、容器与里面的物品编号、门窗 key、床、电视。只读，不动角色。",
+      parameters: Type.Object({ radius: Type.Optional(Type.Number({ description: "看多远（米），默认 18，最大 24" })) }),
+      async execute(_id, params) {
+        return text(await engine.inspectSurroundings(params.radius));
+      },
+    }),
+    defineTool({
       name: "get_world_snapshot",
       label: "World snapshot",
-      description: "读取此刻的现场：角色位置/状态/负重/受伤、背包物品、6格内的容器及内容、6格内的门窗、L1 当前任务。凡是要说背包或容器里有什么，先调它。",
+      description: "读取此刻的现场：角色位置/状态/负重/受伤、背包物品、6格内的容器及内容、6格内的门窗、当前任务。凡是要说背包或容器里有什么，先调它。",
       parameters: Type.Object({}),
       async execute() {
         return text(await engine.worldSnapshot());
-      },
-    }),
-    defineTool({
-      name: "start_scavenge",
-      label: "Scavenge",
-      description:
-        "让 L1 在安全屋周围搜刮容器：每个箱子前验僵尸净空，负重超75%或搜完自动回家，默认回家后自动归类入库。宵禁、僵尸近、超出策略搜刮半径会被当场拒绝并返回现场。一次只能有一个任务。",
-      parameters: Type.Object({
-        radius: Type.Optional(Type.Number({ description: "搜刮半径（格），不能超过策略的 scavengeRadius；不填用策略值" })),
-        thenUnload: Type.Optional(Type.Boolean({ description: "回家后自动归类入库，默认 true" })),
-      }),
-      async execute(_id, params) {
-        return submit({ kind: "scavenge_nearby", radius: params.radius, thenUnload: params.thenUnload });
-      },
-    }),
-    defineTool({
-      name: "start_neighborhood_scavenge",
-      label: "Scavenge the neighbourhood",
-      description:
-        "出门逐栋扫街：以安全屋为圆心、策略搜刮半径内，从最近的未搜民宅开始——先在门口侦察僵尸数（太多就记『危险』换下一栋），只走没上锁的门或没上锁没封板的窗（绝不砸玻璃，全锁就记『全锁』放弃），翻箱子并捡地上的散落物（心愿单/稀有物表照常生效），负重超75%就回家归类入库再回来接着翻同一栋，直到这栋搜空才算一栋。宵禁、僵尸近、重心不是 scavenge、超出搜刮半径会被当场拒绝并返回现场。一次只能有一个任务。",
-      parameters: Type.Object({
-        radius: Type.Optional(Type.Number({ description: "搜刮半径（格），不能超过策略的 scavengeRadius；不填用策略值" })),
-        maxBuildings: Type.Optional(Type.Number({ description: "这趟最多处理几栋（只数搜空、因危险跳过、门窗全锁的栋；同一栋因背包满了分几趟搬完仍算一栋），默认 4" })),
-        thenUnload: Type.Optional(Type.Boolean({ description: "最后回家后自动归类入库，默认 true" })),
-      }),
-      async execute(_id, params) {
-        return submit({ kind: "scavenge_neighborhood", radius: params.radius, maxBuildings: params.maxBuildings, thenUnload: params.thenUnload });
-      },
-    }),
-    defineTool({
-      name: "start_unload",
-      label: "Unload to base",
-      description: "让 L1 把身上的东西（或指定源容器里的东西）按基地收纳表分批归类放进箱子；箱满顺延兜底箱，遇锁/满爆/异常会作为 [TASK_ESCALATION] 交回你。源容器可以是门口的车（containerKey 形如 vehicle:<车id>:<部件>，车上的工具包按保留名单不会动；车上锁会返回 vehicle_locked，绝不撬车）。",
-      parameters: Type.Object({ sourceContainerKey: Type.Optional(Type.String({ description: "源容器 containerKey（箱柜或车辆部件）；不填=身上的东西" })) }),
-      async execute(_id, params) {
-        return submit({ kind: "unload_to_base", sourceContainerKey: params.sourceContainerKey });
-      },
-    }),
-    defineTool({
-      name: "go_shelter",
-      label: "Shelter and lock",
-      description: "让角色走回安全屋，关好门窗、锁门、拉窗帘。任何时候都允许。",
-      parameters: Type.Object({}),
-      async execute() {
-        return submit({ kind: "shelter_and_lock" });
-      },
-    }),
-    defineTool({
-      name: "maintain_needs",
-      label: "Maintain needs",
-      description: "吃喝/包扎：优先用身上的，其次去基地容器找安全的食物和可饮用水。不传参数=按当前饥渴伤情自动判断。",
-      parameters: Type.Object({ eat: Type.Optional(Type.Boolean()), drink: Type.Optional(Type.Boolean()), bandage: Type.Optional(Type.Boolean()) }),
-      async execute(_id, params) {
-        return submit({ kind: "maintain_needs", eat: params.eat, drink: params.drink, bandage: params.bandage });
-      },
-    }),
-    defineTool({
-      name: "read_book",
-      label: "Read a book",
-      description: "读身上的书（itemId 不填=第一本没读完的）。有僵尸或宵禁在外时会被拒绝。",
-      parameters: Type.Object({ itemId: Type.Optional(Type.Number()) }),
-      async execute(_id, params) {
-        return submit({ kind: "read_book", itemId: params.itemId });
       },
     }),
     defineTool({

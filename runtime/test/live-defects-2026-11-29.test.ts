@@ -3,14 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { AlertLog } from "../src/alerts";
-import { BridgeError } from "../src/bridge-client";
 import type { PlayerState } from "../src/bridge-types";
 import { ChatOutbox } from "../src/chat";
-import { EventQueue } from "../src/events";
-import { L1Engine } from "../src/l1-engine";
 import { createGameTools } from "../src/l2-tools";
 import { LivehimeIpc, type MutexPort } from "../src/livehime-ipc";
-import { PolicyStore } from "../src/policy";
 import { assessCombat } from "../src/skills/combat";
 import { returnToSafehouse } from "../src/skills/context";
 import { door, FakeBridge, HOME } from "./fake-bridge";
@@ -20,10 +16,10 @@ import { makeRig, sleep, until } from "./harness";
  * The four defects the 2026-11-29 live broadcast exposed, each with the regression that keeps it closed:
  *
  * 1. L2 took `safe_logout` in a single-player world and left the stream on PZ-Standby.
- * 2. `maintain_needs` bandaging indoors was aborted every tick by the 8-tile warning distance.
+ * 2. `maintain_needs` bandaging indoors was aborted every tick by the 8-tile warning distance (server mode; the
+ *    single-player path now has no such reflex at all — a plan decides).
  * 3. `returnToSafehouse` came home and left the door open behind it — a zombie walked into the living room.
- * 4. `fightNearby` swung while a bandage was still queued and quit on one `attack_refused`; a restarted daemon then
- *    filled the log with `livehime_listen_failed (EBUSY)` every 300 ms.
+ * 4. A restarted daemon filled the log with `livehime_listen_failed (EBUSY)` every 300 ms.
  */
 
 function l2Rig(overrides: Partial<PlayerState> = {}) {
@@ -82,107 +78,19 @@ describe("combat: a zombie behind a wall is not engaged", () => {
     walled.nearestZombies = [{ id: 2, distance: 2, x: 1, y: 0, floor: 0, targetsPlayer: false, sameBuilding: false, visible: false }];
     expect(assessCombat(walled).engage).toBe(false);
 
-    // …while the same zombie inside the character's own building is fought, and outdoors everything is reachable
+    // ...while the same zombie inside the character's own building is fought, and outdoors everything is reachable
     walled.nearestZombies = [{ id: 3, distance: 2, x: 1, y: 0, floor: 0, targetsPlayer: true, sameBuilding: true }];
     expect(assessCombat(walled)).toMatchObject({ engage: true, reason: null });
     const outside = new FakeBridge({ ...base, isOutside: true }).player;
     outside.nearestZombies = [{ id: 4, distance: 2, x: 1, y: 0, floor: 0, targetsPlayer: true, sameBuilding: false }];
     expect(assessCombat(outside).engage).toBe(true);
   });
-
-  test("three swings that never knock the target down or move it end the fight as blocked_by_obstacle", async () => {
-    const rig = makeRig({ playerOverrides: { multiplayer: false, endurance: 0.9, bodyHealth: 100 } });
-    rig.bridge.setZombies([{ id: 500, distance: 2, x: HOME.x + 2, y: HOME.y, targetsPlayer: true, sameBuilding: true }]);
-    rig.bridge.stalledAttackReplies = 10; // every swing answers like a hit on a closed door
-
-    await rig.engine.tick();
-    await until(() => rig.engine.status().recentTasks.some((task) => task.kind === "fight" && task.status !== "running"), 5_000, "the fight to end");
-
-    const task = rig.engine.status().recentTasks.find((entry) => entry.kind === "fight")!;
-    expect(task.status).toBe("failed");
-    expect(task.summary).toContain("without hitting");
-    expect(rig.bridge.attacks).toHaveLength(4);
-  });
-
-  test("a queued bandage is cleared before the first swing", async () => {
-    const rig = makeRig({ playerOverrides: { multiplayer: false, endurance: 0.9, bodyHealth: 100 } });
-    rig.bridge.setZombies([{ id: 600, distance: 2, x: HOME.x + 2, y: HOME.y, targetsPlayer: true, sameBuilding: true }]);
-    const readState = rig.bridge.state.bind(rig.bridge);
-    rig.bridge.state = async () => {
-      const state = await readState();
-      if (rig.bridge.called("stop").length === 0) {
-        state.currentActions = [{ position: 1, type: "ISApplyBandage", started: true, progress: 0.4, maxTime: 2 }];
-      }
-      return state;
-    };
-
-    await rig.engine.tick();
-    await until(() => rig.engine.status().recentTasks.some((task) => task.kind === "fight" && task.status !== "running"), 5_000, "the fight to end");
-
-    const names = rig.bridge.calls.map((call) => call.name);
-    const stopAt = names.indexOf("stop");
-    const firstAttack = names.indexOf("attack");
-    expect(stopAt).toBeGreaterThanOrEqual(0);
-    expect(firstAttack).toBeGreaterThan(stopAt);
-    expect(rig.engine.status().recentTasks.find((task) => task.kind === "fight")!.status).toBe("done");
-  });
-
-  test("a hit-stun attack_refused is retried twice within 350 ms, with the game's full detail logged", async () => {
-    const bridge = new FakeBridge({ multiplayer: false, endurance: 0.9, bodyHealth: 100 });
-    bridge.setZombies([{ id: 700, distance: 2, x: HOME.x + 2, y: HOME.y, targetsPlayer: true, sameBuilding: true }]);
-    const policy = new PolicyStore(null);
-    policy.update({ safehouse: { name: "屋", ...HOME, radius: 6 }, tvSchedule: { enabled: false } });
-    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
-    const engine = new L1Engine({
-      bridge,
-      policy,
-      events: new EventQueue(),
-      log: (event, data) => logs.push({ event, data }),
-      options: { tickMs: 10, skillPollMs: 6, chatPollMs: 0, ambientScanMs: 0 },
-    });
-    const realAttack = bridge.attack.bind(bridge);
-    let refusals = 2;
-    let attempts = 0;
-    bridge.attack = async (request) => {
-      attempts += 1;
-      if (refusals-- > 0) throw new BridgeError("http", "/action/attack", "staggered", 409, "attack_refused", { reason: "hit_stun", staggerMs: 240 });
-      return realAttack(request);
-    };
-
-    await engine.tick();
-    await until(() => engine.status().recentTasks.some((task) => task.kind === "fight" && task.status !== "running"), 5_000, "the fight to end");
-
-    expect(attempts).toBe(4); // two refusals, then the knock-down and the final swing
-    const refused = logs.filter((entry) => entry.event === "combat_attack_refused");
-    expect(refused).toHaveLength(2);
-    expect(refused[0]!.data).toMatchObject({ code: "attack_refused", detail: { reason: "hit_stun", staggerMs: 240 }, attempt: 1 });
-    expect(engine.status().recentTasks.find((task) => task.kind === "fight")!.status).toBe("done");
-  });
-
-  test("a refusal that outlasts both retries is escalated with its detail", async () => {
-    const bridge = new FakeBridge({ multiplayer: false, endurance: 0.9, bodyHealth: 100 });
-    bridge.setZombies([{ id: 701, distance: 2, x: HOME.x + 2, y: HOME.y, targetsPlayer: true, sameBuilding: true }]);
-    const policy = new PolicyStore(null);
-    policy.update({ safehouse: { name: "屋", ...HOME, radius: 6 }, tvSchedule: { enabled: false } });
-    const engine = new L1Engine({ bridge, policy, events: new EventQueue(), options: { tickMs: 10, skillPollMs: 6, chatPollMs: 0, ambientScanMs: 0 } });
-    let attempts = 0;
-    bridge.attack = async () => {
-      attempts += 1;
-      throw new BridgeError("http", "/action/attack", "blocked", 409, "attack_refused", { reason: "wall" });
-    };
-
-    await engine.tick();
-    await until(() => engine.status().recentTasks.some((task) => task.kind === "fight" && task.status !== "running"), 5_000, "the fight to end");
-    const task = engine.status().recentTasks.find((entry) => entry.kind === "fight")!;
-    expect(task.status).toBe("escalate");
-    expect(attempts).toBe(3);
-  });
 });
 
-describe("L0 does not interrupt its own escape-proof work", () => {
+describe("the warning distance does not interrupt its own escape-proof work", () => {
   /** At home, doors locked (a finished shelter pass), one zombie inside the warning distance but outside the wall. */
   async function lockedHomeRig() {
-    const rig = makeRig({ playerOverrides: { multiplayer: false, bodyHealth: 80 } });
+    const rig = makeRig({ playerOverrides: { multiplayer: true, bodyHealth: 80 } });
     await rig.engine.startTask("shelter_and_lock", async () => ({ status: "done", summary: "in" }), { origin: "l0" });
     await until(() => rig.engine.status().lockedInSafehouse, 2_000, "the shelter pass to land");
     rig.bridge.setZombies([{ id: 1, distance: 6, x: HOME.x + 6, y: HOME.y, targetsPlayer: false, sameBuilding: true }]);

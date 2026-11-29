@@ -7,13 +7,15 @@ import { ExploredBuildings } from "./explored";
 import { FeedLog } from "./feed";
 import type { TelemetrySample } from "./generations";
 import { evaluateIntent, type GuardVerdict, type Intent, type RejectReason } from "./guard";
+import { DagExecutor, type PlanWake } from "./dag-executor";
 import { AbortedError, CooldownLedger, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import { describeOpportunity, describeSpot, OpportunisticScanner } from "./opportunistic";
+import { compilePlan, EVENT_LABELS, type CompiledPlan, type PlanView, type WhileThinkingAction } from "./plan-dag";
 import { activeCurfew, type CurfewWindow, type Policy, type PolicyStore } from "./policy";
 import { safehouseFromState, scanStorage } from "./safehouse";
 import { ShiftTracker } from "./shift";
+import { readSituation, type Situation } from "./situation";
 import { sneakDecision } from "./sneak";
-import { assessCombat, ENGAGE_RADIUS, fightNearby } from "./skills/combat";
 import { checkAborted, transferItem, type SkillContext, type SkillResult, type TaskKind } from "./skills/context";
 import { assessNeeds, maintainNeeds } from "./skills/needs";
 import { scavengeNeighborhood } from "./skills/neighborhood";
@@ -30,8 +32,6 @@ export type TaskOrigin = "l0" | "l2" | "control";
 /** Escape beats a fight beats housekeeping beats the TV beats L2 errands: a higher number preempts a lower one. */
 const PRIORITY: Record<TaskKind, number> = { shelter_and_lock: 100, fight: 90, maintain_needs: 60, sleep: 50, watch_tv: 30, scavenge_nearby: 20, scavenge_neighborhood: 20, unload_to_base: 20, read_book: 20, opportunistic_grab: 10 };
 
-/** Body health at or below which a bleeding single-player character stops everything to get patched up. */
-export const SINGLE_PLAYER_WOUNDED_BODY_HEALTH = 55;
 /** Telemetry kept for the death report: ~70 s of ticks. */
 const TELEMETRY_LIMIT = 200;
 
@@ -41,9 +41,13 @@ export interface EngineOptions {
   skillPollMs: number;
   chatPollMs: number;
   ambientScanMs: number;
+  /** How often a running plan step re-reads the situation for live events (bleeding, a zombie on the character, …). */
+  planPollMs: number;
 }
 
-export const DEFAULT_ENGINE_OPTIONS: EngineOptions = { tickMs: 350, skillPollMs: 200, chatPollMs: 1000, ambientScanMs: 4000 };
+export const DEFAULT_ENGINE_OPTIONS: EngineOptions = { tickMs: 350, skillPollMs: 200, chatPollMs: 1000, ambientScanMs: 4000, planPollMs: 250 };
+/** With no plan running and no wake pending, the thinking layer is nudged at most this often. */
+const IDLE_WAKE_MS = 60_000;
 
 export interface EngineDeps {
   bridge: BridgeApi;
@@ -124,6 +128,8 @@ export interface EngineStatus {
   ledger: ReturnType<CooldownLedger["snapshot"]>;
   character: CompactState | null;
   lastReflex: string | null;
+  /** The plan being walked, as the screen shows it (single player: the only thing that moves the character). */
+  plan: PlanView | null;
 }
 
 const NOT_AN_ESCAPE = (kind: TaskKind) => kind !== "shelter_and_lock" && kind !== "fight";
@@ -134,6 +140,8 @@ export class L1Engine {
   readonly feed: FeedLog;
   readonly explored: ExploredBuildings;
   readonly shift: ShiftTracker;
+  /** Single player: the whole of "what the character does". Nothing else may move it there. */
+  readonly dag: DagExecutor;
   private readonly tvDone = new Set<string>();
   private readonly changeListeners = new Set<() => void>();
   private lastChangeKey = "";
@@ -163,6 +171,8 @@ export class L1Engine {
   private lastChatPoll = 0;
   private lastAmbientScan = 0;
   private lastReflex: string | null = null;
+  /** When the "no plan running" nudge was last raised (single player). */
+  private lastPlanWakeAt = 0;
   private noSafehouseAlertedFor: string | null = null;
   private shelterEscalated = false;
   private readonly chatDeduper = new ChatDeduper();
@@ -185,6 +195,15 @@ export class L1Engine {
     this.feed = deps.feed ?? new FeedLog();
     this.explored = deps.explored ?? new ExploredBuildings(null);
     this.shift = deps.shift ?? new ShiftTracker(this.explored, () => this.clock.now());
+    this.dag = new DagExecutor({
+      bridge: this.bridge,
+      clock: this.clock,
+      log: this.log,
+      pollMs: this.options.planPollMs,
+      onAskL2: (wake) => this.onPlanWake(wake),
+      onKill: (kind) => this.shift.recordKill(kind),
+      onNote: (text) => this.feed.push("assistant", text, { tag: "task" }),
+    });
   }
 
   /**
@@ -279,7 +298,85 @@ export class L1Engine {
       ledger: this.ledger.snapshot(),
       character: state ? compactState(state, policy) : null,
       lastReflex: this.lastReflex,
+      plan: this.dag.planView,
     };
+  }
+
+  /** The plan's own view (also part of {@link status}); null when nothing is being walked. */
+  planView(): PlanView | null {
+    return this.dag.planView;
+  }
+
+  /**
+   * The compact picture handed to L2 with every wake-up: vitals, wounds, weapon reach, clothing gaps, zombies split by
+   * reachability, the exact keys of the openings/boxes/beds around, and where the last plan stopped.
+   */
+  async situation(radius = 10): Promise<Situation> {
+    return readSituation(this.bridge, {
+      safehouse: this.policyStore.get().safehouse,
+      radius,
+      plan: this.dag.currentPlan,
+      progress: this.dag.progress(),
+    });
+  }
+
+  /** The same picture as text, for the event batch L2 is woken with. */
+  async situationText(): Promise<string> {
+    return (await this.situation()).text;
+  }
+
+  /** `inspect_surroundings`: a read-only, wider look around (buildings, containers, openings, beds) for a plan in doubt. */
+  async inspectSurroundings(radius = 18): Promise<Record<string, unknown>> {
+    const situation = await this.situation(Math.max(4, Math.min(24, radius)));
+    const raw = situation.raw;
+    const state = raw.state;
+    return {
+      position: state ? { x: Math.round(state.x * 10) / 10, y: Math.round(state.y * 10) / 10, z: state.z, outside: state.isOutside, room: state.roomName } : null,
+      zombies: situation.zombies,
+      doors: raw.doors.slice(0, 12).map((door) => ({ key: door.objectKey, type: door.type, open: door.open, locked: door.locked, barricaded: door.barricaded, climbable: door.climbable ?? null, curtain: door.hasCurtain ? (door.curtainOpen ? "open" : "closed") : null, distance: Math.round(door.distance * 10) / 10, inside: !!door.insideSquare })),
+      containers: raw.containers.slice(0, 10).map((container) => ({ key: container.containerKey, type: container.type, distance: Math.round(container.distance * 10) / 10, count: container.items.length, items: container.items.slice(0, 8).map((item) => ({ id: item.id, name: item.name, type: item.fullType })) })),
+      beds: raw.beds.slice(0, 5).map((bed) => ({ key: bed.objectKey, type: bed.bedType, inside: bed.inside, distance: Math.round(bed.distance * 10) / 10 })),
+      buildings: raw.buildings.slice(0, 6),
+      tvs: raw.tvs.slice(0, 3).map((tv) => ({ key: tv.objectKey, distance: Math.round(tv.distance * 10) / 10, powered: tv.powered, on: tv.on })),
+      knownKeys: situation.knownKeys,
+    };
+  }
+
+  /**
+   * `submit_plan`: the one way a plan reaches the body. Compiled and validated against the live situation (real keys
+   * only), then handed to the executor — which stops whatever it was doing and starts the first step at once.
+   */
+  async submitPlan(raw: unknown): Promise<{ ok: true; plan: PlanView; notes: string[] } | { ok: false; error: string; issues: string[]; hint: string }> {
+    const blocked = this.actionBlock();
+    if (blocked) return { ok: false, error: "not_now", issues: [blocked], hint: "等能控制角色时再下计划" };
+    if (this.multiplayer) return { ok: false, error: "singleplayer_only", issues: ["这张计划只在单人持久生存里执行；联机服由本地规则（回屋、吃喝、看电视）和聊天工具处理"], hint: "联机模式不用交图" };
+    let situation: Situation;
+    try {
+      situation = await this.situation();
+    } catch (error) {
+      return { ok: false, error: "no_situation", issues: [(error as Error).message], hint: "现场读不到，稍后再试" };
+    }
+    const compiled = compilePlan(raw, { knownKeys: situation.knownKeys });
+    if (!compiled.ok) {
+      this.log("plan_rejected", { error: compiled.error, issues: compiled.issues });
+      return compiled;
+    }
+    this.dag.load(compiled.plan);
+    this.feed.push("assistant", `按图做事：${compiled.plan.title}`, { tag: "task" });
+    this.log("plan_accepted", { title: compiled.plan.title, nodes: compiled.plan.nodes.length });
+    return { ok: true, plan: this.dag.planView!, notes: compiled.notes };
+  }
+
+  /** Stop walking the current plan (the next plan starts from scratch). */
+  async cancelPlan(reason = "cancelled"): Promise<void> {
+    await this.dag.stop(reason);
+  }
+
+  /** Wakes L2 with the stop point, the event and what the body is doing meanwhile. The situation rides along. */
+  private onPlanWake(wake: PlanWake): void {
+    const whileLabel = wake.whileThinking === "hold_and_finish" ? "先做完手头这件事" : "先换成应急动作";
+    const text = `${wake.note}（${EVENT_LABELS[wake.event]}）；${whileLabel}，你重新安排一下`;
+    this.pushEvent("PLAN", text, `plan:${wake.nodeId}:${wake.event}`);
   }
 
   /** A fresh, read-only picture for the `get_world_snapshot` tool. */
@@ -315,6 +412,7 @@ export class L1Engine {
     if (this.paused) return;
     this.paused = true;
     this.emitChange();
+    await this.dag.stop("paused by control");
     if (this.task) await this.abortTask("paused by control");
     else await this.bridge.stop().catch(() => undefined);
     this.log("paused");
@@ -322,6 +420,8 @@ export class L1Engine {
 
   resume(): void {
     this.paused = false;
+    // the plan was stopped on pause: the next tick nudges for a fresh one from the live picture
+    this.lastPlanWakeAt = 0;
     this.emitChange();
     this.log("resumed");
   }
@@ -332,6 +432,7 @@ export class L1Engine {
     this.loggedOut = true;
     this.shift.recordLogout(reason);
     this.emitChange(); // the stream cuts to the standby screen before the game starts tearing the session down
+    await this.dag.stop(`safe_logout: ${reason}`);
     if (this.task) await this.abortTask(`safe_logout: ${reason}`);
     await this.bridge.stop().catch(() => undefined);
     try {
@@ -374,6 +475,7 @@ export class L1Engine {
     });
     if (this.paused) return reject("paused", "AI control is paused (the owner is playing); no actions are taken");
     if (this.loggedOut) return reject("logged_out", "the character has logged out");
+    if (!this.multiplayer) return reject("singleplayer_plan_only", "single-player persistence takes ordered plans only (submit_plan); the old whole-task macros are not run there any more");
     let state: PlayerState;
     try {
       const [fresh, health] = await Promise.all([this.bridge.state(), this.bridge.health()]);
@@ -559,6 +661,7 @@ export class L1Engine {
       } catch (error) {
         this.bridgeReachable = false;
         this.setOnline(false, `bridge unreachable: ${(error as Error).message}`);
+        await this.dag.stop("bridge unreachable");
         return;
       }
       this.bridgeReachable = true;
@@ -570,6 +673,7 @@ export class L1Engine {
       }
       if (!health.inGame || health.gameState !== "IngameState") {
         this.setOnline(false, `game state ${health.gameState}`);
+        await this.dag.stop(`game state ${health.gameState}`);
         if (this.task) await this.abortTask("left the game session");
         return;
       }
@@ -596,7 +700,13 @@ export class L1Engine {
       await this.pollChat(state);
       if (this.paused) return;
       await this.applySneak(state);
-      await this.reflexes(state);
+      if (this.multiplayer) {
+        // a server has a person to save and a character to hand back; held-out behaviour stays as it was there
+        await this.reflexes(state);
+      } else {
+        // persistent single player: the plan is the only thing that moves the character
+        await this.planTick(state);
+      }
       await this.scanBase(state);
     } catch (error) {
       this.log("tick_error", { error: (error as Error).message });
@@ -652,6 +762,8 @@ export class L1Engine {
   beginSession(): void {
     this.sessionStartFeedId = this.feed.lastId;
     this.guideHandled = false;
+    // a fresh session has no plan yet: the next single-player tick nudges for the first one
+    this.lastPlanWakeAt = 0;
   }
 
   private setSnapshot(state: PlayerState, health: BridgeHealth): void {
@@ -713,6 +825,7 @@ export class L1Engine {
     if (this.dead) return;
     this.dead = true;
     this.log("character_death", { at: { x: this.snapshot?.state.x, y: this.snapshot?.state.y }, lastReflex: this.lastReflex });
+    await this.dag.stop("the character died");
     if (this.task) await this.abortTask("the character died");
     this.setOnline(false, "character died");
     const shift = this.shift.summary();
@@ -794,6 +907,25 @@ export class L1Engine {
     }
   }
 
+  // ---- single player: the plan is the only driver ----------------------------------------------------------------
+
+  /**
+   * Once per tick with nothing being walked and nothing waiting on the thinking layer, L2 is nudged (at most once a
+   * minute) with the live picture so it can submit the next plan. Nothing here ever claims the body behind the plan's
+   * back — that is the whole point of Step 2A.
+   */
+  private async planTick(state: PlayerState): Promise<void> {
+    if (this.dag.isRunning || this.dag.isWaitingForPlan) return;
+    const now = this.clock.now();
+    if (now - this.lastPlanWakeAt < IDLE_WAKE_MS) return;
+    this.lastPlanWakeAt = now;
+    this.pushEvent(
+      "PLAN",
+      `现在没有计划在跑（${state.isOutside ? "人在室外" : "人在屋里"}${bleedingParts(state).length > 0 ? "，身上还在流血" : ""}），看一眼现场定下一步`,
+      "plan:idle",
+    );
+  }
+
   // ---- L0 reflexes -----------------------------------------------------------------------------------------------
 
   private async reflexes(state: PlayerState): Promise<void> {
@@ -806,11 +938,6 @@ export class L1Engine {
       await this.safeLogout(`desperate: bodyHealth ${state.bodyHealth}, bleeding ${bleedingParts(state).length} part(s), zombie on top of the character`);
       return;
     }
-
-    // single player: there is no character to save by logging out, so a bad wound means "get patched up", not "leave"
-    if (!this.multiplayer && (await this.singlePlayerWoundReflex(state, policy))) return;
-    // single player: one or two zombies already on the character are fought, not run from — with a hard way out
-    if (!this.multiplayer && (await this.combatReflex(state))) return;
 
     const wantsShelter = (curfew !== null || threats.length > 0) && !this.lockedInSafehouse;
     if (wantsShelter) {
@@ -898,45 +1025,6 @@ export class L1Engine {
     const hunted = state.nearestZombies.some((zombie) => zombie.floor === state.z && zombie.targetsPlayer && zombie.distance < rule.threatRadius);
     const noWayHome = this.ledger.failures("shelter") >= 2 && zombiesWithin(state, policy.minZombieClearance).length > 0;
     return hunted || noWayHome;
-  }
-
-  /**
-   * Single player, bleeding and under `SINGLE_PLAYER_WOUNDED_BODY_HEALTH`: go home and bandage before anything else.
-   * No safe logout — that would just end the run — and no fight (the fight reflex is skipped by this one).
-   */
-  private async singlePlayerWoundReflex(state: PlayerState, policy: Policy): Promise<boolean> {
-    if (bleedingParts(state).length < 1 || state.bodyHealth > SINGLE_PLAYER_WOUNDED_BODY_HEALTH) return false;
-    const running = this.task?.status === "running" ? this.task : null;
-    if (running?.kind === "shelter_and_lock" || running?.kind === "maintain_needs") return true;
-    const atHome = inSafehouse(state, policy.safehouse);
-    if (!atHome && policy.safehouse && this.ledger.ready("shelter")) {
-      this.lastReflex = `wounded (${state.bodyHealth}%) → home to patch up`;
-      this.log("reflex_wounded_home", { bodyHealth: state.bodyHealth, bleeding: bleedingParts(state).length });
-      await this.startTask("shelter_and_lock", (ctx) => shelterAndLock(ctx), { origin: "l0", args: { reason: "wounded" } });
-      return true;
-    }
-    if (!this.ledger.ready("needs:bandage")) return atHome;
-    this.lastReflex = `wounded (${state.bodyHealth}%) → bandage now`;
-    this.log("reflex_wounded_bandage", { bodyHealth: state.bodyHealth, bleeding: bleedingParts(state).length });
-    await this.startTask("maintain_needs", (ctx) => maintainNeeds(ctx, { eat: false, drink: false, bandage: true }), {
-      origin: "l0",
-      args: { bandage: true, reason: "wounded" },
-    });
-    return true;
-  }
-
-  /** Single player: 1–2 zombies on the character and the boundaries of `skills/combat.ts` all hold → swing. */
-  private async combatReflex(state: PlayerState): Promise<boolean> {
-    const plan = assessCombat(state);
-    if (!plan.engage) return false;
-    const running = this.task?.status === "running" ? this.task : null;
-    // an escape or an ongoing fight is kept running rather than re-started or fallen through to abort
-    if (running && PRIORITY[running.kind] >= PRIORITY.fight) return true;
-    if (!this.ledger.ready("fight")) return false;
-    this.lastReflex = `fight: ${plan.close.length} zombie(s) within ${ENGAGE_RADIUS} tiles`;
-    this.log("reflex_fight", { close: plan.close.length, near: plan.near.length, endurance: state.endurance, fatigue: state.fatigue });
-    const started = await this.startTask("fight", (ctx) => fightNearby(ctx), { origin: "l0", args: { close: plan.close.length } });
-    return started.started;
   }
 
   /** Single player, home, nothing hunting: tired enough to go to bed. */

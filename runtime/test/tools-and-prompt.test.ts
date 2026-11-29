@@ -12,8 +12,8 @@ import { SYSTEM_PROMPT } from "../src/prompt";
 import { container, door, HOME, item } from "./fake-bridge";
 import { makeRig, until } from "./harness";
 
-function toolRig(chatAllowed?: () => boolean) {
-  const rig = makeRig();
+function toolRig(chatAllowed?: () => boolean, options: { multiplayer?: boolean } = {}) {
+  const rig = makeRig(options.multiplayer === false ? { playerOverrides: { multiplayer: false } } : {});
   const alerts = new AlertLog();
   const outbox = new ChatOutbox(rig.bridge, () => rig.engine.actionBlock(), { typing: { baseMs: 10, perCharMs: 2, jitterMs: 0, maxMs: 100 } });
   const tools = createGameTools({ engine: rig.engine, bridge: rig.bridge, policy: rig.policy, outbox, alerts, viewSeq: () => 0, chatAllowed });
@@ -27,10 +27,15 @@ function toolRig(chatAllowed?: () => boolean) {
 }
 
 describe("L2 game tools", () => {
-  test("exactly the thirteen game tools are registered", () => {
+  test("exactly the nine game tools are registered: the plan plus read-only and owner-facing ones", () => {
     const { tools } = toolRig();
     expect(tools.map((tool) => tool.name).sort()).toEqual([...GAME_TOOL_NAMES].sort());
-    expect(tools).toHaveLength(13);
+    expect(tools).toHaveLength(9);
+    // the old whole-task macros are gone: the body is driven by plans, never by a named routine
+    for (const gone of ["start_scavenge", "start_neighborhood_scavenge", "start_unload", "go_shelter", "maintain_needs", "read_book"]) {
+      expect(tools.map((tool) => tool.name)).not.toContain(gone);
+    }
+    expect(tools.find((tool) => tool.name === "submit_plan")!.parameters).toMatchObject({ type: "object", properties: { nodes: { type: "array" } } });
   });
 
   test("say_chat types with a delay that grows with the text, then sends to the bridge", async () => {
@@ -61,23 +66,36 @@ describe("L2 game tools", () => {
     expect(typingDelayMs("x".repeat(100), config, () => 1)).toBe(1_000);
   });
 
-  test("a refused order comes back as data for the model, not as a thrown error", async () => {
-    const { run, bridge } = toolRig();
-    bridge.setHour(22);
-    const reply = await run("start_scavenge", {});
-    expect(reply).toMatchObject({ accepted: false, reason: "curfew" });
-    expect(reply.liveState.hour).toBe(22);
+  test("a broken plan comes back as data for the model — with the issue and how to fix it — not as a thrown error", async () => {
+    const { run } = toolRig(undefined, { multiplayer: false });
+    const reply = await run("submit_plan", { nodes: [{ action: { type: "wait", seconds: 0.1 }, on: { blocked: "n9" } }] });
+    expect(reply.ok).toBe(false);
+    expect(reply.issues[0]).toContain("n9");
+    expect(reply.hint).toContain("分支");
   });
 
-  test("an accepted order starts the L1 task and the snapshot tool shows it running", async () => {
-    const { run, bridge, engine } = toolRig();
+  test("single player refuses the old whole-task orders: the plan is the only way in", async () => {
+    const { engine, bridge } = toolRig(undefined, { multiplayer: false });
+    await engine.tick();
+    expect(await engine.submitIntent({ kind: "shelter_and_lock" })).toMatchObject({ accepted: false, reason: "singleplayer_plan_only" });
+    expect(bridge.called("walkTo")).toHaveLength(0);
+  });
+
+  test("an accepted plan is walked at once, and the read-only tools still show what it may use", async () => {
+    const { run, bridge, engine } = toolRig(undefined, { multiplayer: false });
     bridge.containerList = [container("obj:a", "counter", HOME.x + 3, HOME.y, 20, [item(1, "Hammer", "Hammer", "Weapon", 1)])];
     bridge.doorList = [door("door:front", "door", HOME.x + 1, HOME.y)];
-    expect(await run("start_scavenge", { thenUnload: false })).toMatchObject({ accepted: true, kind: "scavenge_nearby" });
+    const accepted = await run("submit_plan", { title: "翻箱子", nodes: [{ action: { type: "loot_nearby", containerKey: "obj:a" } }] });
+    expect(accepted.ok).toBe(true);
+    expect(accepted.plan.title).toBe("翻箱子");
     const snapshot = await run("get_world_snapshot");
     expect(snapshot.containers[0]).toMatchObject({ key: "obj:a", type: "counter", sample: ["Hammer"] });
     expect(snapshot.doors[0].key).toBe("door:front");
-    await until(() => engine.status().task === null, 3_000, "scavenge");
+    const look = await run("inspect_surroundings", { radius: 12 });
+    expect(look.containers[0]).toMatchObject({ key: "obj:a" });
+    expect(look.doors[0]).toMatchObject({ key: "door:front" });
+    await until(() => bridge.called("transferItem").length > 0, 3_000, "the loot");
+    await engine.cancelPlan("test over");
   });
 
   test("update_wishlist edits the live policy (replace by id, remove by id) and rejects bad entries", async () => {

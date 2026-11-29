@@ -169,6 +169,11 @@ export class L2Brain {
       onUsage?: (model: string, usage: TokenUsage) => void;
       /** Which model the usage belongs to. */
       model?: string;
+      /**
+       * The live picture appended to every wake-up (`[现场] …`). It is a user-message suffix, never part of the system
+       * prefix, so the cached prefix stays byte-identical while the model always decides from the current world.
+       */
+      situation?: () => Promise<string | null>;
     },
   ) {
     this.options = { ...DEFAULT_BRAIN_OPTIONS, ...deps.options };
@@ -265,8 +270,17 @@ export class L2Brain {
     this.currentRun = { tools: [], usage: emptyUsage(), llmCalls: 0 };
     this.log("l2_run_start", { kinds: batch.kinds, stateSeq: batch.stateSeq, text: batch.text });
     let error: string | undefined;
+    let promptText = batch.text;
+    if (this.deps.situation) {
+      try {
+        const picture = await this.deps.situation();
+        if (picture) promptText = `${batch.text}\n\n[现场]\n${picture}`;
+      } catch (caught) {
+        this.log("situation_failed", { error: (caught as Error).message });
+      }
+    }
     try {
-      await this.deps.session.prompt(batch.text);
+      await this.deps.session.prompt(promptText);
     } catch (caught) {
       error = (caught as Error).message;
       this.lastError = error;

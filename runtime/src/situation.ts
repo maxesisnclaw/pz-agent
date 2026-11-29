@@ -1,0 +1,217 @@
+/**
+ * The one picture the thinking layer (and a person reading the log) is handed: what the character can see and touch
+ * right now, in a compact, honest form.
+ *
+ * Everything comes from the bridge's own endpoints (`/state`, `/inventory`, `/nearby/doors`, `/containers`,
+ * `/nearby/beds`, `/nearby/buildings`, `/nearby/tvs`). The text is deliberately short: vitals on one line, wounds on one,
+ * zombies split into "a swing could reach it", "it is hunting me" and "there is a wall between us", then the exact keys
+ * of the openings, boxes, beds and televisions around. Those keys are the only ones a plan may use, so they are also
+ * returned as `knownKeys` for the plan validator.
+ */
+
+import type { BridgeApi, DoorEntry, GameItem, PlayerState, ZombieSighting } from "./bridge-types";
+import { EVENT_LABELS, planView, type CompiledPlan, type PlanProgress, type WhileThinkingAction, WHILE_THINKING_LABELS } from "./plan-dag";
+import type { Safehouse } from "./policy";
+import { bleedingParts, distance2d, gameDayOf, inSafehouse, isWalledOff, round, untreatedWounds, weightRatio } from "./world";
+
+export interface SituationOptions {
+  safehouse?: Safehouse | null;
+  /** How far out the openings and boxes are listed (tiles; one tile is about a metre). */
+  radius?: number;
+  /** The plan being walked, so the picture can say where it stopped and why. */
+  plan?: CompiledPlan | null;
+  progress?: Partial<PlanProgress> | null;
+}
+
+export interface Situation {
+  /** The compact text handed to the thinking layer. */
+  text: string;
+  /** Everything a plan may legitimately reference. */
+  knownKeys: { doors: string[]; windows: string[]; containers: string[]; items: number[] };
+  zombies: { reachable: number; hunting: number; walled: number; total: number };
+  /** Raw replies, for tools that need the pieces (`inspect_surroundings`). */
+  raw: {
+    state: PlayerState | null;
+    doors: DoorEntry[];
+    containers: Array<{ containerKey: string; type: string; distance: number; items: GameItem[] }>;
+    beds: Array<{ objectKey: string; bedType: string; inside: boolean; distance: number; buildingDefId: string | null }>;
+    buildings: Array<{ name: string; distance: number; residential: boolean; zombiesInside: number; zombiesAround6: number; doorsUnlocked: number; windowsClimbable: number; loaded: boolean }>;
+    tvs: Array<{ objectKey: string; distance: number; powered: boolean; on: boolean }>;
+  };
+}
+
+const COMPASS = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"] as const;
+
+/** Screen coordinates: +x east, +y south. The word is the direction from the character to the zombie. */
+export function compassWord(from: { x: number; y: number }, to: { x: number; y: number }): string {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  if (dx === 0 && dy === 0) return "脚下";
+  const angle = Math.atan2(dx, -dy); // 0 = north, clockwise
+  const index = Math.round(angle / (Math.PI / 4));
+  return COMPASS[((index % 8) + 8) % 8]!;
+}
+
+const percent = (value: number | undefined, fallback = 0): string => `${Math.round((value ?? fallback) * 100)}%`;
+const meters = (tiles: number): string => `${Math.round(tiles * 10) / 10} 米`;
+
+/** A swing could reach it: the bridge's own test first, then the same-building rule for older bridges. */
+export function meleeReachableFor(player: PlayerState, zombie: ZombieSighting): boolean {
+  if (zombie.meleeReachable !== undefined) return zombie.meleeReachable;
+  return player.isOutside || zombie.sameBuilding !== false;
+}
+
+const itemName = (item: GameItem): string => item.name?.trim() || item.fullType.replace(/^.*\./, "");
+
+/** What a carried/worn set is missing: the first thing a naked survivor has to fix. */
+export function clothingGaps(state: PlayerState, items: GameItem[], inventoryKnown: boolean): string[] {
+  if (!inventoryKnown) return [];
+  const worn = items.filter((item) => item.equipped);
+  const has = (pattern: RegExp): boolean => worn.some((item) => pattern.test(`${item.fullType} ${item.name}`));
+  const gaps: string[] = [];
+  if (!has(/shirt|tshirt|sweater|jacket|coat|vest|tank|dress|blouse/i) && !has(/torso/i)) gaps.push("缺上衣");
+  if (!has(/trousers|pants|jeans|shorts|skirt/i) && !has(/legs/i)) gaps.push("缺裤子");
+  if (!has(/shoe|boot|sneaker/i) && !has(/feet/i)) gaps.push("缺鞋");
+  if (!state.backBag && !worn.some((item) => item.bag)) gaps.push("没背包");
+  return gaps;
+}
+
+/**
+ * Read the live picture. Every endpoint is optional in practice (an older bridge, a momentarily busy game): a failed
+ * look leaves that section out instead of failing the whole picture.
+ */
+export async function readSituation(bridge: BridgeApi, options: SituationOptions = {}): Promise<Situation> {
+  const radius = Math.max(4, Math.min(24, options.radius ?? 10));
+  const [stateResult, inventoryResult, doorsResult, containersResult, bedsResult, buildingsResult, tvsResult] = await Promise.all([
+    bridge.state().then((value) => value).catch(() => null),
+    bridge.inventory().catch(() => null),
+    bridge.doors(radius).catch(() => null),
+    bridge.containers(radius, { includeFloor: true, includeVehicles: true }).catch(() => null),
+    bridge.beds(radius + 6).catch(() => null),
+    bridge.buildings(40).catch(() => null),
+    bridge.tvs(radius).catch(() => null),
+  ]);
+
+  const state = stateResult;
+  const items = inventoryResult?.items ?? [];
+  const doors = (doorsResult?.doors ?? []).slice().sort((a, b) => a.distance - b.distance);
+  const containers = (containersResult?.containers ?? []).slice().sort((a, b) => a.distance - b.distance);
+  const beds = (bedsResult?.beds ?? []).slice().sort((a, b) => a.distance - b.distance);
+  const buildings = (buildingsResult?.buildings ?? []).slice().sort((a, b) => a.distance - b.distance);
+  const tvs = (tvsResult?.tvs ?? []).slice().sort((a, b) => a.distance - b.distance);
+
+  const reach = state?.meleeReach ?? 1.1;
+  const zombies = (state?.nearestZombies ?? []).filter((zombie) => (state ? zombie.floor === state.z : true));
+  const reachable = state ? zombies.filter((zombie) => zombie.distance <= Math.max(2, reach + 0.6) && meleeReachableFor(state, zombie)) : [];
+  const hunting = state ? zombies.filter((zombie) => zombie.targetsPlayer && !reachable.includes(zombie)) : [];
+  const walled = zombies.filter((zombie) => isWalledOff(zombie));
+  const nearby = zombies.filter((zombie) => zombie.distance <= 20 && !walled.includes(zombie));
+
+  const lines: string[] = [];
+  if (state) {
+    const where = state.isOutside ? "室外" : state.roomName ? `室内（${state.roomName}）` : "室内";
+    const home = inSafehouse(state, options.safehouse ?? null) ? "，自家安全屋" : "";
+    lines.push(`现场：第 ${gameDayOf(state)} 天 ${String(Math.floor(state.timeOfDay)).padStart(2, "0")}:${String(Math.round((state.timeOfDay % 1) * 60)).padStart(2, "0")}，${where}${home}，坐标 ${round(state.x)},${round(state.y)}，楼层 ${state.z}`);
+    const weight = `${round(state.inventoryWeight, 1)}/${round(state.maxWeight, 1)} 公斤（${percent(weightRatio(state))}）`;
+    const flags = [state.running ? "在跑" : null, state.sneaking ? "蹲着" : null, state.sitting ? "坐着" : null, state.isAsleep ? "睡着" : null].filter(Boolean);
+    lines.push(`体征：生命 ${percent(state.health)}／体况 ${state.bodyHealth}／饱食 ${percent(1 - state.hunger)}／水分 ${percent(1 - state.thirst)}／耐力 ${percent(state.endurance)}／疲劳 ${percent(state.fatigue)}／负重 ${weight}${flags.length ? `／${flags.join("、")}` : ""}`);
+    const bleeding = bleedingParts(state);
+    const wounds = untreatedWounds(state);
+    if (bleeding.length === 0 && wounds.length === 0) lines.push("伤势：没有伤口");
+    else {
+      const parts = bleeding.length > 0 ? `流血：${bleeding.map((injury) => injury.part).join("、")}` : null;
+      const others = wounds.filter((injury) => !injury.bleeding).map((injury) => `${injury.part}（${[injury.bitten ? "被咬" : null, injury.deepWounded ? "深伤" : null, injury.scratched ? "抓伤" : null, injury.cut ? "割伤" : null].filter(Boolean).join("、") || "伤口"}，未包扎）`);
+      lines.push(`伤势：${[parts, others.length > 0 ? others.join("、") : null].filter(Boolean).join("；")}`);
+    }
+    const weapon = state.equippedWeapon;
+    lines.push(
+      weapon
+        ? `武器：${weapon.name}（挥击 ${meters(weapon.maxRange)}，耐久 ${weapon.condition}/${weapon.conditionMax}，${weapon.twoHanded ? "双手" : "单手"}）`
+        : `武器：空手（徒手挥击 ${meters(reach)}）`,
+    );
+    const gaps = clothingGaps(state, items, inventoryResult !== null);
+    const worn = items.filter((item) => item.equipped).map(itemName);
+    lines.push(`衣着：${worn.length > 0 ? `已穿 ${worn.slice(0, 5).join("、")}` : "身上没穿什么"}${gaps.length > 0 ? `；${gaps.join("、")}` : ""}`);
+    const carriedWeapons = items.filter((item) => item.weapon && !item.weapon.ranged && !item.equipped).slice(0, 3);
+    if (carriedWeapons.length > 0) lines.push(`能换的武器：${carriedWeapons.map((item) => `${item.name}（编号 ${item.id}）`).join("、")}`);
+    const wearable = items.filter((item) => (item.clothing?.bodyLocation || item.bag) && !item.equipped).slice(0, 4);
+    if (wearable.length > 0) lines.push(`能穿的衣物：${wearable.map((item) => `${item.name}（编号 ${item.id}）`).join("、")}`);
+
+    lines.push(`僵尸：附近 ${zombies.length} 只（已加载区共 ${state.zombieCount} 只）`);
+    for (const zombie of reachable.slice(0, 4)) {
+      lines.push(` - 能打到：${meters(zombie.distance)}，${compassWord(state, zombie)}边${zombie.sameRoom ? "同屋" : zombie.sameBuilding ? "隔一道门/墙" : "屋外"}，${zombie.knockedDown ? "倒在地上" : zombie.targetsPlayer ? "正追我" : "还没发现我"}${zombie.id !== undefined ? `，编号 ${zombie.id}` : ""}`);
+    }
+    for (const zombie of hunting.slice(0, 3)) lines.push(` - 追我：${meters(zombie.distance)}，${compassWord(state, zombie)}边`);
+    const walledCount = walled.length;
+    if (walledCount > 0) lines.push(` - 隔着墙/关门 ${walledCount} 只（暂时够不到我）`);
+    const unaware = nearby.filter((zombie) => !zombie.targetsPlayer && !reachable.includes(zombie)).slice(0, 3);
+    for (const zombie of unaware) lines.push(` - 没察觉：${meters(zombie.distance)}，${compassWord(state, zombie)}边`);
+  } else {
+    lines.push("现场：读不到游戏状态（桥暂时没回话）");
+  }
+
+  lines.push("门窗（key 直接填进 door / climb_window）：");
+  if (doors.length === 0) lines.push(" - 附近没有门窗");
+  for (const door of doors.slice(0, 6)) {
+    const kind = door.type === "window" ? "窗" : "门";
+    const stateText = [door.open ? "开着" : "关着", door.locked ? "上锁" : null, door.barricaded ? "钉了木板" : null, door.type === "window" ? (door.climbable ? "可翻" : "不能翻") : null, door.hasCurtain ? (door.curtainOpen ? "窗帘开着" : "窗帘拉上") : null].filter(Boolean).join("、");
+    lines.push(` - ${door.objectKey}｜${kind}｜${stateText}｜${meters(door.distance)}${door.insideSquare ? "｜室内侧可操作" : ""}${door.exterior === false ? "｜屋内门" : ""}`);
+  }
+
+  lines.push("容器（containerKey；括号里是物品编号）：");
+  if (containers.length === 0) lines.push(" - 附近没有容器");
+  for (const container of containers.slice(0, 5)) {
+    const sample = container.items.slice(0, 4).map((item) => `${itemName(item)}（${item.id}）`).join("、");
+    lines.push(` - ${container.containerKey}｜${container.type}｜${meters(container.distance)}｜${container.items.length} 件${sample ? `：${sample}` : ""}`);
+  }
+
+  if (beds.length > 0) lines.push(`床：${beds.slice(0, 3).map((bed) => `${bed.objectKey}（${bed.bedType}，${meters(bed.distance)}${bed.inside ? "，室内" : "，室外"}）`).join("、")}`);
+  if (tvs.length > 0) lines.push(`电视：${tvs.slice(0, 2).map((tv) => `${tv.objectKey}（${meters(tv.distance)}${tv.powered ? "，通电" : "，没电"}）`).join("、")}`);
+  if (buildings.length > 0) {
+    const nearest = buildings.slice(0, 3).map((building) => `${building.residential ? "民宅" : "建筑"} ${meters(building.distance)}${building.loaded ? "" : "（没加载）"}，里面 ${building.zombiesInside} 只，附近 ${building.zombiesAround6} 只，${building.entrances.doorsUnlocked} 门没锁、${building.entrances.windowsClimbable} 窗可翻`);
+    lines.push(`周边：${buildings.length} 栋；${nearest.join("；")}`);
+  }
+
+  const plan = options.plan ?? null;
+  if (plan) {
+    const progress = options.progress ?? null;
+    const view = planView(plan, progress ?? {});
+    const step = view.nodes.find((node) => node.state === "current");
+    const stopped = step ? `第 ${view.nodes.indexOf(step) + 1} 步「${step.label}」` : "已经走完";
+    const hit = progress?.hitEvent ? EVENT_LABELS[progress.hitEvent] : null;
+    const whileLabel = progress?.whileThinking ? WHILE_THINKING_LABELS[progress.whileThinking] : null;
+    lines.push(`上一张图：${view.title}｜停在${stopped}${hit ? `｜遇到“${hit}”` : ""}${whileLabel ? `｜当时在做“${whileLabel}”` : ""}${view.thinking ? "｜正在等你重新安排" : ""}`);
+  }
+
+  const knownKeys = {
+    doors: doors.filter((door) => door.type !== "window").map((door) => door.objectKey),
+    windows: doors.filter((door) => door.type === "window").map((door) => door.objectKey),
+    containers: containers.map((container) => container.containerKey),
+    items: [...new Set([...items.map((item) => item.id), ...containers.flatMap((container) => container.items.map((item) => item.id))])].slice(0, 60),
+  };
+
+  return {
+    text: lines.join("\n"),
+    knownKeys,
+    zombies: { reachable: reachable.length, hunting: hunting.length, walled: walled.length, total: zombies.length },
+    raw: {
+      state,
+      doors,
+      containers: containers.map((container) => ({ containerKey: container.containerKey, type: container.type, distance: container.distance, items: container.items })),
+      beds: beds.map((bed) => ({ objectKey: bed.objectKey, bedType: bed.bedType, inside: bed.inside, distance: bed.distance, buildingDefId: bed.buildingDefId })),
+      buildings: buildings.map((building) => ({
+        name: building.buildingDefId ?? String(building.defId),
+        distance: building.distance,
+        residential: building.residential,
+        zombiesInside: building.zombiesInside,
+        zombiesAround6: building.zombiesAround6,
+        doorsUnlocked: building.entrances.doorsUnlocked,
+        windowsClimbable: building.entrances.windowsClimbable,
+        loaded: building.loaded,
+      })),
+      tvs: tvs.map((tv) => ({ objectKey: tv.objectKey, distance: tv.distance, powered: tv.powered, on: tv.on })),
+    },
+  };
+}
+
+export type { WhileThinkingAction };

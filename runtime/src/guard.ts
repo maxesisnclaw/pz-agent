@@ -12,7 +12,7 @@ export type Intent =
   | { kind: "maintain_needs"; eat?: boolean; drink?: boolean; bandage?: boolean }
   | { kind: "read_book"; itemId?: number };
 
-export type RejectReason = "curfew" | "zombie_near" | "no_safehouse" | "out_of_radius" | "radius_exceeds_policy" | "focus_not_scavenge" | "task_running" | "paused" | "not_in_game" | "logged_out" | "bridge_error";
+export type RejectReason = "curfew" | "zombie_near" | "no_safehouse" | "out_of_radius" | "radius_exceeds_policy" | "focus_not_scavenge" | "task_running" | "paused" | "not_in_game" | "logged_out" | "bridge_error" | "singleplayer_plan_only";
 
 export type GuardVerdict = { ok: true } | { ok: false; reason: RejectReason; message: string };
 

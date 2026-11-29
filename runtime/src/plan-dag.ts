@@ -1,0 +1,660 @@
+/**
+ * One plan, submitted whole: an ordered, strictly one-directional graph of player-level actions.
+ *
+ * The whole design is: the thinking layer hands down one small graph ("1–6 steps, each step knows where it goes when
+ * something happens") and the thin local executor walks it. Nodes may only point forward, so the graph can never loop;
+ * every event a step can hit has a destination — either a later step or "I need to think" (`ask_l2:<action>`, which
+ * names what the body does meanwhile instead of standing still). Anything the author did not spell out is filled in
+ * deterministically: a normal finish goes to the next step (the last one to "stand still and let me think"), and every
+ * sudden event goes to the plan's default while-thinking action.
+ *
+ * This module is pure: no bridge, no clock, no I/O. `compilePlan` normalises what a model wrote (missing ids, string
+ * numbers, a bare `kite_away` where `ask_l2:kite_away` belongs, over-long labels) and refuses what is actually broken
+ * (empty plan, more than six steps, an edge pointing backwards or at a step that does not exist, an unknown action, a
+ * missing required field, a door/container/item key that is nowhere in the situation).
+ */
+
+export type WhileThinkingAction = "kite_away" | "kite_sprint" | "shove_or_fight" | "close_nearest_door" | "climb_escape_window" | "hold_and_finish" | "stand_still";
+
+export const WHILE_THINKING_ACTIONS: readonly WhileThinkingAction[] = [
+  "kite_away",
+  "kite_sprint",
+  "shove_or_fight",
+  "close_nearest_door",
+  "climb_escape_window",
+  "hold_and_finish",
+  "stand_still",
+];
+
+/** What the body does for the one to three seconds the thinking layer is busy. */
+export const WHILE_THINKING_LABELS: Record<WhileThinkingAction, string> = {
+  kite_away: "背向拉开",
+  kite_sprint: "快步脱离",
+  shove_or_fight: "迎战推击",
+  close_nearest_door: "顺手关门",
+  climb_escape_window: "翻逃生窗",
+  hold_and_finish: "先把手头的事做完",
+  stand_still: "原地警戒",
+};
+
+export type DagEvent = "ok" | "blocked" | "zombie_1" | "zombie_2plus" | "zombie_unaware" | "spotted" | "bleeding" | "low_endurance";
+
+export const DAG_EVENTS: readonly DagEvent[] = ["ok", "blocked", "zombie_1", "zombie_2plus", "zombie_unaware", "spotted", "bleeding", "low_endurance"];
+
+/** Events the executor watches for while a step runs, most urgent first. `ok` and `blocked` are the step's own result. */
+export const LIVE_EVENTS: readonly Exclude<DagEvent, "ok">[] = ["zombie_2plus", "zombie_1", "bleeding", "spotted", "zombie_unaware", "low_endurance"];
+
+export const EVENT_LABELS: Record<DagEvent, string> = {
+  ok: "顺利做完",
+  blocked: "被挡住",
+  zombie_1: "一只僵尸贴脸",
+  zombie_2plus: "两只以上僵尸贴脸",
+  zombie_unaware: "附近有没察觉的僵尸",
+  spotted: "被僵尸盯上",
+  bleeding: "身上在流血",
+  low_endurance: "耐力见底",
+};
+
+export type DoorOperation = "open" | "close" | "lock" | "unlock" | "curtain_close" | "curtain_open";
+/** What the step asks the body to do. Every one of these is a single player-level action, nothing scripted. */
+export type DagAction =
+  | { type: "move_to"; x: number; y: number; z?: number; run?: boolean; sneak?: boolean; arrivalRadius?: number }
+  | { type: "flee"; distance?: number; run?: boolean }
+  | { type: "door"; key: string; op: DoorOperation; preferSide?: "inside" | "any" }
+  | { type: "climb_window"; key: string }
+  | { type: "fight_nearest"; maxSwings?: number; targetId?: number }
+  | { type: "loot_nearby"; containerKey?: string; take?: number[]; maxItems?: number }
+  | { type: "store_loot"; containerKey?: string }
+  | { type: "equip_weapon"; itemId?: number }
+  | { type: "wear_clothing"; itemId?: number }
+  | { type: "maintain_needs"; eat?: boolean; drink?: boolean; bandage?: boolean }
+  | { type: "sleep"; bedKey?: string }
+  | { type: "watch_tv"; tvKey?: string }
+  | { type: "wait"; seconds?: number; sit?: boolean };
+
+export type DagActionType = DagAction["type"];
+
+export const DAG_ACTION_TYPES: readonly DagActionType[] = [
+  "move_to",
+  "flee",
+  "door",
+  "climb_window",
+  "fight_nearest",
+  "loot_nearby",
+  "store_loot",
+  "equip_weapon",
+  "wear_clothing",
+  "maintain_needs",
+  "sleep",
+  "watch_tv",
+  "wait",
+];
+
+/** One step: what to do, and where to go when a named event happens. `branches` is the filled-in table. */
+export interface DagNode {
+  id: string;
+  label: string;
+  action: DagAction;
+  /** What the author wrote (`ok` is implicit when omitted). */
+  on: Partial<Record<DagEvent, string>>;
+  /** Every event → destination; `ask_l2:<action>` means "wake the thinking layer and do this meanwhile". */
+  branches: Record<DagEvent, string>;
+}
+
+export interface PlanSubmission {
+  title: string;
+  reason: string;
+  defaultWhileThinking: WhileThinkingAction;
+  nodes: unknown[];
+}
+
+export interface CompiledPlan {
+  title: string;
+  reason: string;
+  defaultWhileThinking: WhileThinkingAction;
+  nodes: DagNode[];
+  /** Human-readable notes about what normalisation changed (empty when the model wrote it exactly). */
+  notes: string[];
+}
+
+/** Keys that actually exist in the situation, so a hallucinated one is refused with a reason rather than acted on. */
+export interface KnownKeys {
+  doors?: readonly string[];
+  windows?: readonly string[];
+  containers?: readonly string[];
+  items?: readonly (string | number)[];
+}
+
+export interface CompileContext {
+  knownKeys?: KnownKeys;
+}
+
+export type CompileResult =
+  | { ok: true; plan: CompiledPlan; notes: string[] }
+  | { ok: false; error: string; issues: string[]; hint: string };
+
+export const MAX_NODES = 6;
+const MAX_LABEL_CHARS = 24;
+const MAX_ISSUES = 8;
+const ASK_PREFIX = "ask_l2:";
+/**
+ * Words models reach for when they mean one of the seven while-thinking actions. Mapping them is a normalisation, not a
+ * free choice: "flee" is a sprint away, "fight" is a shove, "close the door" is the door action, and so on.
+ */
+const WHILE_THINKING_ALIASES: Record<string, WhileThinkingAction> = {
+  kite: "kite_away",
+  retreat: "kite_away",
+  back_off: "kite_away",
+  backoff: "kite_away",
+  keep_distance: "kite_away",
+  flee: "kite_sprint",
+  run: "kite_sprint",
+  run_away: "kite_sprint",
+  sprint: "kite_sprint",
+  escape: "kite_sprint",
+  fight: "shove_or_fight",
+  attack: "shove_or_fight",
+  shove: "shove_or_fight",
+  push: "shove_or_fight",
+  close_door: "close_nearest_door",
+  shut_door: "close_nearest_door",
+  door: "close_nearest_door",
+  climb: "climb_escape_window",
+  climb_window: "climb_escape_window",
+  window: "climb_escape_window",
+  hold: "hold_and_finish",
+  finish: "hold_and_finish",
+  continue: "hold_and_finish",
+  keep_doing: "hold_and_finish",
+  wait: "stand_still",
+  stand: "stand_still",
+  stay: "stand_still",
+  guard: "stand_still",
+  none: "stand_still",
+};
+
+/** A while-thinking action, accepting the words a model actually writes. */
+function resolveWhileAction(text: string): WhileThinkingAction | null {
+  const key = snakeCase(text);
+  return WHILE_THINKING_ACTIONS.find((candidate) => candidate === key) ?? WHILE_THINKING_ALIASES[key] ?? null;
+}
+
+/** A destination the executor understands: a later step's id, or `ask_l2:<while-thinking action>`. */
+export const isAskTarget = (target: string): boolean => target.startsWith(ASK_PREFIX);
+export const askTargetAction = (target: string): WhileThinkingAction | null => {
+  if (!isAskTarget(target)) return null;
+  const action = target.slice(ASK_PREFIX.length) as WhileThinkingAction;
+  return WHILE_THINKING_ACTIONS.includes(action) ? action : null;
+};
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** `10`, `"10"`, `10.0` → 10; anything else → null. Models write coordinates as strings often enough to matter. */
+function toNumber(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value.trim());
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function toBoolean(value: unknown): boolean | null {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const text = value.trim().toLowerCase();
+    if (text === "true" || text === "yes" || text === "1") return true;
+    if (text === "false" || text === "no" || text === "0") return false;
+  }
+  return null;
+}
+
+const snakeCase = (value: string): string =>
+  value
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[\s-]+/g, "_")
+    .toLowerCase();
+
+const trimLabel = (value: unknown): string | null => {
+  if (typeof value !== "string") return null;
+  const text = value.replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  return text.length > MAX_LABEL_CHARS ? `${text.slice(0, MAX_LABEL_CHARS - 1)}…` : text;
+};
+
+/** How a step reads in the viewer's words, used when the author left the label out. */
+export function actionLabel(action: DagAction): string {
+  switch (action.type) {
+    case "move_to":
+      return "走到指定位置";
+    case "flee":
+      return action.run === false ? "背向撤离" : "跑开";
+    case "door": {
+      const names: Record<DoorOperation, string> = { open: "开门", close: "关门", lock: "锁门", unlock: "开锁", curtain_close: "拉窗帘", curtain_open: "拉开窗帘" };
+      return names[action.op];
+    }
+    case "climb_window":
+      return "翻窗";
+    case "fight_nearest":
+      return "迎战僵尸";
+    case "loot_nearby":
+      return "翻找物资";
+    case "store_loot":
+      return "把东西放回箱子";
+    case "equip_weapon":
+      return "拿武器";
+    case "wear_clothing":
+      return "穿上衣物";
+    case "maintain_needs":
+      return action.bandage && !action.eat && !action.drink ? "包扎伤口" : action.eat ? "吃点东西" : action.drink ? "喝点水" : "处理吃喝伤势";
+    case "sleep":
+      return "睡觉";
+    case "watch_tv":
+      return "看电视";
+    case "wait":
+      return action.sit ? "坐下缓一缓" : "原地等一会";
+  }
+}
+
+const KNOWN_DOOR_OPS: readonly DoorOperation[] = ["open", "close", "lock", "unlock", "curtain_close", "curtain_open"];
+const KEY_PATTERN = /^(door|window|obj|container|floor|vehicle|veh):/i;
+
+interface ActionParse {
+  action: DagAction | null;
+  issues: string[];
+  notes: string[];
+}
+
+/** Reads one action object leniently: every required field is checked, every numeric/boolean string is converted. */
+export function parseAction(raw: unknown, step: number): ActionParse {
+  const issues: string[] = [];
+  const notes: string[] = [];
+  const at = `第 ${step} 步`;
+  if (typeof raw === "string") {
+    return { action: null, issues: [`${at}的 action 必须是一个对象，例如 {"type":"move_to","x":100,"y":100}；只写了“${raw}”`], notes };
+  }
+  if (!isObject(raw)) return { action: null, issues: [`${at}缺少 action 对象`], notes };
+  // tolerate a flat node ({"type":"move_to","x":..}) and a nested {"action":{"type":"..."}}
+  const body = isObject(raw.action) ? raw.action : raw;
+  const typeText = [body.type, body.kind, body.action].find((value) => typeof value === "string") as string | undefined;
+  const type = typeText ? snakeCase(typeText) : "";
+  if (!type) return { action: null, issues: [`${at}的 action 缺少 type；可用：${DAG_ACTION_TYPES.join("、")}`], notes };
+  if (!(DAG_ACTION_TYPES as readonly string[]).includes(type)) {
+    return { action: null, issues: [`${at}的动作“${typeText}”不认识；可用：${DAG_ACTION_TYPES.join("、")}`], notes };
+  }
+  const num = (key: string): number | null => (body[key] === undefined || body[key] === null ? null : toNumber(body[key]));
+  const bool = (key: string): boolean | null => (body[key] === undefined || body[key] === null ? null : toBoolean(body[key]));
+  const str = (key: string): string | null => {
+    const value = body[key];
+    return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+  };
+
+  switch (type as DagActionType) {
+    case "move_to": {
+      const x = num("x");
+      const y = num("y");
+      if (x === null || y === null) return { action: null, issues: [`${at}的 move_to 需要 x 和 y（格子坐标，数字）`], notes };
+      const action: DagAction = { type: "move_to", x, y };
+      const z = num("z");
+      if (z !== null) action.z = z;
+      const run = bool("run");
+      if (run !== null) action.run = run;
+      const sneak = bool("sneak");
+      if (sneak !== null) action.sneak = sneak;
+      const arrivalRadius = num("arrivalRadius");
+      if (arrivalRadius !== null) {
+        if (arrivalRadius < 0.2 || arrivalRadius > 3) return { action: null, issues: [`${at}的 arrivalRadius 要在 0.2 到 3 之间（米）`], notes };
+        action.arrivalRadius = arrivalRadius;
+      }
+      return { action, issues, notes };
+    }
+    case "flee": {
+      const action: DagAction = { type: "flee" };
+      const distance = num("distance");
+      if (distance !== null) {
+        if (distance < 1 || distance > 40) return { action: null, issues: [`${at}的 flee.distance 要在 1 到 40 米之间`], notes };
+        action.distance = distance;
+      }
+      const run = bool("run");
+      if (run !== null) action.run = run;
+      return { action, issues, notes };
+    }
+    case "door": {
+      const key = str("key") ?? str("objectKey") ?? str("object_key");
+      if (!key) return { action: null, issues: [`${at}的 door 需要 key（场景里给出的门窗 key，例如 door:front）`], notes };
+      const rawOp = str("op") ?? str("operation");
+      const op = rawOp ? snakeCase(rawOp) : "";
+      if (!(KNOWN_DOOR_OPS as readonly string[]).includes(op)) {
+        return { action: null, issues: [`${at}的 door.op 只能是 ${KNOWN_DOOR_OPS.join("、")}；收到“${rawOp ?? "空"}”`], notes };
+      }
+      const action: DagAction = { type: "door", key, op: op as DoorOperation };
+      const side = str("preferSide") ?? str("side");
+      if (side) {
+        const normalized = snakeCase(side);
+        if (normalized !== "inside" && normalized !== "any") return { action: null, issues: [`${at}的 door.preferSide 只能是 inside 或 any`], notes };
+        action.preferSide = normalized;
+      }
+      return { action, issues, notes };
+    }
+    case "climb_window": {
+      const key = str("key") ?? str("objectKey") ?? str("object_key");
+      if (!key) return { action: null, issues: [`${at}的 climb_window 需要 key（场景里给出的可翻窗 key）`], notes };
+      return { action: { type: "climb_window", key }, issues, notes };
+    }
+    case "fight_nearest": {
+      const action: DagAction = { type: "fight_nearest" };
+      const maxSwings = num("maxSwings");
+      if (maxSwings !== null) {
+        if (maxSwings < 1 || maxSwings > 12) return { action: null, issues: [`${at}的 maxSwings 要在 1 到 12 之间`], notes };
+        action.maxSwings = Math.round(maxSwings);
+      }
+      const targetId = num("targetId");
+      if (targetId !== null) action.targetId = Math.round(targetId);
+      return { action, issues, notes };
+    }
+    case "loot_nearby": {
+      const action: DagAction = { type: "loot_nearby" };
+      const containerKey = str("containerKey") ?? str("container_key");
+      if (containerKey) action.containerKey = containerKey;
+      const takeRaw = body.take;
+      if (Array.isArray(takeRaw)) {
+        const take: number[] = [];
+        for (const entry of takeRaw) {
+          const id = toNumber(entry);
+          if (id === null) return { action: null, issues: [`${at}的 take 里只有物品编号（数字），收到“${String(entry)}”`], notes };
+          take.push(Math.round(id));
+        }
+        if (take.length > 0) action.take = take;
+      } else if (takeRaw !== undefined && takeRaw !== null) {
+        const single = toNumber(takeRaw);
+        if (single === null) return { action: null, issues: [`${at}的 take 要写成物品编号的数组，例如 [123, 456]`], notes };
+        action.take = [Math.round(single)];
+      }
+      const maxItems = num("maxItems");
+      if (maxItems !== null) {
+        if (maxItems < 1 || maxItems > 20) return { action: null, issues: [`${at}的 maxItems 要在 1 到 20 之间`], notes };
+        action.maxItems = Math.round(maxItems);
+      }
+      return { action, issues, notes };
+    }
+    case "store_loot": {
+      const action: DagAction = { type: "store_loot" };
+      const containerKey = str("containerKey") ?? str("container_key");
+      if (containerKey) action.containerKey = containerKey;
+      return { action, issues, notes };
+    }
+    case "equip_weapon": {
+      const action: DagAction = { type: "equip_weapon" };
+      const itemId = num("itemId");
+      if (itemId !== null) action.itemId = Math.round(itemId);
+      return { action, issues, notes };
+    }
+    case "wear_clothing": {
+      const action: DagAction = { type: "wear_clothing" };
+      const itemId = num("itemId");
+      if (itemId !== null) action.itemId = Math.round(itemId);
+      return { action, issues, notes };
+    }
+    case "maintain_needs": {
+      const action: DagAction = { type: "maintain_needs" };
+      for (const flag of ["eat", "drink", "bandage"] as const) {
+        const value = bool(flag);
+        if (value !== null) action[flag] = value;
+      }
+      return { action, issues, notes };
+    }
+    case "sleep": {
+      const action: DagAction = { type: "sleep" };
+      const bedKey = str("bedKey") ?? str("key");
+      if (bedKey) action.bedKey = bedKey;
+      return { action, issues, notes };
+    }
+    case "watch_tv": {
+      const action: DagAction = { type: "watch_tv" };
+      const tvKey = str("tvKey") ?? str("key");
+      if (tvKey) action.tvKey = tvKey;
+      return { action, issues, notes };
+    }
+    case "wait": {
+      const action: DagAction = { type: "wait" };
+      const seconds = num("seconds");
+      if (seconds !== null) {
+        if (seconds < 0.05 || seconds > 600) return { action: null, issues: [`${at}的 wait.seconds 要在 0.05 到 600 秒之间（想坐下歇几分钟就写几百秒，出事会自动被打断）`], notes };
+        action.seconds = seconds;
+      }
+      const sit = bool("sit");
+      if (sit !== null) action.sit = sit;
+      return { action, issues, notes };
+    }
+  }
+  return { action: null, issues: [`${at}的动作“${type}”不认识；可用：${DAG_ACTION_TYPES.join("、")}`], notes };
+}
+
+/** `ask_l2`, `ask_l2:kite_away` and a bare `kite_away` all mean the same thing. */
+function normalizeTarget(raw: unknown, step: number, indexOf: (id: string) => number): { target: string | null; issues: string[]; notes: string[] } {
+  const issues: string[] = [];
+  const notes: string[] = [];
+  if (typeof raw !== "string" || raw.trim() === "") return { target: null, issues: [`第 ${step} 步的分支目标必须是非空字符串（后续步骤的 id，或 ask_l2:<空档动作>）`], notes };
+  const text = raw.trim();
+  const lower = text.toLowerCase();
+  if (lower === "ask_l2" || lower === "ask_l2:" || lower === "ask") return { target: null, issues: [], notes: [`第 ${step} 步的 ask_l2 缺少空档动作，按默认处理`] };
+  if (lower.startsWith(ASK_PREFIX)) {
+    const written = text.slice(ASK_PREFIX.length);
+    const resolved = resolveWhileAction(written);
+    if (!resolved) {
+      return {
+        target: null,
+        issues: [`第 ${step} 步的 ask_l2 空档动作“${written}”不认识；可用：${WHILE_THINKING_ACTIONS.join("、")}`],
+        notes,
+      };
+    }
+    if (written !== resolved) notes.push(`第 ${step} 步的空档动作“${written}”按 ${resolved} 处理`);
+    return { target: `${ASK_PREFIX}${resolved}`, issues, notes };
+  }
+  // a bare while-thinking action is a common shorthand for "think, and do this meanwhile"
+  const whileAction = resolveWhileAction(text);
+  if (whileAction) return { target: `${ASK_PREFIX}${whileAction}`, issues, notes: [`第 ${step} 步的“${text}”按空档动作处理`] };
+  const index = indexOf(text);
+  if (index < 0) return { target: null, issues: [`第 ${step} 步指向了不存在的步骤 id“${text}”；只能指向后面的步骤 id 或 ask_l2:<空档动作>`], notes };
+  if (index <= step - 1) return { target: null, issues: [`第 ${step} 步的“${text}”在第 ${index + 1} 步，只能往后跳（这张图不允许回头，避免绕圈）`], notes };
+  return { target: text, issues, notes };
+}
+
+function keyIssue(kind: "门/窗" | "容器" | "物品", value: string, available: readonly (string | number)[]): string | null {
+  if (available.length === 0) return null;
+  const names = available.map((entry) => String(entry));
+  if (names.includes(value)) return null;
+  const sample = names.slice(0, 8).join("、");
+  return `${kind} key“${value}”在现场里不存在；现场可用的：${sample}${names.length > 8 ? " 等" : ""}`;
+}
+
+/**
+ * Turn whatever the model wrote into a plan the executor can walk, or explain exactly what to fix.
+ *
+ * The context carries `knownKeys` from the live situation: a key shaped like an engine key (`door:…`, `obj:…`) that is
+ * not in that list is a hallucination, not a plan, so the submission is refused with the available keys listed. Keys
+ * that do not look like engine keys are left alone (they may name something outside the scanned radius).
+ */
+export function compilePlan(raw: unknown, context: CompileContext = {}): CompileResult {
+  const fail = (error: string, issues: string[], hint: string): CompileResult => ({ ok: false, error, issues: issues.slice(0, MAX_ISSUES), hint });
+  if (!isObject(raw)) return fail("计划必须是一个对象", ["收到的不是对象"], '把 title、reason、default_while_thinking、nodes 放进一个 JSON 对象里');
+  const body = isObject(raw.plan) ? raw.plan : raw;
+  const rawNodes = body.nodes;
+  if (!Array.isArray(rawNodes)) return fail("缺少 nodes", ["计划里没有 nodes 数组"], "nodes 是一个 1 到 6 项的数组，每项写一步要做的事");
+  if (rawNodes.length === 0) return fail("计划是空的", ["nodes 是空数组：至少写一步"], "至少写一步；不确定就写 {\"type\":\"wait\",\"seconds\":3} 原地观望");
+  if (rawNodes.length > MAX_NODES) return fail(`一张图最多 ${MAX_NODES} 步`, [`收到 ${rawNodes.length} 步`], "把不重要的步骤删掉，或拆成两张图分开下");
+
+  const notes: string[] = [];
+  const issues: string[] = [];
+  const ids: string[] = [];
+  const actions: (DagAction | null)[] = [];
+  const labels: string[] = [];
+  const ons: Array<Record<string, unknown>> = [];
+
+  for (let i = 0; i < rawNodes.length; i++) {
+    const node = rawNodes[i];
+    const step = i + 1;
+    if (!isObject(node)) {
+      issues.push(`第 ${step} 步不是一个对象`);
+      ids.push(`n${step}`);
+      actions.push(null);
+      labels.push(`第 ${step} 步`);
+      ons.push({});
+      continue;
+    }
+    let id = typeof node.id === "string" && node.id.trim() !== "" ? node.id.trim() : typeof node.id === "number" ? String(node.id) : "";
+    if (!id) {
+      id = `n${step}`;
+      notes.push(`第 ${step} 步没有 id，自动补成 ${id}`);
+    }
+    if (ids.includes(id)) issues.push(`步骤 id“${id}”重复了；每步的 id 必须唯一`);
+    ids.push(id);
+    const parsed = parseAction(node, step);
+    issues.push(...parsed.issues);
+    notes.push(...parsed.notes);
+    actions.push(parsed.action);
+    const label = trimLabel(node.label) ?? (parsed.action ? actionLabel(parsed.action) : null);
+    labels.push(label ?? `第 ${step} 步`);
+    ons.push(isObject(node.on) ? node.on : isObject(node.branches) ? node.branches : {});
+  }
+
+  const defaultRaw = body.default_while_thinking ?? body.defaultWhileThinking ?? body.while_thinking;
+  let defaultWhileThinking: WhileThinkingAction = "kite_away";
+  if (typeof defaultRaw === "string" && defaultRaw.trim() !== "") {
+    const written = defaultRaw.trim().replace(new RegExp(`^${ASK_PREFIX}`, "i"), "");
+    const match = resolveWhileAction(written);
+    if (match) {
+      defaultWhileThinking = match;
+      if (written !== match) notes.push(`default_while_thinking“${defaultRaw}”按 ${match} 处理`);
+    } else notes.push(`default_while_thinking“${defaultRaw}”不认识，按 kite_away 处理`);
+  } else {
+    notes.push("没有写 default_while_thinking，按 kite_away 处理");
+  }
+
+  if (issues.length > 0) {
+    return fail("有的步骤写法不对", issues, "按 issues 逐条改：动作类型、必填字段、数字格式；改完把整张图重新提交一次");
+  }
+
+  const indexOf = (id: string): number => ids.indexOf(id);
+  const nodes: DagNode[] = [];
+  for (let i = 0; i < rawNodes.length; i++) {
+    const step = i + 1;
+    const on: Partial<Record<DagEvent, string>> = {};
+    for (const [rawEvent, rawTarget] of Object.entries(ons[i]!)) {
+      const eventKey = snakeCase(rawEvent);
+      const event = (DAG_EVENTS as readonly string[]).includes(eventKey) ? (eventKey as DagEvent) : null;
+      if (!event) {
+        issues.push(`第 ${step} 步的 on 里“${rawEvent}”不是能识别的事件；可用：${DAG_EVENTS.join("、")}`);
+        continue;
+      }
+      if (rawTarget === undefined || rawTarget === null) continue;
+      const normalized = normalizeTarget(rawTarget, step, indexOf);
+      issues.push(...normalized.issues);
+      notes.push(...normalized.notes);
+      if (normalized.target) on[event] = normalized.target;
+    }
+    const branches = {} as Record<DagEvent, string>;
+    const next = i + 1 < ids.length ? ids[i + 1]! : `${ASK_PREFIX}stand_still`;
+    for (const event of DAG_EVENTS) {
+      branches[event] = on[event] ?? (event === "ok" ? next : `${ASK_PREFIX}${defaultWhileThinking}`);
+    }
+    nodes.push({ id: ids[i]!, label: labels[i]!, action: actions[i]!, on, branches });
+  }
+  if (issues.length > 0) {
+    return fail("有的分支指向不对", issues, "分支只能指向后面的步骤 id（不能指自己或更早的步骤）或 ask_l2:<空档动作>；不需要写的分支直接省略");
+  }
+
+  // keys that look like engine keys must be real: a made-up door is worse than a refusal
+  const known = context.knownKeys ?? {};
+  const openings = [...(known.doors ?? []), ...(known.windows ?? [])];
+  for (const [i, node] of nodes.entries()) {
+    const step = i + 1;
+    const action = node.action;
+    if ((action.type === "door" || action.type === "climb_window") && KEY_PATTERN.test(action.key)) {
+      const problem = keyIssue("门/窗", action.key, openings);
+      if (problem) issues.push(`第 ${step} 步：${problem}`);
+      if (action.type === "climb_window" && (known.doors ?? []).includes(action.key) && !(known.windows ?? []).includes(action.key)) {
+        issues.push(`第 ${step} 步：${action.key} 是门不是窗，翻不过去；用现场列出的窗 key`);
+      }
+    }
+    if ((action.type === "loot_nearby" || action.type === "store_loot") && action.containerKey && KEY_PATTERN.test(action.containerKey)) {
+      const problem = keyIssue("容器", action.containerKey, known.containers ?? []);
+      if (problem) issues.push(`第 ${step} 步：${problem}`);
+    }
+    const itemId = action.type === "equip_weapon" || action.type === "wear_clothing" ? action.itemId : action.type === "loot_nearby" ? action.take?.[0] : undefined;
+    if (itemId !== undefined && known.items && known.items.length > 0) {
+      const problem = keyIssue("物品", String(itemId), known.items);
+      if (problem) issues.push(`第 ${step} 步：${problem}`);
+    }
+  }
+  if (issues.length > 0) {
+    return fail("有的 key 在现场里不存在", issues, "只引用现场清单里给出的 key / 物品编号；没有合适的就改成不依赖它的做法");
+  }
+
+  const title = trimLabel(body.title) ?? "下一步";
+  const reason = typeof body.reason === "string" ? body.reason.replace(/\s+/g, " ").trim().slice(0, 120) : "";
+  return { ok: true, plan: { title, reason, defaultWhileThinking, nodes, notes }, notes };
+}
+
+// ---- what the screen shows -------------------------------------------------------------------------------------------
+
+export type PlanNodeState = "done" | "current" | "pending" | "skipped";
+
+export interface PlanProgress {
+  currentNodeId: string | null;
+  states: Record<string, PlanNodeState>;
+  /** The event that ended the step being shown (`ok`/`blocked` included). */
+  hitEvent: DagEvent | null;
+  thinking: boolean;
+  whileThinking: WhileThinkingAction | null;
+  triggerNote: string | null;
+}
+
+export interface PlanView {
+  title: string;
+  reason: string;
+  nodes: Array<{ id: string; label: string; state: PlanNodeState }>;
+  activeBranches: Array<{ conditionLabel: string; targetLabel: string; isAskL2: boolean; hit: boolean }>;
+  thinking: boolean;
+  whileThinkingLabel: string | null;
+  triggerNote: string | null;
+}
+
+/** The destination in the viewer's words: a later step's label, or "let me think while doing X". */
+function targetLabel(plan: CompiledPlan, target: string): string {
+  if (isAskTarget(target)) {
+    const action = askTargetAction(target);
+    return action ? `我再看一眼（${WHILE_THINKING_LABELS[action]}）` : "我再看一眼";
+  }
+  return plan.nodes.find((node) => node.id === target)?.label ?? "后面的步骤";
+}
+
+/**
+ * The snapshot `/overlay` and the control surface draw: the step strip with its states, the branches the current step
+ * actually plans for, and whether the character is thinking (with what the body is doing meanwhile). Nothing here says
+ * "L1", "L2", "DAG", "node" or "ask_l2" — those are engine words, not player words.
+ */
+export function planView(plan: CompiledPlan, progress: Partial<PlanProgress> = {}): PlanView {
+  const current = progress.currentNodeId ?? null;
+  const node = current ? plan.nodes.find((entry) => entry.id === current) ?? null : null;
+  const hit = progress.hitEvent ?? null;
+  const branches = node
+    ? DAG_EVENTS.filter((event) => node.on[event] !== undefined)
+        .map((event) => ({ conditionLabel: EVENT_LABELS[event], targetLabel: targetLabel(plan, node.on[event]!), isAskL2: isAskTarget(node.on[event]!), hit: event === hit }))
+        .slice(0, 4)
+    : [];
+  return {
+    title: plan.title,
+    reason: plan.reason,
+    nodes: plan.nodes.map((entry) => ({
+      id: entry.id,
+      label: entry.label,
+      state: progress.states?.[entry.id] ?? (entry.id === current ? "current" : "pending"),
+    })),
+    activeBranches: branches,
+    thinking: progress.thinking === true,
+    whileThinkingLabel: progress.whileThinking ? WHILE_THINKING_LABELS[progress.whileThinking] : null,
+    triggerNote: progress.triggerNote ?? null,
+  };
+}

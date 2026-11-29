@@ -1,0 +1,301 @@
+import { describe, expect, test } from "bun:test";
+import { DagExecutor, type PlanWake } from "../src/dag-executor";
+import { EventQueue } from "../src/events";
+import { L1Engine } from "../src/l1-engine";
+import { compilePlan } from "../src/plan-dag";
+import { PolicyStore } from "../src/policy";
+import { door, FakeBridge, HOME, item } from "./fake-bridge";
+import { sleep, until } from "./harness";
+
+const plan = (raw: unknown, context?: Parameters<typeof compilePlan>[1]) => {
+  const result = compilePlan(raw, context);
+  if (!result.ok) throw new Error(`${result.error}: ${result.issues.join(" / ")}`);
+  return result.plan;
+};
+
+function rig(bridge = new FakeBridge({ multiplayer: false })) {
+  const wakes: PlanWake[] = [];
+  const notes: string[] = [];
+  const kills: string[] = [];
+  const exec = new DagExecutor({ bridge, pollMs: 5, onAskL2: (wake) => wakes.push(wake), onNote: (text) => notes.push(text), onKill: (kind) => kills.push(kind) });
+  return { bridge, exec, wakes, notes, kills };
+}
+
+const frontDoor = (extra: Partial<ReturnType<typeof door>> = {}) => door("door:front", "door", HOME.x + 1, HOME.y, extra);
+
+/** Every step has run or been skipped: the plan has handed back for the next one (it is not necessarily discarded). */
+const settled = (exec: DagExecutor): boolean => {
+  const view = exec.planView;
+  if (!view) return true;
+  return view.nodes.every((node) => node.state === "done" || node.state === "skipped");
+};
+
+describe("plan executor: walking the steps", () => {
+  test("the steps run in order and the plan finishes on its own", async () => {
+    const { bridge, exec } = rig();
+    bridge.doorList = [frontDoor({ insideSquare: { x: HOME.x + 1, y: HOME.y, z: 0 } })];
+    exec.load(
+      plan({
+        title: "先把门关好",
+        nodes: [
+          { action: { type: "wait", seconds: 0.05, sit: true }, label: "缓一下" },
+          { action: { type: "door", key: "door:front", op: "close" }, label: "关门" },
+        ],
+      }),
+    );
+    await until(() => settled(exec), 3_000, "the plan to settle");
+    expect(exec.planView?.thinking).toBe(true);
+    const names = bridge.calls.map((call) => call.name);
+    expect(names.indexOf("sitRest")).toBeLessThan(names.indexOf("doorToggle"));
+    expect(bridge.called("doorToggle")[0]!.args).toMatchObject({ objectKey: "door:front", op: "close" });
+    // the last step hands back instead of inventing a follow-up
+    expect(exec.planView?.triggerNote ?? "").toContain("等你安排下一步");
+  });
+
+  test("a live event whose branch points at a later step stops the step and jumps there at once", async () => {
+    const { bridge, exec } = rig();
+    bridge.doorList = [frontDoor()];
+    exec.load(
+      plan({
+        nodes: [
+          { id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "n3" } },
+          { id: "n2", action: { type: "door", key: "door:front", op: "open" } },
+          { id: "n3", action: { type: "door", key: "door:front", op: "close" } },
+        ],
+      }),
+    );
+    await sleep(30);
+    const at = Date.now();
+    bridge.setZombies([{ id: 1, distance: 1.5, x: HOME.x + 1.5, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
+    await until(() => bridge.called("doorToggle").length > 0, 1_500, "the jump target");
+    expect(Date.now() - at).toBeLessThan(1_000); // the three-second wait was cut, not waited out
+    expect(bridge.called("doorToggle").map((call) => (call.args as { op: string }).op)).toEqual(["close"]); // n2 skipped
+  });
+
+  test("blocked by the game routes to its branch: the thinking layer is woken and the body does the while action", async () => {
+    const { bridge, exec, wakes } = rig();
+    exec.load(
+      plan({
+        default_while_thinking: "stand_still",
+        nodes: [
+          { id: "n1", label: "开门", action: { type: "door", key: "door:gone", op: "open" }, on: { blocked: "ask_l2:stand_still" } },
+          { id: "n2", action: { type: "wait", seconds: 0.05 } },
+        ],
+      }),
+    );
+    await until(() => wakes.length > 0, 2_000, "the wake");
+    expect(wakes[0]).toMatchObject({ event: "blocked", whileThinking: "stand_still", source: "result", nodeId: "n1" });
+    expect(exec.planView?.thinking).toBe(true);
+    expect(bridge.called("stop").length).toBeGreaterThan(0);
+  });
+});
+
+describe("plan executor: the thinking gap never stands still", () => {
+  test("zombie on the character → wake with kite_away, the body backs off, a new plan takes over without a gap", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.doorList = [frontDoor()];
+    exec.load(
+      plan({
+        default_while_thinking: "kite_away",
+        nodes: [
+          { id: "n1", label: "等着", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:kite_away" } },
+          { id: "n2", action: { type: "door", key: "door:front", op: "close" } },
+        ],
+      }),
+    );
+    await sleep(20);
+    bridge.setZombies([{ id: 1, distance: 1.5, x: HOME.x + 1.5, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    expect(wakes[0]).toMatchObject({ event: "zombie_1", whileThinking: "kite_away", source: "live", nodeId: "n1", nodeLabel: "等着" });
+    expect(exec.planView).toMatchObject({ thinking: true, whileThinkingLabel: "背向拉开" });
+    // the kite ran: a walk away from the zombie, not a stand-still
+    await until(() => bridge.called("walkTo").length > 0, 1_500, "the kite walk");
+    expect(bridge.called("doorToggle")).toHaveLength(0);
+
+    // a new plan arrives: the body switches to it at once
+    bridge.setZombies([]);
+    exec.load(plan({ nodes: [{ action: { type: "door", key: "door:front", op: "close" } }] }));
+    await until(() => bridge.called("doorToggle").length > 0, 1_500, "the new plan to start");
+  });
+
+  test("shove_or_fight: the body shoves the one touching it down and stomps it while the thinking layer is called", async () => {
+    const { bridge, exec, wakes, kills } = rig();
+    bridge.setZombies([{ id: 7, distance: 1.2, x: HOME.x + 1.2, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
+    exec.load(
+      plan({
+        nodes: [
+          { id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:shove_or_fight" } },
+          { id: "n2", action: { type: "wait", seconds: 0.05 } },
+        ],
+      }),
+    );
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    expect(wakes[0]).toMatchObject({ event: "zombie_1", whileThinking: "shove_or_fight" });
+    await until(() => kills.length > 0, 3_000, "the kill");
+    expect(bridge.attacks.map((attack) => attack.mode)).toEqual(["shove", "stomp"]);
+    expect(kills).toEqual(["solo"]);
+  });
+
+  test("close_nearest_door: the open door next to the character is pulled shut", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.doorList = [frontDoor({ open: true, insideSquare: { x: HOME.x + 1, y: HOME.y, z: 0 } })];
+    exec.load(
+      plan({
+        nodes: [
+          { id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:close_nearest_door" } },
+          { id: "n2", action: { type: "wait", seconds: 0.05 } },
+        ],
+      }),
+    );
+    await sleep(20);
+    bridge.setZombies([{ id: 3, distance: 1.5, x: HOME.x + 1.5, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    await until(() => bridge.called("doorToggle").length > 0, 1_500, "the door");
+    expect(bridge.called("doorToggle")[0]!.args).toMatchObject({ objectKey: "door:front", op: "close", preferSide: "inside" });
+  });
+
+  test("climb_escape_window: the climbable window is the way out", async () => {
+    const { bridge, exec, wakes } = rig();
+    const window = door("window:side", "window", HOME.x, HOME.y - 1, { climbable: true });
+    bridge.doorList = [window];
+    bridge.windowDestinations.set("window:side", { x: HOME.x, y: HOME.y - 3, buildingId: 8 });
+    exec.load(
+      plan({
+        nodes: [
+          { id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:climb_escape_window" } },
+          { id: "n2", action: { type: "wait", seconds: 0.05 } },
+        ],
+      }),
+    );
+    await sleep(20);
+    bridge.setZombies([{ id: 4, distance: 1.5, x: HOME.x + 1.5, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    await until(() => bridge.called("climbWindow").length > 0, 2_000, "the climb");
+    expect(bridge.called("climbWindow")[0]!.args).toBe("window:side");
+  });
+
+  test("hold_and_finish: the step that is nearly done is allowed to finish before the new plan is waited for", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.walkMs = 250;
+    exec.load(
+      plan({
+        nodes: [
+          { id: "n1", label: "走回床边", action: { type: "move_to", x: HOME.x + 10, y: HOME.y }, on: { spotted: "ask_l2:hold_and_finish" } },
+          { id: "n2", action: { type: "wait", seconds: 0.05 } },
+        ],
+      }),
+    );
+    await sleep(20);
+    bridge.setZombies([{ id: 5, distance: 5, x: HOME.x + 5, y: HOME.y, targetsPlayer: true }]);
+    await until(() => wakes.length > 0, 2_000, "the wake");
+    expect(wakes[0]).toMatchObject({ event: "spotted", whileThinking: "hold_and_finish" });
+    await until(() => exec.planView?.thinking === true, 2_000, "the plan to wait for a new one");
+    // the walk was not cut: the character is standing on the target
+    expect(bridge.player.x).toBe(HOME.x + 10);
+    expect(bridge.player.y).toBe(HOME.y);
+  });
+});
+
+describe("plan executor: the player-level actions", () => {
+  test("bare hands: shove, then stomp the prone zombie", async () => {
+    const { bridge, exec, kills } = rig();
+    bridge.setZombies([{ id: 11, distance: 1.2, x: HOME.x + 1.2, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
+    exec.load(plan({ nodes: [{ action: { type: "fight_nearest" }, label: "打倒它" }] }));
+    await until(() => settled(exec), 4_000, "the fight");
+    expect(bridge.attacks.map((attack) => attack.mode)).toEqual(["shove", "stomp"]);
+    expect(kills).toEqual(["solo"]);
+  });
+
+  test("with a weapon: the best carried melee weapon is equipped and the walk stops inside the game's own reach", async () => {
+    const { bridge, exec, kills } = rig();
+    const crowbar = item(1, "Crowbar", "Crowbar", "Weapon", 1.5, { weapon: { maxDamage: 1.1, minDamage: 0.4, maxRange: 1.3, condition: 8, conditionMax: 10, twoHanded: false, ranged: false } });
+    bridge.inventoryItems = [crowbar];
+    bridge.setZombies([{ id: 12, distance: 2.6, x: HOME.x + 2.6, y: HOME.y, targetsPlayer: true, meleeReachable: false }]);
+    exec.load(plan({ nodes: [{ action: { type: "fight_nearest", maxSwings: 4 }, label: "拿撬棍解决" }] }));
+    await until(() => settled(exec), 5_000, "the fight");
+    expect(bridge.called("equipWeapon")[0]!.args).toBe(crowbar.id);
+    const walk = bridge.called("walkTo")[0]!.args as { arrivalRadius?: number };
+    expect(walk.arrivalRadius).toBeLessThanOrEqual(1.1);
+    expect(bridge.attacks.map((attack) => attack.mode)).toEqual(["melee", "stomp"]);
+    expect(kills).toEqual(["solo"]);
+  });
+
+  test("clothing: the first wearable item on the character is worn", async () => {
+    const { bridge, exec } = rig();
+    const shirt = item(2, "Shirt", "Shirt", "Clothing", 0.2, { clothing: { bodyLocation: "Torso" } });
+    bridge.inventoryItems = [shirt];
+    exec.load(plan({ nodes: [{ action: { type: "wear_clothing" }, label: "穿上衣" }] }));
+    await until(() => settled(exec), 3_000, "the plan");
+    expect(bridge.called("wearItem")[0]!.args).toBe(shirt.id);
+    expect(bridge.inventoryItems[0]!.equipped).toBe(true);
+  });
+
+  test("a door is locked from the inside, never from the street", async () => {
+    const { bridge, exec } = rig();
+    bridge.doorList = [frontDoor({ insideSquare: { x: HOME.x + 1, y: HOME.y, z: 0 } })];
+    exec.load(plan({ nodes: [{ action: { type: "door", key: "door:front", op: "lock" }, label: "锁门" }] }));
+    await until(() => settled(exec), 3_000, "the plan");
+    expect(bridge.called("doorToggle")[0]!.args).toMatchObject({ objectKey: "door:front", op: "lock", preferSide: "inside" });
+  });
+
+  test("stop freezes the plan: the step is cut and nothing else is touched", async () => {
+    const { bridge, exec } = rig();
+    bridge.doorList = [frontDoor()];
+    exec.load(plan({ nodes: [{ action: { type: "wait", seconds: 3 } }, { action: { type: "door", key: "door:front", op: "close" } }] }));
+    await sleep(30);
+    await exec.stop("paused");
+    await sleep(60);
+    expect(exec.planView).toBeNull();
+    expect(bridge.called("doorToggle")).toHaveLength(0);
+  });
+});
+
+describe("plan executor through the engine (single player)", () => {
+  test("the engine walks a submitted plan and nothing else moves the character", async () => {
+    const bridge = new FakeBridge({ multiplayer: false });
+    bridge.doorList = [frontDoor()];
+    const policy = new PolicyStore(null);
+    policy.update({ safehouse: { name: "屋", ...HOME, radius: 6 }, tvSchedule: { enabled: false } });
+    const engine = new L1Engine({ bridge, policy, events: new EventQueue(), options: { tickMs: 10, skillPollMs: 6, chatPollMs: 0, ambientScanMs: 0, planPollMs: 5 } });
+    await engine.tick();
+    const submitted = await engine.submitPlan({ title: "关门", nodes: [{ action: { type: "wait", seconds: 0.05 } }, { action: { type: "door", key: "door:front", op: "close" } }] });
+    expect(submitted.ok).toBe(true);
+    expect(engine.status().plan).toMatchObject({ title: "关门" });
+    await until(() => bridge.called("doorToggle").length > 0, 2_000, "the door");
+    await until(() => engine.planView()?.nodes.every((node) => node.state === "done") === true, 2_000, "the plan to run");
+  });
+
+  test("a plan that references a key the situation does not have is refused, and nothing starts", async () => {
+    const bridge = new FakeBridge({ multiplayer: false });
+    const policy = new PolicyStore(null);
+    policy.update({ safehouse: { name: "屋", ...HOME, radius: 6 }, tvSchedule: { enabled: false } });
+    const engine = new L1Engine({ bridge, policy, events: new EventQueue(), options: { tickMs: 10, skillPollMs: 6, chatPollMs: 0, ambientScanMs: 0, planPollMs: 5 } });
+    await engine.tick();
+    bridge.doorList = [frontDoor()];
+    const refused = await engine.submitPlan({ nodes: [{ action: { type: "door", key: "door:hallucinated", op: "open" } }] });
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.issues.join(" ")).toContain("door:hallucinated");
+    await sleep(30);
+    expect(engine.planView()).toBeNull();
+    expect(bridge.called("doorToggle")).toHaveLength(0);
+  });
+
+  test("death freezes the plan: no step runs after the death is seen", async () => {
+    const bridge = new FakeBridge({ multiplayer: false });
+    bridge.doorList = [frontDoor()];
+    const policy = new PolicyStore(null);
+    policy.update({ safehouse: { name: "屋", ...HOME, radius: 6 }, tvSchedule: { enabled: false } });
+    const engine = new L1Engine({ bridge, policy, events: new EventQueue(), options: { tickMs: 10, skillPollMs: 6, chatPollMs: 0, ambientScanMs: 0, planPollMs: 5 } });
+    await engine.tick();
+    expect((await engine.submitPlan({ nodes: [{ action: { type: "wait", seconds: 5 } }, { action: { type: "door", key: "door:front", op: "close" } }] })).ok).toBe(true);
+    const realHealth = bridge.health.bind(bridge);
+    bridge.health = async () => ({ ...(await realHealth()), playerDead: true });
+    await engine.tick();
+    expect(engine.status().dead).toBe(true);
+    expect(engine.planView()).toBeNull();
+    const before = bridge.calls.length;
+    await sleep(60);
+    await engine.tick();
+    expect(bridge.calls.slice(before).filter((call) => ["walkTo", "doorToggle", "attack", "transferItem"].includes(call.name))).toHaveLength(0);
+  });
+});

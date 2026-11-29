@@ -6,6 +6,7 @@ import type { GenerationStatus } from "./generations";
 import type { EngineStatus } from "./l1-engine";
 import { sceneKindFor, type SceneKind } from "./obs-controller";
 import type { Policy } from "./policy";
+import type { PlanView } from "./plan-dag";
 import { metersOf, type ShiftSummary } from "./shift";
 import type { TaskKind } from "./skills/context";
 import type { CostWindow } from "./token-cost";
@@ -127,6 +128,8 @@ export interface BroadcastView {
   zombie: { nearestMeters: number | null; indoors: number; around: number; text: string; level: "safe" | "alert"; /** The overlay's one phrase: `最近僵尸 24 米（安全）`. */ brief: string };
   chat: ChatLine[];
   human: { lastBrief: TimedLine | null; lastChat: ChatLine | null };
+  /** The plan the character is walking (the step strip, the branches it plans for, what it does while thinking). */
+  plan: PlanView | null;
   standby: { kind: "logout" | "resting" | "dead"; title: string; recent: TimedLine[] };
   /** The four evolution columns (champion, cause, adjustment, next question) and this life's own question, in the viewer's words. */
   evolution: { generation: number | null; nextGeneration: number | null; dead: boolean; champion: string | null; cause: string | null; adjustment: string | null; currentExperiment: string | null; nextExperiment: string | null };
@@ -252,6 +255,7 @@ export function buildBroadcast(input: BroadcastInput): BroadcastView {
     zombie: { ...zombieFacts, text: zombieText(zombieFacts, state ? state.isOutside : null), ...zombieBrief(zombieFacts) },
     chat: pub.slice(-2).map(chatLine),
     human: { lastBrief: brief ? line(brief) : null, lastChat: teammateChat ? chatLine(teammateChat) : null },
+    plan: status.plan ?? null,
     standby: dead ? { kind: "dead", title: deadTitle(gen!.generation), recent } : { kind: logout ? "logout" : "resting", title: logout ? STANDBY_TITLES.logout : STANDBY_TITLES.resting, recent },
     evolution: {
       generation: gen ? gen.generation : null,

@@ -1,6 +1,6 @@
 /** Events that wake the L2 brain. They are merged into one short text per run so the model is never re-entered per event. */
 
-export type EventKind = "CHAT" | "TASK_DONE" | "TASK_ESCALATION" | "OPPORTUNITY" | "SPOT" | "POLICY_UPDATE" | "DIRECTIVE" | "L0" | "HEARTBEAT";
+export type EventKind = "CHAT" | "TASK_DONE" | "TASK_ESCALATION" | "OPPORTUNITY" | "SPOT" | "POLICY_UPDATE" | "DIRECTIVE" | "L0" | "HEARTBEAT" | "PLAN";
 
 export interface L2Event {
   kind: EventKind;
