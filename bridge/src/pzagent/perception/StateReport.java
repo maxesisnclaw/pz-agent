@@ -39,6 +39,7 @@ public final class StateReport {
         report.put("isAsleep", player.isAsleep());
         report.put("zombieKills", player.getZombieKills());
         report.put("equippedWeapon", equippedWeapon(player));
+        report.put("meleeReach", Round.two(Zombies.meleeReach(player)));
         report.putAll(location(player));
         report.putAll(vitals(player));
         report.put("injuries", injuries(player));
@@ -176,7 +177,8 @@ public final class StateReport {
                     "targetsPlayer", sighting.zombie().getTarget() == player,
                     "sameBuilding", Zombies.sameBuilding(player, sighting.zombie()),
                     "sameRoom", Zombies.sameRoom(player, sighting.zombie()),
-                    "visible", Zombies.visible(player, sighting.zombie())));
+                    "visible", Zombies.visible(player, sighting.zombie()),
+                    "meleeReachable", Zombies.meleeReachable(player, sighting.zombie())));
         }
         return Json.obj("zombieCount", sightings.size(), "nearestZombies", nearest);
     }

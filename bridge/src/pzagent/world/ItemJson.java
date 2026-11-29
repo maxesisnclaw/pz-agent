@@ -8,6 +8,7 @@ import zombie.inventory.types.Food;
 import zombie.inventory.types.HandWeapon;
 import zombie.inventory.types.InventoryContainer;
 import zombie.inventory.types.Literature;
+import zombie.scripting.objects.ItemBodyLocation;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -33,6 +34,7 @@ public final class ItemJson {
         putIfPresent(json, "book", book(item));
         putIfPresent(json, "bag", bag(item));
         putIfPresent(json, "weapon", weapon(item));
+        putIfPresent(json, "clothing", clothing(item));
         return json;
     }
 
@@ -125,5 +127,17 @@ public final class ItemJson {
         return Json.obj("capacity", bag.getCapacity(), "weightReduction", bag.getWeightReduction(),
                 "canBeEquipped", bag.canBeEquipped() == null ? null : bag.canBeEquipped().toString(),
                 "key", Inventories.bagKey(bag));
+    }
+
+    /**
+     * A piece of clothing with the body slot it is worn in ({@code ISWearClothing} wears clothing by
+     * {@code getBodyLocation()}), so a caller can tell a coat from a pair of shoes before queueing {@code wear_item}.
+     */
+    private static Map<String, Object> clothing(InventoryItem item) {
+        if (!item.IsClothing()) {
+            return null;
+        }
+        ItemBodyLocation location = item.getBodyLocation();
+        return Json.obj("bodyLocation", location == null ? null : location.toString());
     }
 }

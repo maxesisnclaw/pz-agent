@@ -155,6 +155,9 @@ export class BridgeClient implements BridgeApi {
   equipBag(itemId: number) {
     return this.request<QueuedReply & { slot?: string; movedOut?: number; alreadyWorn?: boolean }>("POST", "/action/equip_bag", { itemId });
   }
+  wearItem(itemId: number) {
+    return this.request<QueuedReply & { itemId?: number; name?: string; slot?: string; alreadyWorn?: boolean; replacing?: string | null }>("POST", "/action/wear_item", { itemId });
+  }
   climbWindow(objectKey: string) {
     return this.request<QueuedReply>("POST", "/action/climb_window", { objectKey });
   }

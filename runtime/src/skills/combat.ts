@@ -24,11 +24,25 @@ export const MAX_FATIGUE = 0.6;
 export const MIN_BODY_HEALTH = 45;
 export const MAX_CLOSE = 2;
 export const MAX_FIGHT_MS = 25_000;
-/** Range at which the character stops walking and swings. */
-const SWING_RANGE = 1.6;
+/** `SwipeStatePlayer.MaxStompDistance`: a knocked-down target closer than this is stomped, farther it is a whiff. */
+export const STOMP_RANGE = 0.6;
+/** Reach assumed when the bridge does not report `meleeReach` (older bridge): bare hands, `Base.BareHands` MaxRange 1.1. */
+export const SWING_RANGE_FALLBACK = 1.1;
+/** How many times one fight walks back in after a swing that could not reach (hit list empty / too far to stomp). */
+const MAX_APPROACHES = 3;
+/**
+ * Where a swing actually lands: the game's own melee reach (`getMaxRange() * getRangeMod()`, reported as
+ * `/state.meleeReach`) minus a margin for the target's body offset. Walking stops inside this, because a swing from
+ * farther has no target in the game's hit list — the whiff that got the character bitten in the 2026-11-29 live run,
+ * where the loop swung from 1.6 tiles against `Base.BareHands`' 1.1-tile reach.
+ */
+export function swingRange(state: Pick<PlayerState, "meleeReach">): number {
+  return Math.max(0.5, (state.meleeReach ?? SWING_RANGE_FALLBACK) - 0.2);
+}
 /**
  * `attack_refused` mostly means the character is still in hit-stun from the zombie's blow: it clears in a moment, so the
- * swing is retried twice within 350 ms in total instead of handing the whole fight to L2 (found live 2026-11-29).
+ * swing is retried twice within 350 ms in total instead of handing the whole fight to L2 (found live 2026-11-29). The
+ * bridge retries the press itself now (0.5.1), so this only covers a hit-stun that outlasts its 4 s window.
  */
 const ATTACK_RETRIES = 2;
 const ATTACK_RETRY_BUDGET_MS = 350;
@@ -46,9 +60,13 @@ export interface CombatPlan {
 
 const onFloor = (state: Pick<PlayerState, "z" | "nearestZombies">, radius: number): ZombieSighting[] => zombiesWithin(state, radius);
 
-/** A zombie separated by a wall or closed exterior door (player indoors, zombie outside) cannot be hit in melee. */
+/**
+ * A zombie a swing could reach at all. The bridge answers that itself now (`meleeReachable`: the game's own
+ * `isMeleeAttackRange`, line of sight clear of a closed door, no closed window or wall between the squares, bridge 0.5.1);
+ * for an older bridge a zombie outside the character's building is not reachable, which is the same rule it had before.
+ */
 const reachableInMelee = (state: Pick<PlayerState, "isOutside">, zombie: ZombieSighting): boolean =>
-  state.isOutside || zombie.sameBuilding !== false;
+  zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false);
 
 export function assessCombat(state: PlayerState, options: { multiplayerOnly?: boolean } = {}): CombatPlan {
   const close = onFloor(state, ENGAGE_RADIUS).filter((zombie) => reachableInMelee(state, zombie));
@@ -149,6 +167,7 @@ export async function fightNearby(ctx: SkillContext): Promise<SkillResult> {
   let reason: string | null = null;
   let swings = 0;
   let stalledSwings = 0;
+  let approaches = 0;
   let lastTargetId: number | null = null;
   let lastTargetDist = Number.POSITIVE_INFINITY;
 
@@ -162,20 +181,37 @@ export async function fightNearby(ctx: SkillContext): Promise<SkillResult> {
     }
     const target = plan.close[0]!;
     const armed = usableWeapon(state) !== null;
+    const reach = swingRange(state);
+    const prone = target.knockedDown === true;
     ctx.report(`fighting a zombie at ${target.distance.toFixed(1)} tiles`);
-    if (target.distance > SWING_RANGE) {
-      await walkTo(ctx, { x: target.x, y: target.y, z: state.z }, { clearance: 0, timeoutMs: 6_000 });
-      state = await ctx.refresh();
-      plan = assessCombat(state);
-      if (!plan.engage) {
-        reason = plan.reason ?? "no_threat";
+    // A swing only has a target inside the game's own reach, and a knocked-down one only inside the stomp distance:
+    // stepping in first is what turns "swung at it and got bitten instead" into a hit.
+    if (target.distance > reach || (prone && target.distance >= STOMP_RANGE)) {
+      if (approaches >= MAX_APPROACHES) {
+        reason = "out_of_reach";
         break;
       }
+      approaches += 1;
+      const walked = await walkTo(ctx, { x: target.x, y: target.y, z: state.z }, {
+        clearance: 0,
+        timeoutMs: 6_000,
+        arrivalRadius: Math.max(0.3, reach - 0.25),
+      });
+      ctx.log("combat_approach", {
+        targetId: target.id ?? null,
+        distance: target.distance,
+        reach,
+        prone,
+        status: walked.move.status,
+        arrived: walked.arrived,
+      });
+      continue;
     }
-    const mode = armed && !(target.knockedDown && target.distance < 0.6) ? "melee" : "shove";
+    const mode = prone ? "stomp" : armed ? "melee" : "shove";
     let reply: AttackReply | null = null;
     let refusal: BridgeError | null = null;
     let waitBudget = ATTACK_RETRY_BUDGET_MS;
+    let slippedOutOfReach = false;
     for (let attempt = 0; attempt <= ATTACK_RETRIES && reply === null; attempt++) {
       try {
         reply = await ctx.bridge.attack({ targetId: target.id, mode });
@@ -183,6 +219,12 @@ export async function fightNearby(ctx: SkillContext): Promise<SkillResult> {
         if (!(error instanceof BridgeError) || error.kind !== "http") throw error;
         // the game's own detail is what tells a hit-stun refusal from a swing blocked by a door
         ctx.log("combat_attack_refused", { code: error.code, message: error.message, detail: error.detail ?? null, mode, attempt: attempt + 1 });
+        if (error.code === "target_out_of_reach" || error.code === "too_far_to_stomp") {
+          // the zombie moved out of the swing between the reading and the press: step in again, do not swing at air
+          refusal = error;
+          slippedOutOfReach = true;
+          break;
+        }
         if (error.code !== "attack_refused") {
           return {
             status: "failed",
@@ -199,6 +241,10 @@ export async function fightNearby(ctx: SkillContext): Promise<SkillResult> {
       }
     }
     if (!reply) {
+      if (slippedOutOfReach && approaches < MAX_APPROACHES) {
+        approaches += 1;
+        continue;
+      }
       return {
         status: "escalate",
         summary: `the game refused the attack: ${refusal?.code ?? "attack_refused"}`,

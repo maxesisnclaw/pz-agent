@@ -37,6 +37,28 @@ describe("BridgeClient", () => {
     expect(JSON.parse(seen[7]!.body!).text).toBe("测试");
   });
 
+  test("bridge 0.5.1: wear_item, walk_to's arrivalRadius and a stomp attack go to the documented paths", async () => {
+    const seen: Array<{ url: string; method: string; body?: string }> = [];
+    const client = new BridgeClient({
+      baseUrl: "http://bridge/",
+      fetchImpl: (async (url: string, init: RequestInit) => {
+        seen.push({ url, method: init.method!, body: init.body as string | undefined });
+        return reply(200, { ok: true });
+      }) as unknown as typeof fetch,
+    });
+    await client.wearItem(4321);
+    await client.walkTo({ x: 3, y: 4, minZombieClearance: 0, arrivalRadius: 0.4 });
+    await client.attack({ targetId: 9, mode: "stomp" });
+    expect(seen.map((entry) => `${entry.method} ${entry.url}`)).toEqual([
+      "POST http://bridge/action/wear_item",
+      "POST http://bridge/action/walk_to",
+      "POST http://bridge/action/attack",
+    ]);
+    expect(JSON.parse(seen[0]!.body!)).toEqual({ itemId: 4321 });
+    expect(JSON.parse(seen[1]!.body!)).toEqual({ x: 3, y: 4, minZombieClearance: 0, arrivalRadius: 0.4 });
+    expect(JSON.parse(seen[2]!.body!)).toEqual({ targetId: 9, mode: "stomp" });
+  });
+
   test("bridge error replies become structured BridgeErrors carrying code, status and detail", async () => {
     const client = new BridgeClient({ fetchImpl: (async () => reply(409, { ok: false, error: "no_room", message: "container full", free: 0.5 })) as unknown as typeof fetch });
     const error = (await client.transferItem({ itemId: 1, from: "a", to: "b" }).catch((caught) => caught)) as BridgeError;

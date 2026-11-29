@@ -80,13 +80,22 @@ Threats: `zombieCount`, `nearestZombies` (≤ 15: `id, distance, x, y, floor, kn
 (`[{position,type,started,progress,maxTime}]`, position 1 is the running one) and `activeMove`
 (see `walk_to`; status `idle|moving|arrived|aborted_zombie|aborted_stuck|failed`).
 
+Since 0.5.1 every zombie also carries **`meleeReachable`**: whether one turn and one swing could hit it — the game's own
+filters from `CombatManager.calcValidTarget` / `calcHitListShove` (`|Δz| < 0.5`, within `getMaxRange() * getRangeMod()`,
+`LosUtil.lineClear` neither `Blocked` nor `ClearThroughClosedDoor`, no closed window `isWindowBlockedTo` and no
+`getTransparentWallTo` between the two squares), facing ignored. `sameRoom` alone is not it: an open plan room split by a
+closed inner door, or a zombie thumping on the glass outside, both answer `meleeReachable:false` while `visible` may still
+be true. The character-level `meleeReach` (0.5.1, `getMaxRange() * getRangeMod()`, bare hands 1.1) is that same reach in
+tiles, so a caller can walk to `meleeReach - 0.25` before swinging.
+
 Since 0.5.0 the same document carries the single-player fields: `multiplayer` (`GameClient.client`), `playerDead`
 (always `false` here — a dead character makes `/state` answer `409 player_dead`; the flag is in `/health`), `isAsleep`
 (`IsoGameCharacter.isAsleep()`), `zombieKills` (`getZombieKills()`) and `equippedWeapon`:
 `{id, name, fullType, maxDamage, maxRange, condition, conditionMax, twoHanded, ranged}` — the primary-hand `HandWeapon`, or
 the secondary-hand one when the primary hand is empty, or `null` when both hands are empty. `nearestZombies[]` gained `id`
 (`IsoZombie.zombieId`, what `/action/attack.targetId` takes) and `knockedDown` (`IsoGameCharacter.isKnockedDown()` — the
-one a stomp is for).
+one a stomp is for). Since 0.5.1 an item also carries `clothing{bodyLocation}` when it is a piece of clothing (the slot
+`wear_item` wears it in), so a caller can tell a coat from a pair of shoes without guessing from the name.
 
 ### `GET /inventory`
 `containers` = main inventory (`key:"inventory"`) plus every carried bag (`key:"inv:<bagItemId>"`);
@@ -99,7 +108,8 @@ one a stomp is for).
 bare `BACK` this doc used to claim; the runtime normalises both — so the runtime can tell a clearly better backpack from a
 worse one). Since 0.5.0 a `HandWeapon` also carries
 `weapon{maxDamage,minDamage,maxRange,condition,conditionMax,twoHanded,ranged}` — what the runtime's melee scoring needs to
-pick a weapon that is not about to break.
+pick a weapon that is not about to break. Since 0.5.1 a piece of clothing carries `clothing{bodyLocation}` — the slot
+`/action/wear_item` wears it in.
 
 ### `GET /containers?radius=4&includeFloor=false&includeVehicles=false` (radius 1‒24)
 World containers on the player's floor within the radius, nearest first: furniture/appliances (`obj:x,y,z:objectIndex:slot`).
@@ -217,21 +227,27 @@ The last 500 messages are kept. Messages are discovered every ≈ 0.5 s and on e
 All action endpoints are `POST` with a JSON body and require a living local player.
 
 ### `POST /action/walk_to`
-`{"x":..,"y":..,"z":..,"minZombieClearance":4.0,"run":false,"ignoreWalledZombies":true,"timeoutMs":15000,"wait":false}` — `z` defaults to the
-player's floor, `timeoutMs` 1000‒120000, `wait:true` blocks until the move ends. Clears the action queue and queues
+`{"x":..,"y":..,"z":..,"minZombieClearance":4.0,"run":false,"ignoreWalledZombies":true,"timeoutMs":15000,"arrivalRadius":1.6,"wait":false}` — `z` defaults to the
+player's floor, `timeoutMs` 1000‒120000, `arrivalRadius` 0.2‒3.0 (0.5.1, see below), `wait:true` blocks until the move ends. Clears the action queue and queues
 `ISPathFindAction:pathToLocationF` (native `PathFindBehavior2`). The supervisor checks every tick:
 
 | status | meaning |
 |---|---|
 | `moving` | path action still queued |
-| `arrived` | action finished and the player is ≤ 1.6 tiles from the target on the target floor |
+| `arrived` | action finished and the player is within `arrivalRadius` tiles of the target on the target floor |
 | `aborted_zombie` | a living zombie on the player's floor is closer than `minZombieClearance` — queue cleared immediately. With `ignoreWalledZombies:true` (default) a zombie that is **not in the player's building and has no line of sight** (`Zombies.walledOff` = `!sameBuilding && !visible`, see `/state`) is skipped; a zombie in the same building, or outdoors with a clear line, or seen through a window/open door still aborts at once. `false` restores the old behaviour (straight-line distance, walls ignored) |
 | `aborted_stuck` | displacement < 0.15 tiles over 2.5 s while the action is still queued — queue cleared |
 | `failed` | pathfinding ended short of the target (`reason` says how far), or the timeout elapsed, or the action was rejected |
 | `idle` | nothing happened yet / stopped by request / no active character |
 
-Reply and `/state.activeMove`: `{status, reason, moveId, target{x,y,z}, minZombieClearance, run, ignoreWalledZombies, elapsedMs, distanceRemaining, closestZombieSeen}`.
+Reply and `/state.activeMove`: `{status, reason, moveId, target{x,y,z}, minZombieClearance, arrivalRadius, run, ignoreWalledZombies, elapsedMs, distanceRemaining, closestZombieSeen}`.
 `run:true` sets `IsoPlayer.setRunning(true)` every tick; whether the engine honours it for pathing was not verified.
+
+**`arrivalRadius` (0.5.1)** — the 1.6-tile default is a container/door tolerance, not a fighting distance: `Base.BareHands`
+reaches 1.1 tiles, so a walk that "arrives" at 1.5 leaves the character outside its own swing (the 2026-11-29 live run).
+A caller that has to stand next to something passes a tighter radius (the runtime's fight uses `meleeReach - 0.25`, floor
+0.3). The pathfinder itself still decides where it can stand; when the target tile is occupied it stops on a neighbour and
+the reply says `failed` with `distanceRemaining`.
 
 ### `POST /action/stop`
 Cancels the walk and clears the whole action queue (`ISTimedActionQueue.clear`). Returns `{"activeMove":{…}}`.
@@ -336,6 +352,16 @@ the new bag when `hasRoomFor` accepts it, otherwise into the main inventory — 
 front of the wear action; if a move cannot be queued the request answers `409 old_bag_not_empty` and nothing is worn. Reply:
 `{accepted, slot, movedOut, replacing, queued[]}`.
 
+### `POST /action/wear_item` (0.5.1)
+`{"itemId":1234}` — wears a carried piece of **clothing, a pair of shoes or a wearable container** through the same vanilla
+action the inventory context menu's "Wear" entry queues: `ISWearClothing:new(player, item)`
+(media/lua/shared/TimedActions/ISWearClothing.lua — clothing is worn into `getBodyLocation()`, a container into
+`canBeEquipped()`, and `isValid` requires `player:getInventory():contains(item)`, i.e. the item must sit in the **main
+inventory**). A bag (`InventoryContainer`) is handed to `/action/equip_bag`, which moves the contents of the bag it replaces
+out first. Reply `{accepted, itemId, name, slot, replacing, queued[]}`; already worn → `{accepted:true, alreadyWorn:true}`.
+Errors: `404 item_not_found`, `409 not_equippable` (neither body location nor slot), `409 not_in_main_inventory`. There is no
+undo in the bridge — the game's own "take off" is `Clothing.Unwear`, not exposed yet.
+
 ### `POST /action/climb_window`
 `{"objectKey":"window:10771,10269,0:4"}`. Climbs through a glass window **without ever smashing it**. Checks, in order:
 `409 not_a_window` (not an `IsoWindow`), `409 window_barricaded` (`isBarricaded()`), `409 window_locked`
@@ -386,17 +412,49 @@ setAsleep(true)`. Confirm with `/state.isAsleep`.
 `404 item_not_found` (not carried), `409 not_a_weapon` (not a `HandWeapon`). Firearms are equipped like anything else — the
 melee-only choice is the runtime's, not the bridge's. Confirm with `/state.equippedWeapon`.
 
-### `POST /action/attack` (0.5.0)
-`{"targetId":123}` or `{"x":..,"y":..}` (the closest zombie to that tile), `mode` = `auto` (default) | `melee` | `shove`.
-Faces the target (`IsoGameCharacter.setForwardDirection(dx,dy)`, normalized), sets the shove intent
-(`setDoShove(mode==="shove")`, and in `auto`: shove when nothing is ready in the hands or a prone target is inside 0.6
-tiles), then calls `IsoPlayer.pressedAttack()` — the entry the left mouse button uses. Reply after the swing resolves
-(≤ 2.5 s):
-`{accepted, mode, targetId, targetAlive, targetKnockedDown, distance, zombieKills, kills}` where `mode` is what the game
-actually did (`melee`, `shove`, `stomp` — read from `IsoPlayer.getAttackType()` during the swing), `kills` the increase of
-the character's lifetime kill counter. Errors: `409 no_target` (nothing loaded on this floor / nothing inside reach), `404
-target_not_found`, `409 target_out_of_reach` (> 6 tiles), `409 attack_refused` (`pressedAttack` returned without starting a
-swing; the detail carries `weaponReady, doShove, handToHand, bannedAttacking`), `400` for a bad `mode`, `504 attack_timeout`.
+### `POST /action/attack` (0.5.0, reach and refusal reasons 0.5.1)
+`{"targetId":123}` or `{"x":..,"y":..}` (the closest zombie to that tile), `mode` = `auto` (default) | `melee` | `shove` |
+`stomp` (0.5.1). Faces the target (`IsoGameCharacter.setForwardDirection(dx,dy)`, normalized), sets the shove intent
+(`setDoShove(mode==="shove")`, and in `auto`: shove when nothing is ready in the hands or the target is knocked down),
+then calls `IsoPlayer.pressedAttack()` — the entry the left mouse button uses.
+
+**Reach is checked before the press (0.5.1).** `IsoGameCharacter.isMeleeAttackRange` is the game's own test: same floor
+(`|Δz| < 0.5`) and within `getMaxRange() * getRangeMod()`. `CombatManager.calcHitListShove` adds the facing cone
+(`getDotWithForwardDirection` ≥ `getMinAngle()`, 0.5 for bare hands) and `LosUtil.lineClear` clear of a closed door, plus
+no closed window / transparent wall between the squares. `Base.BareHands` is **MaxRange 1.1**
+(`media/scripts/generated/items/weapon.txt`), so a shove from 1.6 tiles carries no target at all — the whiff that got the
+character bitten on 2026-11-29. The bridge therefore answers `409 target_out_of_reach` **instead of pressing** when the
+game could not hit the target, with `detail` `{blockedBy: "range"|"arc"|"closed_door"|"window"|"wall"|"floor"|"unloaded",
+distance, reach, dot, minDot, knockedDown, stompDistance, …}`. A knocked-down target needs the stomp distance
+(`SwipeStatePlayer.MaxStompDistance = 0.6`) or the same refusal comes back as `409 too_far_to_stomp`; `mode:"stomp"` on a
+standing zombie answers `409 not_knocked_down`.
+
+**Hit-stun is retried, not reported (0.5.1).** `CombatManager.pressedAttack` returns *silently* while the character is in
+`PlayerHitReactionState` (being hit), while a previous swing is still running, while fishing, or when a heavy item blocks
+hand-to-hand combat (bytecode offsets 35/42/53/96). The first three clear by themselves, so the bridge re-presses every
+220 ms inside its 4 s window and only reports `409 attack_refused` when nothing started — its `detail` then carries the
+game's own state (`reason: swing_in_progress|hit_reaction|fishing|hand_to_hand_blocked|weapon_not_ready`, plus
+`weaponReady, doShove, handToHand, bannedAttacking, isAiming, isSneaking, isSitOnGround, attackStarted, attackType,
+hitReaction, stateName, currentActions`).
+
+**Facing is snapped, not just ordered (0.5.1).** The cone is measured against `getLookAngleRadians()`, which is the
+*animation player's* body angle (plus twist and head-look) — and that angle does not follow
+`setForwardDirection` while the character stands still, so a press right after facing swung beside the target (measured
+dots −0.72…+0.39 on 2026-11-29). The bridge therefore also sets the animation player's angle/target angle and drops the
+head-look offset before each press; while the angle is still outside the cone it reports the transient `blockedBy:"arc"`
+reason and presses again rather than swinging into the air. On every press it re-faces too: the shove's knock-back and a
+bite's stagger move both bodies between presses.
+
+Reply: `{accepted, mode, intended, targetId, targetAlive, targetKnockedDown, distance, reach, hitTarget, hitCount,
+attempts, zombieKills, kills}`. `mode` is what the game did: `stomp` (`getAttackType() == STOMP` or `isDoStomp()`, i.e.
+`doShove && aimAtFloor`), `shove` (`IsoLivingCharacter.isDoShove()` during the swing) or `melee`. A bare-handed swing
+reports `AttackType.NONE` whatever happens (`WeaponType.UNARMED`'s only possible attack is `NONE`), so the game's own
+shove flag is what labels it — with the hands empty even `mode:"auto"` is a shove. `hitTarget` says whether
+the swing's hit list actually held the target (false = whiff), `hitCount` how many it held, `attempts` how many presses it
+took, `reach` the melee reach used. `kills` is the increase of the character's lifetime kill counter.
+Errors: `409 no_target` (nothing loaded on this floor / nothing inside reach), `404 target_not_found`,
+`409 target_out_of_reach` (farther than 6 tiles, or the reach check above), `409 too_far_to_stomp`,
+`409 not_knocked_down`, `409 attack_refused` (see above), `400` for a bad `mode`, `504 attack_timeout`.
 
 ### `POST /chat`
 `{"channel":"all|say|shout","text":"测试中文 1"}` → `ChatManager.sendMessageToChat(ChatType, text)` (the Java entry the vanilla

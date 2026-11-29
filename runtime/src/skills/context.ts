@@ -79,11 +79,11 @@ export interface WalkOutcome {
 export async function walkTo(
   ctx: SkillContext,
   target: { x: number; y: number; z: number },
-  options: { clearance: number; timeoutMs?: number; run?: boolean },
+  options: { clearance: number; timeoutMs?: number; run?: boolean; arrivalRadius?: number },
 ): Promise<WalkOutcome> {
   checkAborted(ctx);
   const timeoutMs = options.timeoutMs ?? 60_000;
-  const started = await ctx.bridge.walkTo({ ...target, minZombieClearance: options.clearance, run: options.run ?? false, timeoutMs, wait: false });
+  const started = await ctx.bridge.walkTo({ ...target, minZombieClearance: options.clearance, run: options.run ?? false, timeoutMs, wait: false, arrivalRadius: options.arrivalRadius });
   const moveId = started.moveId;
   let move: ActiveMove = started;
   const deadline = ctx.clock.now() + timeoutMs + 2_000;

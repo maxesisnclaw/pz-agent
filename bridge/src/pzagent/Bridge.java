@@ -21,6 +21,7 @@ import pzagent.action.TransferAction;
 import pzagent.action.TvAction;
 import pzagent.action.UiWindows;
 import pzagent.action.WalkController;
+import pzagent.action.WearItemAction;
 import pzagent.chat.ChatLog;
 import pzagent.game.GameSession;
 import pzagent.game.GameThread;
@@ -45,7 +46,7 @@ import java.util.concurrent.Callable;
 
 /** Wires the tick pump, walk supervisor and chat log to the HTTP routes. */
 final class Bridge {
-    static final String VERSION = "0.5.0";
+    static final String VERSION = "0.5.1";
     private static final int CONTAINERS_MAX_RADIUS = 24;
     private static final int BEDS_MAX_RADIUS = 24;
     private static final int BUILDINGS_MAX_RADIUS = 120;
@@ -109,6 +110,7 @@ final class Bridge {
         server.post("/action/equip_weapon", request -> onPlayer(player -> EquipWeaponAction.run(player, request)));
         server.post("/action/attack", this::attack);
         server.post("/action/equip_bag", request -> onPlayer(player -> BagAction.run(player, request)));
+        server.post("/action/wear_item", request -> onPlayer(player -> WearItemAction.run(player, request)));
         server.post("/action/climb_window", request -> onPlayer(player -> ClimbWindowAction.run(player, request)));
         server.post("/action/tv", request -> onPlayer(player -> TvAction.run(player, request)));
         server.post("/action/read_book", request -> onPlayer(player -> ReadBookAction.run(player, request)));
@@ -149,15 +151,17 @@ final class Bridge {
         boolean run = request.flag("run", false);
         boolean ignoreWalled = request.flag("ignoreWalledZombies", true);
         long timeoutMs = (long) Math.max(1000, Math.min(120000, request.number("timeoutMs", DEFAULT_WALK_TIMEOUT_MS)));
+        double arrivalRadius = Math.max(0.2, Math.min(3.0,
+                request.number("arrivalRadius", WalkController.DEFAULT_ARRIVAL_RADIUS)));
         Map<String, Object> started = onPlayer(player -> walk.start(player, x, y,
-                request.number("z", player.getZ()), clearance, run, ignoreWalled, timeoutMs));
+                request.number("z", player.getZ()), clearance, run, ignoreWalled, timeoutMs, arrivalRadius));
         return request.flag("wait", false) ? awaitWalkEnd(started, timeoutMs) : started;
     }
 
     /** The swing itself is pressed on the main thread; the outcome is read from the HTTP thread while it plays out. */
     private Object attack(Request request) throws Exception {
-        AttackAction.Pending pending = onPlayer(player -> AttackAction.begin(player, request));
-        return AttackAction.await(pending);
+        AttackAction.Session session = onPlayer(player -> AttackAction.begin(player, request));
+        return AttackAction.await(session);
     }
 
     private Map<String, Object> awaitWalkEnd(Map<String, Object> started, long timeoutMs) throws InterruptedException {

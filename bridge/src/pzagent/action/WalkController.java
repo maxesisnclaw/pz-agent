@@ -26,7 +26,8 @@ public final class WalkController {
 
     private static final long STUCK_WINDOW_MS = 2500;
     private static final double STUCK_MIN_DISPLACEMENT = 0.15;
-    private static final double ARRIVAL_RADIUS = 1.6;
+    /** How close counts as "arrived" unless the caller asks for something tighter (`arrivalRadius` in the request). */
+    public static final double DEFAULT_ARRIVAL_RADIUS = 1.6;
 
     private static final class Move {
         long id;
@@ -39,6 +40,12 @@ public final class WalkController {
         boolean ignoreWalled;
         long timeoutMs;
         long startedMs;
+        /**
+         * Distance to the target that still counts as arrived. A container or a door can be used from 1.6 tiles, a melee
+         * swing cannot — {@code Base.BareHands} reaches 1.1 — so a caller that needs to stand next to something asks for a
+         * smaller radius instead of walking the whole way and arriving outside its own reach.
+         */
+        double arrivalRadius;
         KahluaTable action;
         double stuckRefX;
         double stuckRefY;
@@ -61,7 +68,8 @@ public final class WalkController {
     }
 
     public Map<String, Object> start(IsoPlayer player, double x, double y, double z,
-                                     double clearance, boolean run, boolean ignoreWalled, long timeoutMs) {
+                                     double clearance, boolean run, boolean ignoreWalled, long timeoutMs,
+                                     double arrivalRadius) {
         if (z < 0 || z > 7) {
             throw ApiException.badRequest("z must be between 0 and 7");
         }
@@ -75,6 +83,7 @@ public final class WalkController {
         move.run = run;
         move.ignoreWalled = ignoreWalled;
         move.timeoutMs = timeoutMs;
+        move.arrivalRadius = arrivalRadius;
         move.startedMs = System.currentTimeMillis();
         move.stuckRefX = player.getX();
         move.stuckRefY = player.getY();
@@ -149,7 +158,7 @@ public final class WalkController {
     }
 
     private String arrivedOrNot(IsoPlayer player, Move move) {
-        return remaining(player, move) <= ARRIVAL_RADIUS && sameFloor(player, move) ? ARRIVED : FAILED;
+        return remaining(player, move) <= move.arrivalRadius && sameFloor(player, move) ? ARRIVED : FAILED;
     }
 
     private String reasonAfterEnd(IsoPlayer player, Move move) {
@@ -198,6 +207,7 @@ public final class WalkController {
                 "moveId", move.id,
                 "target", Json.obj("x", move.x, "y", move.y, "z", move.z),
                 "minZombieClearance", move.clearance,
+                "arrivalRadius", Round.two(move.arrivalRadius),
                 "run", move.run,
                 "ignoreWalledZombies", move.ignoreWalled,
                 "elapsedMs", System.currentTimeMillis() - move.startedMs,

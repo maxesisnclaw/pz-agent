@@ -8,6 +8,8 @@ export interface ActiveMove {
   moveId?: number;
   target?: { x: number; y: number; z: number };
   minZombieClearance?: number;
+  /** How close counts as arrived (`walk_to.arrivalRadius`, bridge 0.5.1); 1.6 when the bridge does not report it. */
+  arrivalRadius?: number;
   elapsedMs?: number;
   distanceRemaining?: number;
   closestZombieSeen?: number;
@@ -30,6 +32,11 @@ export interface ZombieSighting {
   sameRoom?: boolean;
   /** Clear line of sight (LosUtil.lineClear is not Blocked). */
   visible?: boolean;
+  /**
+   * A swing could reach it right now, by the game's own test (`isMeleeAttackRange` + line of sight clear of a closed
+   * door / window / wall), bridge 0.5.1. Absent on older bridges.
+   */
+  meleeReachable?: boolean;
 }
 
 export interface InjuryEntry {
@@ -84,6 +91,11 @@ export interface PlayerState {
   zombieKills?: number;
   /** What is in the hands (bridge 0.5.0); null when bare-handed. */
   equippedWeapon?: EquippedWeapon | null;
+  /**
+   * How far the hands reach in melee (`getMaxRange() * getRangeMod()`, bare hands 1.1), bridge 0.5.1. A swing outside
+   * this is a whiff the game does not register, so this is where a fight has to stop walking. Absent on older bridges.
+   */
+  meleeReach?: number;
   x: number;
   y: number;
   z: number;
@@ -195,6 +207,8 @@ export interface GameItem {
   bag?: { capacity: number; key: string; weightReduction?: number; canBeEquipped?: string | null };
   /** A HandWeapon (bridge 0.5.0): what the melee scoring in `skills/combat.ts` needs. */
   weapon?: { maxDamage?: number; minDamage?: number; maxRange?: number; condition?: number; conditionMax?: number; twoHanded?: boolean; ranged?: boolean };
+  /** A piece of clothing (bridge 0.5.1): the body slot `wear_item` puts it in. */
+  clothing?: { bodyLocation?: string | null };
 }
 
 /** The backpack in the game's own back slot (bridge 0.4.0 `/state.backBag`). */
@@ -337,6 +351,8 @@ export interface WalkRequest {
   y: number;
   z?: number;
   minZombieClearance?: number;
+  /** How close to the target counts as arrived (bridge 0.5.1); the bridge's own default is 1.6 tiles. */
+  arrivalRadius?: number;
   run?: boolean;
   /** Default true: a zombie behind a wall outside the player's building does not abort the walk. */
   ignoreWalledZombies?: boolean;
@@ -516,7 +532,7 @@ export interface EquipWeaponReply {
   ranged: boolean;
 }
 
-export type AttackMode = "auto" | "melee" | "shove";
+export type AttackMode = "auto" | "melee" | "shove" | "stomp";
 
 export interface AttackRequest {
   /** `ZombieSighting.id`. */
@@ -532,10 +548,20 @@ export interface AttackReply {
   accepted: boolean;
   /** What the game actually did: melee, shove or stomp. */
   mode: "melee" | "shove" | "stomp" | "none";
+  /** The mode that was asked for (`auto` when the bridge had to choose), bridge 0.5.1. */
+  intended?: AttackMode;
   targetId: number;
   targetAlive: boolean;
   targetKnockedDown: boolean;
   distance: number;
+  /** The melee reach the swing used (bridge 0.5.1). */
+  reach?: number;
+  /** The swing had the target in its hit list — false means it whiffed (bridge 0.5.1). */
+  hitTarget?: boolean;
+  /** How many targets the swing's hit list held (bridge 0.5.1). */
+  hitCount?: number;
+  /** Presses it took to get the swing going (hit-stun is retried inside the bridge), bridge 0.5.1. */
+  attempts?: number;
   zombieKills: number;
   /** Kills this one attack added (0 or 1). */
   kills: number;
@@ -588,6 +614,8 @@ export interface BridgeApi {
   sneak(enabled: boolean): Promise<QueuedReply & { sneaking?: boolean; wasSneaking?: boolean }>;
   /** Wears a carried backpack from the main inventory (`/action/equip_bag`, bridge 0.4.0). */
   equipBag(itemId: number): Promise<QueuedReply & { slot?: string; movedOut?: number; alreadyWorn?: boolean }>;
+  /** Wears a carried piece of clothing / pair of shoes / wearable container (`/action/wear_item`, bridge 0.5.1). */
+  wearItem(itemId: number): Promise<QueuedReply & { itemId?: number; name?: string; slot?: string; alreadyWorn?: boolean; replacing?: string | null }>;
   /** Climbs through an unlocked, unbarricaded window; never smashes glass (window_locked / window_barricaded). */
   climbWindow(objectKey: string): Promise<QueuedReply>;
   tv(args: TvRequest): Promise<QueuedReply>;

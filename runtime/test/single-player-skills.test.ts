@@ -121,10 +121,49 @@ describe("single-player melee", () => {
     expect(task.summary).toContain("killed 1 zombie");
     // the crowbar, not the pistol
     expect(rig.bridge.called("equipWeapon")[0]!.args).toBe(crowbar.id);
-    // first swing knocks it down, the second finishes it (a prone target two tiles away is a melee swing, not a stomp:
-    // the stomp is the shove path inside 0.6 tiles)
-    expect(rig.bridge.attacks.map((attack) => attack.mode)).toEqual(["melee", "melee"]);
+    // two tiles is outside any reach, so the character walks in first; the first swing knocks the zombie down and the
+    // next one, standing over it closer than 0.6 tiles, is the stomp
+    expect(rig.bridge.called("walkTo")).toHaveLength(1);
+    expect(rig.bridge.attacks.map((attack) => attack.mode)).toEqual(["melee", "stomp"]);
     expect(rig.engine.shift.summary().kills).toEqual({ total: 1, solo: 1, crowded: 0 });
+  });
+
+  test("the fight walks inside the hands' own reach, not to a fixed 1.6 tiles", async () => {
+    const rig = makeRig();
+    rig.bridge.player.multiplayer = false;
+    rig.bridge.player.endurance = 0.9;
+    // bare hands: Base.BareHands reaches 1.1 tiles, so the walk has to stop inside that
+    rig.bridge.setZombies([{ id: 101, distance: 2.6, x: HOME.x + 2.6, y: HOME.y, targetsPlayer: true }]);
+
+    await rig.engine.tick();
+    await until(() => rig.engine.status().recentTasks.some((task) => task.kind === "fight" && task.status !== "running"), 8_000, "the fight to finish");
+
+    const walk = rig.bridge.called("walkTo")[0]!.args as { arrivalRadius?: number };
+    expect(walk.arrivalRadius).toBeLessThanOrEqual(1.1);
+    expect(rig.bridge.attacks.map((attack) => attack.mode)).toEqual(["shove", "stomp"]);
+    expect(rig.engine.status().recentTasks.find((entry) => entry.kind === "fight")!.status).toBe("done");
+  });
+
+  test("a knocked-down zombie shoved out of stomp range is stepped to, not whiffed at", async () => {
+    const rig = makeRig();
+    rig.bridge.player.multiplayer = false;
+    rig.bridge.player.endurance = 0.9;
+    rig.bridge.setZombies([{ id: 102, distance: 1, x: HOME.x + 1, y: HOME.y, targetsPlayer: true }]);
+    let pushed = false;
+    rig.bridge.onAttack = () => {
+      if (pushed) return;
+      pushed = true;
+      // the shove knocks it down and pushes it to 1.2 tiles, outside the 0.6 a stomp needs
+      rig.bridge.setZombies([{ id: 102, distance: 1.2, x: HOME.x + 1.2, y: HOME.y, targetsPlayer: true, knockedDown: true }]);
+    };
+
+    await rig.engine.tick();
+    await until(() => rig.engine.status().recentTasks.some((task) => task.kind === "fight" && task.status !== "running"), 8_000, "the fight to finish");
+
+    // the shove, then a walk back in and the stomp — never a swing thrown at 1.2 tiles
+    expect(rig.bridge.attacks.map((attack) => attack.mode)).toEqual(["shove", "stomp"]);
+    expect(rig.bridge.called("walkTo").length).toBeGreaterThanOrEqual(2);
+    expect(rig.engine.status().recentTasks.find((entry) => entry.kind === "fight")!.status).toBe("done");
   });
 
   test("a third zombie arriving mid-fight ends it: the character breaks off and retreats", async () => {

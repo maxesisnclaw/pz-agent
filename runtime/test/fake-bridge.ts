@@ -101,6 +101,8 @@ export class FakeBridge implements BridgeApi {
   invisibleClimbMs: number | null = null;
   private pending: Array<{ action: QueuedAction; apply: () => void; due: number }> = [];
   private moveCounter = 0;
+  /** Zombies whose distance follows from their tile (set by {@link setZombies}), recomputed when the character moves. */
+  private placedZombies = new Set<ZombieSighting>();
   private move: ActiveMove = { status: "idle" };
   private moveTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -126,6 +128,8 @@ export class FakeBridge implements BridgeApi {
       thirst: 0,
       fatigue: 0,
       endurance: 1,
+      /** Bare hands: `Base.BareHands` MaxRange 1.1, the reach a swing outside of which hits nothing (bridge 0.5.1). */
+      meleeReach: 1.1,
       stress: 0,
       pain: 0,
       inventoryWeight: 0,
@@ -153,8 +157,20 @@ export class FakeBridge implements BridgeApi {
 
   setZombies(zombies: Array<Partial<ZombieSighting> & { distance: number }>) {
     this.player.nearestZombies = zombies.map((zombie) => ({ x: 0, y: 0, floor: 0, targetsPlayer: false, ...zombie }));
+    // a zombie given a tile walks its own distance from where the character stands; one given only a distance keeps it
+    this.placedZombies = new Set(this.player.nearestZombies.filter((_, index) =>
+      zombies[index]!.x !== undefined || zombies[index]!.y !== undefined));
     this.player.zombieCount = zombies.length;
     this.bump();
+  }
+
+  /** Recompute the distance of zombies placed on the map (the real `/state` always derives it from coordinates). */
+  private refreshZombieDistances() {
+    for (const zombie of this.player.nearestZombies) {
+      if (this.placedZombies.has(zombie)) {
+        zombie.distance = Math.round(Math.hypot(zombie.x - this.player.x, zombie.y - this.player.y) * 100) / 100;
+      }
+    }
   }
 
   moveTo(x: number, y: number) {
@@ -357,6 +373,7 @@ export class FakeBridge implements BridgeApi {
     this.moveTimer = setTimeout(() => {
       this.player.x = target.x;
       this.player.y = target.y;
+      this.refreshZombieDistances();
       this.move = { ...this.move, status: "arrived", reason: "reached target", distanceRemaining: 0 };
       this.bump();
     }, this.walkMs);
@@ -494,6 +511,22 @@ export class FakeBridge implements BridgeApi {
     return { ok: true, accepted: true };
   }
 
+  /** Clothing / shoes / a wearable container: the game's ISWearClothing, queued like a bag (bridge 0.5.1). */
+  async wearItem(itemId: number): Promise<QueuedReply & { itemId?: number; name?: string; slot?: string; alreadyWorn?: boolean; replacing?: string | null }> {
+    this.record("wearItem", itemId);
+    const item = this.inventoryItems.find((entry) => entry.id === itemId);
+    if (!item) this.http("/action/wear_item", "item_not_found", 404);
+    if (item.bag) return this.equipBag(itemId);
+    const slot = item.clothing?.bodyLocation;
+    if (!slot) this.http("/action/wear_item", "not_equippable");
+    if (item.equipped) return { ok: true, accepted: true, alreadyWorn: true, itemId, name: item.name, slot };
+    this.queue("ISWearClothing", () => {
+      item.equipped = true;
+      this.bump();
+    });
+    return { ok: true, accepted: true, itemId, name: item.name, slot, replacing: null };
+  }
+
   async chat(channel: "all" | "say" | "shout", text: string): Promise<QueuedReply> {
     this.record("chat", { channel, text });
     this.sentChat.push({ channel, text });
@@ -606,6 +639,11 @@ export class FakeBridge implements BridgeApi {
       : living.find((zombie) => zombie.distance <= 3.2);
     if (!target) this.http("/action/attack", "no_target");
     const armed = this.player.equippedWeapon !== undefined && this.player.equippedWeapon !== null && !this.player.equippedWeapon.ranged;
+    // the real bridge answers before pressing anything the game could not reach (bridge 0.5.1)
+    const reach = this.player.meleeReach ?? 1.1;
+    const knockedDown = target.knockedDown === true;
+    if (target.distance > reach) this.http("/action/attack", "target_out_of_reach");
+    if (knockedDown && target.distance >= 0.6) this.http("/action/attack", "too_far_to_stomp");
     if (this.stalledAttackReplies > 0) {
       this.stalledAttackReplies -= 1;
       return {
@@ -620,8 +658,7 @@ export class FakeBridge implements BridgeApi {
         kills: 0,
       };
     }
-    const knockedDown = target.knockedDown === true;
-    const mode = armed && !(knockedDown && target.distance < 0.6) ? "melee" : "shove";
+    const mode = knockedDown ? "stomp" : armed ? "melee" : "shove";
     if (!knockedDown) {
       target.knockedDown = true;
       this.bump();
