@@ -66,6 +66,19 @@ export interface ObsStatus {
   targetScene: string | null;
 }
 
+export interface ObsReply {
+  ok: boolean;
+  code: number;
+  comment?: string;
+  data?: Record<string, unknown>;
+}
+
+export interface ObsStreamStatus extends ObsReply {
+  active?: boolean;
+  reconnecting?: boolean;
+  timecode?: string | null;
+}
+
 export interface SocketLike {
   onopen: ((event: unknown) => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
@@ -185,6 +198,33 @@ export class ObsController {
     const reply = await this.setScene(name);
     if (!reply.ok) return { ok: false, error: "obs_refused", message: reply.comment ?? `OBS answered code ${reply.code}` };
     return { ok: true, scene: name, held };
+  }
+
+  // ---- streaming --------------------------------------------------------------------------------------------------
+
+  async getStreamStatus(): Promise<ObsStreamStatus> {
+    const reply = await this.request("GetStreamStatus", {});
+    if (!reply.ok) return reply;
+    const data = reply.data ?? {};
+    return {
+      ...reply,
+      active: data.outputActive === true,
+      reconnecting: data.outputReconnecting === true,
+      timecode: typeof data.outputTimecode === "string" ? data.outputTimecode : null,
+    };
+  }
+
+  /** obs-websocket v5 `SetStreamServiceSettings` for a custom RTMP endpoint, as Livehime hands it over. */
+  async setCustomRtmpStream(server: string, key: string): Promise<ObsReply> {
+    return await this.request("SetStreamServiceSettings", { streamServiceType: "rtmp_custom", streamServiceSettings: { server, key } });
+  }
+
+  async startStream(): Promise<ObsReply> {
+    return await this.request("StartStream", {});
+  }
+
+  async stopStream(): Promise<ObsReply> {
+    return await this.request("StopStream", {});
   }
 
   // ---- connection -------------------------------------------------------------------------------------------------

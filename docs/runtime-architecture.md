@@ -42,7 +42,8 @@ runtime/
     briefs.ts          plain-Chinese task briefs             safehouse.ts       "set safehouse here" storage scan
     view.ts            character view, radar model, strategy view for the console
     shift.ts           per-shift report numbers              broadcast.ts       what /overlay and /standby are shown
-    obs-controller.ts  OBS WebSocket v5 scene switcher
+    obs-controller.ts  OBS WebSocket v5 scene switcher + streaming requests
+    livehime-ipc.ts    Bilibili Livehime OBS IPC (pipe, role mutex) + stream link
     control-server.ts  control HTTP + console page + live stream   daemon.ts / main.ts   wiring + entry
     token-cost.ts      rolling 24 h spend ledger
   public/              index.html · app.js · styles.css   (the console; zero build, served by control-server.ts)
@@ -83,6 +84,8 @@ Copy `runtime/.env.example` to `runtime/.env`. Only three keys are required.
 | `OBS_WS_URL` | – (off) | e.g. `ws://127.0.0.1:4455`; unset = scene control does nothing |
 | `OBS_WS_PASSWORD` | – | obs-websocket password (leave unset when OBS has authentication off) |
 | `OBS_SCENE_AI` / `OBS_SCENE_HUMAN` / `OBS_SCENE_STANDBY` | `PZ-AI-Live` / `PZ-Human-Live` / `PZ-Standby` | scene names to switch to |
+| `PZ_LIVEHIME_IPC` | `false` | `true` = talk to Bilibili Livehime's OBS IPC channel; off means the module is never started |
+| `PZ_LIVEHIME_PIPE` | `\\.\pipe\livehime_obs_plugin_ipc_channel` | the pipe name; change only for a test endpoint |
 
 Every request carries the install's stable session id (`data/session-id.txt`) in `PZ_LLM_SESSION_HEADER`, so the
 endpoint's prompt cache stays attached across restarts.
@@ -206,7 +209,10 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
 | `GET /`, `/app.js`, `/styles.css` | the console page (no token needed to load it; the page asks for the token itself) |
 | `GET /overlay`, `GET /standby` (+ `overlay.*`, `standby.*`, `live.*`) | stream pages for OBS browser sources; the files carry no secret, the data they read needs `?token=` (or the console's saved token) |
 | `POST /control/obs/scene` | `{"scene":"ai"\|"human"\|"standby"\|<configured name>}` manual scene change (200 / 400 unknown scene / 409 OBS off, not connected or refused for privacy / 502 OBS refused) |
-| `GET /control/status[?ack=1]` | character, L1 task/guard/ledger state, L2 context use / runs / decisions / compactions, unread alerts, policy, `view`, `radar`, `strategy`, `feed`, `neighborhood`, `broadcast`, `obs` |
+| `POST /control/stream/start` | asks Livehime for its local RTMP relay (`0x68` → `0x69`), writes it into OBS (`rtmp_custom`) and starts the stream; 200 `{ok, server, streaming}`, 409 off/not connected/already streaming, 504 no address within 5 s, 502 OBS refused. The stream key is never echoed |
+| `POST /control/stream/stop` | `StopStream` on OBS; 200 `{ok, streaming:false}` (also when nothing was running: `alreadyStopped`), 409 OBS off/not connected, 502 OBS refused |
+| `POST /control/livehime/ping` | read-only `0x66` → `0x67` round trip; 200 `{ok, latencyMs, status}`, 504 no pong, 409 link off or not connected. `{"timeoutMs": n}` optional |
+| `GET /control/status[?ack=1]` | character, L1 task/guard/ledger state, L2 context use / runs / decisions / compactions, unread alerts, policy, `view`, `radar`, `strategy`, `feed`, `neighborhood`, `broadcast`, `obs`, `livehime` |
 | `GET /control/events` | live event stream (`text/event-stream`), auth by header **or** `?token=` (this route only): `hello`, `status`, `policy`, `feed_snapshot`, then `status` every 2 s plus `policy` / `feed` / `alert` as they happen |
 | `POST /control/policy` | body = partial policy (or `{"replace":true,"policy":{…}}`); an owner edit: any item, locked or not; 200 `{version, changedKeys}`, 400 `{issues[]}` |
 | `POST /control/policy/lock` | `{"field":"scavengeRadius","locked":true}` or `{"locks":{…}}`; fields: `focus scavengeRadius wishlist curfew tvSchedule noSmashGlass` |
@@ -310,6 +316,30 @@ says standby (`409 privacy_blocked`).
 3. Or add browser sources by hand: `http://<host>:18899/overlay?token=<PZ_CONTROL_TOKEN>` over the game capture and
    `http://<host>:18899/standby?token=…` full screen in the standby scene, size 1920×1080.
 4. Test the cut without playing: `POST /control/obs/scene` with `{"scene":"standby"}`.
+
+### Livehime OBS link (`src/livehime-ipc.ts`)
+
+Bilibili Livehime can act as an OBS plugin: it opens a local RTMP relay and tells its plugin where to push. The
+channel is one byte-stream named pipe (`PZ_LIVEHIME_PIPE`), a frame being `uint32 frame_size` (4 … 1 MiB), `uint32
+msg_type` (`0x65` … `0x6b`) and a Chromium `base::Pickle` body (a 4-byte header plus 4-byte-aligned strings, no magic,
+no checksum). `0x68` asks for the relay, `0x69` answers with `{server, key}`, `0x6a` says the live is over, `0x66` →
+`0x67` is a side-effect-free ping.
+
+`livehime.exe` requires administrator and creates both the pipe and the role mutex with a NULL security descriptor, so a
+medium-integrity process can read that pipe but never write it (`EACCES`). The way in is the role mutex: whoever
+*creates* `{245FDFA3-3016-47A6-9814-64DEE01DC36A}` serves the pipe, whoever finds it existing dials in. Started before
+Livehime, the daemon wins the mutex, listens on the pipe (Bun's own security descriptor grants `BUILTIN\Administrators`
+full access, so the elevated Livehime can connect down to us) and the elevated side becomes the client. Started after
+Livehime, the daemon can only dial out, which needs elevation; the status then says `role: "client"` with a
+`permission_denied` reason and retries every 5 s instead of spinning. A dropped link is retried after 300 ms, which
+covers the ~200 ms window in which Livehime re-creates its listener. `0x67` is always answered with `0x6b`, never with
+`0x67` (that would ping-pong forever), and `0x65` with `0x66`.
+
+`createStreamLink` pairs the channel with OBS: `POST /control/stream/start` asks for the address, sets OBS's stream
+service to `rtmp_custom` and starts the stream; a `0x6a` whose `{server, key}` is the one we are pushing to stops OBS
+at once. `GET /control/status` carries `livehime {enabled, role, connected, streaming, lastError, lastAddrPresent}` —
+never the key. Note the two-phase nature of `0x68`: Livehime only opens the public broadcast when an RTMP stream
+actually arrives on the relay, and it silently ignores `0x68` while it is streaming or recording on its own.
 
 ## Known limits
 

@@ -21,6 +21,7 @@ import {
 import { createLogger } from "./infra";
 import { L1Engine, type DeathFacts } from "./l1-engine";
 import { L2Brain } from "./l2-brain";
+import { createStreamLink, LivehimeIpc } from "./livehime-ipc";
 import { ObsController } from "./obs-controller";
 import { createGameTools } from "./l2-tools";
 import { createPiBrainSession } from "./pi-session";
@@ -152,6 +153,7 @@ export async function startDaemon(config: RuntimeConfig) {
     server.stop(true);
     clearInterval(obsTimer);
     clearInterval(cycleTimer);
+    livehimeIpc.stop();
     obs.stop();
     await engine.stop();
     await brain.stop();
@@ -170,6 +172,11 @@ export async function startDaemon(config: RuntimeConfig) {
   engine.onChange(pushScene);
   const obsTimer = setInterval(pushScene, 2_000); // backstop: a manual scene change in OBS is corrected within seconds
   obs.start();
+
+  // Livehime hands its local RTMP relay over this channel, and tells us when to stop; the module is idle unless PZ_LIVEHIME_IPC=true
+  const livehimeIpc = new LivehimeIpc({ enabled: config.livehime.enabled, pipe: config.livehime.pipe, log });
+  const livehime = createStreamLink({ ipc: livehimeIpc, output: obs, log });
+  livehimeIpc.start();
 
   const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -248,6 +255,7 @@ export async function startDaemon(config: RuntimeConfig) {
     explored,
     shift: engine.shift,
     obs,
+    livehime,
     log,
     cost24h: () => tokenCost.window24h(),
     generation: () => cycle.status() as GenerationStatus,

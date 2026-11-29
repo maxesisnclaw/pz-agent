@@ -14,6 +14,7 @@ import { buildBroadcast } from "./broadcast";
 import type { GenerationStatus } from "./generations";
 import { silentLog, type LogFn } from "./infra";
 import type { ObsController } from "./obs-controller";
+import type { LivehimeLink, LivehimeStreamStatus } from "./livehime-ipc";
 import type { ShiftTracker } from "./shift";
 import type { CostWindow } from "./token-cost";
 import { FieldLockedError, PolicyError, STRATEGY_FIELDS, type PolicyStore, type StrategyField } from "./policy";
@@ -41,6 +42,8 @@ export interface ControlDeps {
   shift?: ShiftTracker;
   /** OBS scene controller (absent or switched off: `obs.enabled` is false in the status). */
   obs?: ObsController;
+  /** Livehime IPC and the streaming link behind `/control/stream/*`; absent = those routes answer 501. */
+  livehime?: LivehimeLink;
   log?: LogFn;
   /** Called by POST /control/shutdown after the reply has been sent. */
   shutdown?: () => void;
@@ -117,8 +120,10 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
   const explored = deps.explored ?? engine.explored;
   const shift = deps.shift ?? engine.shift;
   const obs = deps.obs;
+  const livehime = deps.livehime;
   const publicDir = deps.publicDir ?? join(RUNTIME_ROOT, "public");
   const statusIntervalMs = deps.statusIntervalMs ?? 2_000;
+  const livehimeOff: LivehimeStreamStatus = { enabled: false, role: "idle", connected: false, streaming: false, lastError: null, lastAddrPresent: false };
 
   // ---- nearby houses (cached: the radar and the buildings route share one bridge call) ----------------------------------
   let buildingsCache: { at: number; list: BuildingEntry[]; radius: number } = { at: 0, list: [], radius: 0 };
@@ -151,6 +156,8 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
       alertsUnread: alerts.unread().length,
       broadcast: buildBroadcast({ status: engineStatus, state, policy: current, feed: feed.recent(120), explored, shift: shift.summary(), cost24h, generation }),
       obs: obs ? obs.status() : { enabled: false, connected: false, currentScene: null, targetScene: null },
+      /** Livehime link state; the stream key itself is never part of it. */
+      livehime: livehime ? livehime.status() : livehimeOff,
       /** Model spend of the last 24 h (`token-usage.jsonl`), and the generation/respawn state. */
       cost24h,
       generation,
@@ -351,6 +358,31 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
           const result = await obs.manualSwitch(scene);
           const code = result.ok ? 200 : result.error === "unknown_scene" ? 400 : result.error === "privacy_blocked" ? 409 : result.error === "obs_refused" ? 502 : 409;
           return json(code, { ...result, obs: obs.status() });
+        }
+
+        case "POST /control/stream/start": {
+          if (!livehime) return json(501, { ok: false, error: "no_livehime" });
+          const result = await livehime.start();
+          if (result.ok) log("control_stream_start", { server: result.server });
+          else log("control_stream_start_refused", { error: result.error, message: result.message });
+          const code = result.ok ? 200 : result.error === "obs_refused" ? 502 : result.error === "timeout" ? 504 : 409;
+          return json(code, { ...result, livehime: livehime.status() });
+        }
+
+        case "POST /control/stream/stop": {
+          if (!livehime) return json(501, { ok: false, error: "no_livehime" });
+          const result = await livehime.stop();
+          log(result.ok ? "control_stream_stop" : "control_stream_stop_refused", { ok: result.ok, error: result.error });
+          const code = result.ok ? 200 : result.error === "obs_refused" ? 502 : 409;
+          return json(code, { ...result, livehime: livehime.status() });
+        }
+
+        case "POST /control/livehime/ping": {
+          if (!livehime) return json(501, { ok: false, error: "no_livehime" });
+          const body = await readJson(request);
+          const timeoutMs = typeof body.timeoutMs === "number" ? Math.min(30_000, Math.max(50, body.timeoutMs)) : undefined;
+          const result = await livehime.ping(timeoutMs);
+          return json(result.ok ? 200 : result.error === "timeout" ? 504 : 409, result);
         }
 
         case "POST /control/shutdown":

@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { LlmConfig } from "./llm";
+import { loadLivehimeConfig, type LivehimeConfig } from "./livehime-ipc";
 import { loadObsConfig, type ObsConfig } from "./obs-controller";
 import type { TokenPrice } from "./token-cost";
 
@@ -47,6 +48,8 @@ export interface RuntimeConfig {
   currencySymbol: string;
   /** OBS scene control; `obs.url` null = off. */
   obs: ObsConfig;
+  /** Bilibili Livehime IPC link; `livehime.enabled` false = the module stays idle and touches nothing. */
+  livehime: LivehimeConfig;
 }
 
 const numberOr = (value: string | undefined, fallback: number): number => {
@@ -98,5 +101,6 @@ export function loadConfig(envOverrides: Record<string, string | undefined> = {}
     currencyRate: numberOr(read("PZ_CURRENCY_RATE"), 1),
     currencySymbol: trimmed("PZ_CURRENCY_SYMBOL") ?? "$",
     obs: loadObsConfig(read),
+    livehime: loadLivehimeConfig(read),
   };
 }
