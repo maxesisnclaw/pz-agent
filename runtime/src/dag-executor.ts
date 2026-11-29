@@ -15,11 +15,15 @@ import { AbortedError, silentLog, systemClock, type Clock, type LogFn } from "./
 import {
   askTargetAction,
   DAG_EVENTS,
+  DMN_LABELS,
   EVENT_LABELS,
   isAskTarget,
   planView,
+  resolveDmn,
+  WHILE_THINKING_LABELS,
   type CompiledPlan,
   type DagAction,
+  type DmnAction,
   type DagEvent,
   type DagNode,
   type PlanNodeState,
@@ -28,6 +32,7 @@ import {
   type WhileThinkingAction,
 } from "./plan-dag";
 import { bestMeleeWeapon, STOMP_RANGE, swingRange, usableWeapon } from "./skills/combat";
+import { containerFreeWeight, isFluidContainer, isFloorContainer, isVehicleContainer } from "./items";
 import { bleedingParts, isWalledOff, zombiesWithin } from "./world";
 
 export const DEFAULT_PLAN_POLL_MS = 250;
@@ -46,6 +51,8 @@ export interface PlanWake {
   /** `result`: the step finished (ok/blocked); `live`: something happened while it was running. */
   source: "result" | "live";
   note: string;
+  /** Set when the plan ended well and the body is doing its default-mode action while the next plan is written. */
+  dmn?: DmnAction;
 }
 
 export interface PlanTail {
@@ -69,6 +76,8 @@ export interface DagExecutorDeps {
   pollMs?: number;
   onKill?: (kind: "solo" | "crowded") => void;
   onNote?: (text: string) => void;
+  /** Whether the character stands in its registered safehouse (the tidy-home DMN only puts loot away there). */
+  inSafehouse?: (state: PlayerState) => boolean;
 }
 
 export interface DagExecutorStatus {
@@ -88,8 +97,29 @@ interface ActionOutcome {
 }
 
 const CARRIED = "inventory";
-/** A second zombie this close while the first is still on its feet is a crowd: the plan's `zombie_2plus` branch decides. */
-export const PAIR_RADIUS = 2.2;
+/**
+ * A second zombie this close while the first is still on its feet is a crowd: the plan's `zombie_2plus` branch decides.
+ * 2.2 was too late (soak r2, generations 1 and 2 both died to two zombies that were already on the character with 6–8
+ * wounds open: the second one stopped inside two tiles and grabbed before the retreat started); the retreat now starts
+ * while the second one is still about four tiles out.
+ */
+export const PAIR_RADIUS = 3.9;
+/** A kite that answers two zombies is a short sprint first: how long the thinking layer's wake may be held back for that head start. */
+const PAIR_HEAD_START_MS = 1_500;
+/** DMN: how far a loot-more round puts the carried load before it stops taking things. */
+const DMN_LOOT_WEIGHT_STOP = 0.7;
+/** DMN tidy-home: loot is only put away from this load up, and only these categories of it. */
+const DMN_STORE_FROM_RATIO = 0.55;
+/** DMN: nearest zombie farther than this is not worth drifting away from. */
+const DMN_DRIFT_ZOMBIE_RANGE = 14;
+const DMN_DOOR_RADIUS = 6;
+const DMN_CONTAINER_RADIUS = 5;
+const DMN_SIT_CHUNK_MS = 1_000;
+/** A DMN round that found nothing to do stands still this long before looking again. */
+const DMN_IDLE_MS = 1_200;
+/** What ends the default-mode action: a zombie on the character, or a wound that was not bleeding when the model was told. */
+const DMN_EMERGENCIES: ReadonlySet<DagEvent> = new Set<DagEvent>(["zombie_1", "zombie_2plus", "bleeding"]);
+const APPLIANCE_TYPES = /fridge|freezer|stove|oven|microwave|washer|dryer|counter|sink/i;
 /** Looting stops at this share of the carry limit: past it the character crawls, cannot climb and stops walking straight (12/8 kg live). */
 export const LOOT_WEIGHT_STOP = 0.85;
 /** Back-to-back kites while the thinking layer is still answering and something is still after the character. */
@@ -194,6 +224,32 @@ export function describeMove(move: ActiveMove): string {
   return hints.length > 0 ? `${base}；${hints.join("；")}` : base;
 }
 
+/** Things worth carrying out of a box the default-mode action opens: food and drink, dressings, weapons, clothes, bags. */
+const worthTaking = (item: GameItem): boolean =>
+  !item.food?.rotten && (item.food !== undefined || item.medical !== undefined || item.weapon !== undefined || item.clothing?.bodyLocation !== undefined || item.bag !== undefined || isFluidContainer(item));
+
+/** Loot that can go back into a box without the character missing it: no food, drink, dressings, weapons, clothes, bags or lights. */
+export const isSurplusLoot = (item: GameItem): boolean =>
+  !item.equipped && !item.favorite && item.weight >= 0.3 && item.food === undefined && item.fluid === undefined && item.medical === undefined && item.weapon === undefined && item.clothing === undefined && item.bag === undefined && item.drainable === undefined && item.book === undefined;
+
+/**
+ * What the character is missing and has in the pack: a garment for a body slot nothing is worn on, a bag when it has none
+ * (or a clearly bigger one than the one on its back). Items already tried are not tried again.
+ */
+export function pickWearable(state: Pick<PlayerState, "backBag">, items: GameItem[], tried: ReadonlySet<number>): GameItem | null {
+  const worn = items.filter((item) => item.equipped);
+  const slots = new Set(worn.map((item) => item.clothing?.bodyLocation).filter((slot): slot is string => typeof slot === "string"));
+  const wornBag = worn.find((item) => item.bag?.canBeEquipped);
+  const carried = items.filter((item) => !item.equipped && !tried.has(item.id));
+  const garment = carried.find((item) => item.clothing?.bodyLocation && !slots.has(item.clothing.bodyLocation) && item.bag === undefined);
+  if (garment) return garment;
+  const bags = carried.filter((item) => item.bag?.canBeEquipped).sort((a, b) => (b.bag?.capacity ?? 0) - (a.bag?.capacity ?? 0));
+  const best = bags[0];
+  if (!best) return null;
+  if (!state.backBag && !wornBag) return best;
+  return (best.bag?.capacity ?? 0) >= (wornBag?.bag?.capacity ?? 0) + 4 ? best : null;
+}
+
 /** A step that ended with an error still has to say what happened, so the branch table can route it. */
 const outcomeOf = (error: unknown): ActionOutcome => {
   const code = httpCode(error);
@@ -240,6 +296,14 @@ export class DagExecutor {
   private tailAskedAt: number | null = null;
   /** The plan the tail wake was sent for and whose last step is running right now. */
   private tailPlan: CompiledPlan | null = null;
+  /** The default-mode action running right now (between a plan that ended well and the next one). */
+  private dmnAction: DmnAction | null = null;
+  /** Containers a DMN loot-more round already went through: not opened again this life. */
+  private readonly dmnLooted = new Set<string>();
+  /** Doors a DMN tidy round already tried to shut (a door that does not shut is not retried every round). */
+  private readonly dmnDoorsTried = new Set<string>();
+  /** Garments / bags a DMN loot-more round already put on (or tried to): never retried. */
+  private readonly dmnWearTried = new Set<number>();
 
   constructor(deps: DagExecutorDeps) {
     this.deps = deps;
@@ -278,6 +342,7 @@ export class DagExecutor {
       thinking: this.thinking,
       whileThinking: this.whileThinking,
       triggerNote: this.triggerNote,
+      dmn: this.dmnAction,
     };
   }
 
@@ -299,6 +364,7 @@ export class DagExecutor {
     this.thinking = false;
     this.whileThinking = null;
     this.triggerNote = null;
+    this.dmnAction = null;
     this.releasePlanWaiter();
     this.resetPlanScope();
     this.log("plan_loaded", { title: plan.title, nodes: plan.nodes.length, reason: plan.reason });
@@ -323,6 +389,9 @@ export class DagExecutor {
     this.thinking = false;
     this.whileThinking = null;
     this.triggerNote = null;
+    this.dmnAction = null;
+    this.dmnLooted.clear();
+    this.dmnDoorsTried.clear();
     this.releasePlanWaiter();
     this.knownLive.clear();
     this.resetPlanScope();
@@ -394,6 +463,12 @@ export class DagExecutor {
             this.finishPlan(plan, { quiet: true });
             continue;
           }
+          if (outcome.event === "ok" && plan.nodes[plan.nodes.length - 1] === node && askTargetAction(target) === "stand_still") {
+            // The plan ended well and nothing is queued: the thinking layer is asked (unless the tail wake already did) and
+            // the body keeps busy with the plan's default-mode action instead of standing for the 6–10 s the model needs.
+            await this.suspendDmn(node, plan);
+            continue;
+          }
           await this.suspend(node, outcome.event, outcome.whileOverride ?? askTargetAction(target) ?? plan.defaultWhileThinking, outcome.source, outcome.note);
           continue;
         }
@@ -430,7 +505,8 @@ export class DagExecutor {
 
   /**
    * A plan that arrives while the last step of the current one is still running waits for that step instead of cutting
-   * it off. Returns false when there is no such step (the caller loads the plan the normal way).
+   * it off. Returns false when there is no such step (the caller loads the plan the normal way). A last step that is only
+   * a wait (or a sit) is the exception: it is cut at once (soak r2 sat 286 s on a queued plan), see `runNode`.
    */
   queueAfter(plan: CompiledPlan): boolean {
     if (!this.planValue || this.tailPlan !== this.planValue || this.thinking || this.loopPromise === null) return false;
@@ -446,6 +522,7 @@ export class DagExecutor {
     this.currentNodeId = null;
     this.thinking = false;
     this.whileThinking = null;
+    this.dmnAction = null;
     this.pointer = 0;
   }
 
@@ -466,42 +543,70 @@ export class DagExecutor {
     this.currentNodeId = targetId;
   }
 
+  /**
+   * Tell the thinking layer. A tail wake that went out for this very plan stands in for the end-of-plan one (a second wake
+   * would run the model again on a finished step); if no plan has come after the grace period, ask again.
+   */
+  private sendWake(wake: PlanWake, plan: CompiledPlan, node: DagNode, generation: number): void {
+    const tailAsked = wake.event === "ok" && this.tailPlan === plan && this.tailAskedAt !== null && this.clock.now() - this.tailAskedAt < TAIL_WAKE_GRACE_MS;
+    if (!tailAsked) {
+      this.deps.onAskL2(wake);
+      return;
+    }
+    this.log("plan_wake_l2_skipped", { node: node.id, reason: "tail wake already out" });
+    void this.clock
+      .sleep(TAIL_WAKE_GRACE_MS)
+      .then(() => {
+        // still waiting for a plan (the DMN counts: `thinking` is true all the while)
+        if (this.generation !== generation || !this.thinking) return;
+        this.log("plan_wake_l2_retry", { node: node.id });
+        this.deps.onAskL2(wake);
+      })
+      .catch(() => undefined);
+  }
+
   /** Wake the thinking layer, do the while-thinking action at once, then wait for the next plan. */
-  private async suspend(node: DagNode, event: DagEvent, whileThinking: WhileThinkingAction, source: "result" | "live", detail: string | null = null): Promise<void> {
+  private async suspend(node: DagNode, event: DagEvent, whileThinking: WhileThinkingAction, source: "result" | "live", detail: string | null = null, noteOverride: string | null = null): Promise<void> {
     const plan = this.planValue!;
     const generation = this.generation;
     const step = plan.nodes.indexOf(node) + 1;
     // Why the step ended travels with the wake: "被挡住" alone cannot be acted on. A live condition's own text is
     // about what is happening now and would only repeat the event label, so only a step's own result carries it.
     const reason = source === "result" && event !== "ok" && detail ? `（${detail}）` : "";
-    const note = event === "ok" ? `第 ${step} 步「${node.label}」做完了，等你安排下一步` : `第 ${step} 步「${node.label}」遇到“${EVENT_LABELS[event]}”${reason}`;
+    const note = noteOverride ?? (event === "ok" ? `第 ${step} 步「${node.label}」做完了，等你安排下一步` : `第 ${step} 步「${node.label}」遇到“${EVENT_LABELS[event]}”${reason}`);
+    // Two zombies on the character (soak r2: both deaths): the answer is a short sprint that buys distance first, and the
+    // thinking layer is told once that has had a moment to take effect (or after 1.5 s), so the picture it reads is the one
+    // after the sprint, not the one with both of them in arm's reach.
+    const pairSprint = event === "zombie_2plus" && (whileThinking === "kite_away" || whileThinking === "kite_sprint");
+    if (pairSprint) whileThinking = "kite_sprint";
     this.thinking = true;
+    this.dmnAction = null;
     this.whileThinking = whileThinking;
     this.triggerNote = note;
     this.lastWakeAt = this.clock.now();
-    this.log("plan_wake_l2", { node: node.id, event, whileThinking, source });
+    this.log("plan_wake_l2", { node: node.id, event, whileThinking, source, ...(pairSprint ? { headStart: true } : {}) });
     const wake: PlanWake = { plan, nodeId: node.id, nodeLabel: node.label, event, whileThinking, source, note };
-    const tailAsked = event === "ok" && this.tailPlan === plan && this.tailAskedAt !== null && this.clock.now() - this.tailAskedAt < TAIL_WAKE_GRACE_MS;
-    if (tailAsked) {
-      // The thinking layer was already asked for the next plan while this last step ran: a second wake would run it again
-      // on a finished step. If no plan has come after the grace period, ask again.
-      this.log("plan_wake_l2_skipped", { node: node.id, reason: "tail wake already out" });
-      void this.clock
-        .sleep(TAIL_WAKE_GRACE_MS)
-        .then(() => {
-          if (this.generation !== generation || !this.planWaiter) return;
-          this.log("plan_wake_l2_retry", { node: node.id });
-          this.deps.onAskL2(wake);
-        })
-        .catch(() => undefined);
-    } else {
-      this.deps.onAskL2(wake);
-    }
+    let woken = false;
+    const wakeNow = (): void => {
+      if (woken || generation !== this.generation) return;
+      woken = true;
+      this.sendWake(wake, plan, node, generation);
+    };
+    if (!pairSprint) wakeNow();
     if (whileThinking !== "hold_and_finish") {
       const abort = new AbortController();
       this.whileAbort = abort;
       try {
-        await this.runWhileThinking(whileThinking, abort.signal);
+        const first = this.runWhileThinking(whileThinking, abort.signal);
+        if (pairSprint) {
+          const settled = first.then(
+            () => undefined,
+            () => undefined,
+          );
+          await Promise.race([settled, this.clock.sleep(PAIR_HEAD_START_MS, abort.signal).catch(() => undefined)]);
+          wakeNow();
+        }
+        await first;
         // A kite is one walk of 4-8 tiles, then the body used to stand until the thinking layer answered (4-9 s a round
         // in soak-052-final) with the zombies still on its heels. Keep backing off while something is still after it.
         for (let round = 1; round < KITE_ROUNDS && (whileThinking === "kite_away" || whileThinking === "kite_sprint"); round++) {
@@ -514,8 +619,239 @@ export class DagExecutor {
         this.whileAbort = null;
       }
     }
+    wakeNow();
     if (this.whileThinking === whileThinking) this.whileThinking = null;
     await this.waitForPlan(generation);
+  }
+
+  // ---- the default-mode action (DMN) ------------------------------------------------------------------------------
+
+  /**
+   * The plan ended well and nothing is queued: ask the thinking layer for the next plan (unless the tail wake already
+   * did) and keep the body busy with the plan's default-mode action for the 6–10 s the model needs. A new plan ends it
+   * on the spot (`load` aborts it), never after it; a zombie on the character or fresh bleeding ends it too, and the
+   * plan's while-thinking action takes over with the latest picture reported again.
+   */
+  private async suspendDmn(node: DagNode, plan: CompiledPlan): Promise<void> {
+    const generation = this.generation;
+    let state: PlayerState | null = null;
+    try {
+      state = await this.bridge.state();
+    } catch (error) {
+      if (notInGame(error)) throw new AbortedError("the game session ended");
+    }
+    if (generation !== this.generation || this.planValue !== plan) return;
+    const action = resolveDmn(plan.dmn ?? null, state?.isOutside ?? false);
+    const step = plan.nodes.indexOf(node) + 1;
+    this.thinking = true;
+    this.whileThinking = null;
+    this.dmnAction = action;
+    this.triggerNote = `「${node.label}」做完了，${DMN_LABELS[action]} · 正在规划下一步`;
+    this.lastWakeAt = this.clock.now();
+    // what the thinking layer is about to be told is not news for the emergency watch below
+    this.liveHandled.clear();
+    const bleeding = state ? bleedingParts(state).map((injury) => injury.part).sort().join("|") : "";
+    if (bleeding) this.knownLive.set("bleeding", bleeding);
+    this.log("plan_wake_l2", { node: node.id, event: "ok", whileThinking: "stand_still", source: "result", dmn: action });
+    this.log("plan_dmn_start", { action, title: plan.title, outside: state?.isOutside ?? null });
+    this.sendWake({ plan, nodeId: node.id, nodeLabel: node.label, event: "ok", whileThinking: "stand_still", source: "result", note: `第 ${step} 步「${node.label}」做完了，等你安排下一步`, dmn: action }, plan, node, generation);
+
+    const abort = new AbortController();
+    this.whileAbort = abort;
+    const startedAt = this.clock.now();
+    const body = this.runDmn(action, abort.signal);
+    let emergency: { event: DagEvent; signature: string | null; zombieIds?: number[] } | null = null;
+    try {
+      while (!abort.signal.aborted && generation === this.generation) {
+        const live = await this.detectLiveEvent(generation, abort.signal);
+        if (live && DMN_EMERGENCIES.has(live.event)) {
+          emergency = live;
+          break;
+        }
+        await this.clock.sleep(this.pollMs, abort.signal).catch(() => undefined);
+      }
+    } catch (error) {
+      // a new plan (or a stop) aborted the watch: nothing left to do here. Anything else (the game ended) ends the loop.
+      if (!(error instanceof AbortedError) || generation === this.generation) {
+        abort.abort();
+        throw error;
+      }
+    } finally {
+      if (this.whileAbort === abort) this.whileAbort = null;
+    }
+    abort.abort();
+    if (generation !== this.generation) {
+      this.log("plan_dmn_handover", { action, ms: this.clock.now() - startedAt });
+      void body;
+      return;
+    }
+    // an emergency: the body stops what it was doing and the plan's own hand-over action runs, the model told again
+    await this.bridge.stop().catch(() => undefined);
+    await body;
+    this.dmnAction = null;
+    if (!emergency) return;
+    this.log("plan_dmn_emergency", { action, event: emergency.event, ms: this.clock.now() - startedAt });
+    this.rememberLive(emergency);
+    let whileAction = plan.defaultWhileThinking;
+    if (whileAction === "hold_and_finish") whileAction = emergency.event === "zombie_1" ? "shove_or_fight" : emergency.event === "zombie_2plus" ? "kite_away" : "stand_still";
+    await this.suspend(node, emergency.event, whileAction, "live", null, `${DMN_LABELS[action]}时遇到“${EVENT_LABELS[emergency.event]}”，先${WHILE_THINKING_LABELS[whileAction]}，重新规划中`);
+  }
+
+  /** Rounds of the default-mode action until it is aborted. A round that found nothing to do stands still for a moment. */
+  private async runDmn(requested: DmnAction, signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      let state: PlayerState;
+      try {
+        state = await this.bridge.state();
+      } catch {
+        await this.clock.sleep(DMN_IDLE_MS, signal).catch(() => undefined);
+        continue;
+      }
+      if (signal.aborted) return;
+      const action = resolveDmn(requested, state.isOutside);
+      this.dmnAction = action;
+      let did = false;
+      try {
+        did = await this.dmnRound(action, state, signal);
+      } catch (error) {
+        if (signal.aborted) return;
+        this.log("plan_dmn_failed", { action, error: (error as Error).message });
+      }
+      if (signal.aborted) return;
+      if (!did) await this.clock.sleep(DMN_IDLE_MS, signal).catch(() => undefined);
+    }
+  }
+
+  private async dmnRound(action: DmnAction, state: PlayerState, signal: AbortSignal): Promise<boolean> {
+    switch (action) {
+      case "stand_still":
+        await this.clock.sleep(DMN_IDLE_MS, signal).catch(() => undefined);
+        return true;
+      case "sit_rest":
+        return this.dmnSitRest(signal);
+      case "cautious_drift":
+        return this.dmnDrift(state, signal);
+      case "tidy_home":
+        return this.dmnTidyHome(state, signal);
+      case "loot_more":
+        return this.dmnLootMore(state, signal);
+    }
+  }
+
+  /** Sits down and stays down until the round is aborted; the character stands up again on the way out. */
+  private async dmnSitRest(signal: AbortSignal): Promise<boolean> {
+    this.log("plan_dmn_action", { action: "sit_rest" });
+    await this.bridge.sitRest(true).catch(() => undefined);
+    try {
+      for (;;) await this.clock.sleep(DMN_SIT_CHUNK_MS, signal);
+    } finally {
+      await this.bridge.sitRest(false).catch(() => undefined);
+    }
+  }
+
+  /** Outdoors: a few slow steps away from the nearest zombies, or — with none about — in towards the nearest wall instead of the middle of the street. */
+  private async dmnDrift(state: PlayerState, signal: AbortSignal): Promise<boolean> {
+    const zombies = state.nearestZombies.filter((zombie) => zombie.floor === state.z && zombie.distance <= DMN_DRIFT_ZOMBIE_RANGE && !isWalledOff(zombie));
+    if (zombies.length > 0) {
+      this.log("plan_dmn_action", { action: "cautious_drift", from: zombies.length });
+      const walked = await this.flee({ type: "flee", distance: 3, run: false }, signal);
+      return walked.ok;
+    }
+    const buildings = (await this.bridge.buildings(30).catch(() => null))?.buildings ?? [];
+    const wall = buildings.filter((building) => building.distance > 2.5).sort((a, b) => a.distance - b.distance)[0];
+    if (!wall) return false;
+    const toCenter = Math.hypot(wall.centerX - state.x, wall.centerY - state.y) || 1;
+    const step = Math.min(wall.distance - 1.5, 6);
+    this.log("plan_dmn_action", { action: "cautious_drift", toWall: Math.round(wall.distance) });
+    const walked = await this.walkTo(
+      { x: state.x + ((wall.centerX - state.x) / toCenter) * step, y: state.y + ((wall.centerY - state.y) / toCenter) * step, z: state.z },
+      { run: false, arrivalRadius: 1, timeoutMs: 12_000 },
+      signal,
+    );
+    return walked.ok;
+  }
+
+  /** Indoors: shut an open door or window next to the character; in the safehouse, put the surplus away. */
+  private async dmnTidyHome(state: PlayerState, signal: AbortSignal): Promise<boolean> {
+    if (state.isOutside) return false;
+    const doors = (await this.bridge.doors(DMN_DOOR_RADIUS).catch(() => null))?.doors ?? [];
+    const open = doors.filter((door) => door.open && !door.barricaded && door.distance >= 0.9 && !this.dmnDoorsTried.has(door.objectKey)).sort((a, b) => a.distance - b.distance)[0];
+    if (open) {
+      this.dmnDoorsTried.add(open.objectKey);
+      this.log("plan_dmn_action", { action: "tidy_home", close: open.objectKey });
+      try {
+        await this.bridge.doorToggle({ objectKey: open.objectKey, op: "close", preferSide: open.insideSquare ? "inside" : "any" });
+        await this.waitIdle(signal, 8_000);
+      } catch (error) {
+        if (notInGame(error)) throw new AbortedError();
+        if (signal.aborted) throw error;
+      }
+      return true;
+    }
+    if (!this.deps.inSafehouse?.(state) || (state.maxWeight > 0 ? state.inventoryWeight / state.maxWeight : 0) < DMN_STORE_FROM_RATIO) return false;
+    const [inventory, containers] = await Promise.all([this.bridge.inventory().catch(() => null), this.bridge.containers(8).catch(() => null)]);
+    if (!inventory || !containers) return false;
+    const surplus = inventory.items.filter(isSurplusLoot).sort((a, b) => b.weight - a.weight).slice(0, 4);
+    const box = containers.containers
+      .filter((container) => !isVehicleContainer(container) && !isFloorContainer(container) && !APPLIANCE_TYPES.test(container.type) && containerFreeWeight(container) >= 0.5)
+      .sort((a, b) => a.distance - b.distance)[0];
+    if (surplus.length === 0 || !box) return false;
+    let stored = 0;
+    for (const item of surplus) {
+      if (signal.aborted) throw new AbortedError();
+      if (item.weight > containerFreeWeight(box)) continue;
+      try {
+        await this.bridge.transferItem({ itemId: item.id, from: item.container, to: box.containerKey });
+        if (await this.waitIdle(signal, 8_000)) stored += 1;
+      } catch (error) {
+        if (notInGame(error)) throw new AbortedError();
+        break;
+      }
+    }
+    if (stored > 0) this.log("plan_dmn_action", { action: "tidy_home", stored, box: box.containerKey });
+    return stored > 0;
+  }
+
+  /** Indoors: put on the garment or bag the character is missing, else go through the next box that has not been opened. */
+  private async dmnLootMore(state: PlayerState, signal: AbortSignal): Promise<boolean> {
+    if (state.isOutside || this.deps.inSafehouse?.(state)) return false;
+    const inventory = await this.bridge.inventory().catch(() => null);
+    const wear = inventory ? pickWearable(state, inventory.items, this.dmnWearTried) : null;
+    if (wear) {
+      this.dmnWearTried.add(wear.id);
+      this.log("plan_dmn_action", { action: "loot_more", wear: wear.name });
+      try {
+        await this.bridge.wearItem(wear.id);
+        await this.waitIdle(signal, 15_000);
+      } catch (error) {
+        if (notInGame(error)) throw new AbortedError();
+        if (signal.aborted) throw error;
+      }
+      return true;
+    }
+    const ratio = state.maxWeight > 0 ? state.inventoryWeight / state.maxWeight : 0;
+    if (ratio >= DMN_LOOT_WEIGHT_STOP) return false;
+    const containers = (await this.bridge.containers(DMN_CONTAINER_RADIUS).catch(() => null))?.containers ?? [];
+    const target = containers
+      .filter((container) => !this.dmnLooted.has(container.containerKey) && !container.itemsPending && container.items.length > 0 && !isVehicleContainer(container) && !isFloorContainer(container))
+      .sort((a, b) => a.distance - b.distance)[0];
+    if (!target) return false;
+    this.dmnLooted.add(target.containerKey);
+    let taken = 0;
+    for (const item of target.items.filter(worthTaking).slice(0, 3)) {
+      if (signal.aborted) throw new AbortedError();
+      const now = await this.state(signal);
+      if (now.maxWeight > 0 && (now.inventoryWeight + item.weight) / now.maxWeight > DMN_LOOT_WEIGHT_STOP) continue;
+      try {
+        await this.bridge.transferItem({ itemId: item.id, from: target.containerKey, to: CARRIED });
+        if (await this.waitIdle(signal, 8_000)) taken += 1;
+      } catch (error) {
+        if (notInGame(error)) throw new AbortedError();
+        if (httpCode(error) === "no_room") break;
+      }
+    }
+    this.log("plan_dmn_action", { action: "loot_more", box: target.containerKey, taken });
+    return true;
   }
 
   /**
@@ -565,6 +901,14 @@ export class DagExecutor {
     try {
       while (!finished) {
         this.assertCurrent(generation, signal);
+        // The next plan was queued behind a last step that is only a wait / a sit: there is nothing in it worth finishing, so
+        // the wait is cut now and the queued plan starts (soak r2: a queued plan sat behind a 286 s wait).
+        if (node.action.type === "wait" && this.queuedPlan !== null && this.tailPlan === this.planValue && this.planValue?.nodes[this.planValue.nodes.length - 1] === node) {
+          this.log("plan_wait_cut_by_queue", { id: node.id, queued: this.queuedPlan.title });
+          await this.interrupt(abort);
+          await actionPromise;
+          return { event: "ok", source: "result", note: "排队的新图到了，不再等" };
+        }
         const live = await this.detectLiveEvent(generation, signal);
         const liveTarget = live ? node.branches[live.event] : undefined;
         // A zombie event that sent the plan to a later step a moment ago does not send it on again at once: the zombies
@@ -648,7 +992,8 @@ export class DagExecutor {
     this.assertCurrent(generation, signal);
     const reachableNow = (zombie: ZombieSighting): boolean => zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false);
     const touching = zombiesWithin(state, TOUCH_RADIUS).filter(reachableNow);
-    const pair = zombiesWithin(state, PAIR_RADIUS).filter(reachableNow);
+    // a zombie already on the ground is the fight's own business; the second one on its feet is the crowd
+    const pair = zombiesWithin(state, PAIR_RADIUS).filter((zombie) => reachableNow(zombie) && zombie.knockedDown !== true);
     const seen = zombiesWithin(state, SIGHT_RADIUS);
     const chasing = seen.filter((zombie) => zombie.targetsPlayer);
     // a zombie event whose zombies are all gone may fire again when zombies come back

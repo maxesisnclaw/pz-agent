@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+﻿import { describe, expect, test } from "bun:test";
 import { deathFactsText } from "../src/daemon";
 import { DagExecutor, isWeakWeapon, type PlanTail, type PlanWake } from "../src/dag-executor";
 import type { DeathSnapshot } from "../src/generations";
@@ -31,6 +31,7 @@ const frontDoor = () => door("door:front", "door", HOME.x + 1, HOME.y, {});
 describe("spotted does not chain-skip the plan", () => {
   const chain = () =>
     plan({
+      dmn: "stand_still",
       nodes: [
         { id: "n1", action: { type: "wait", seconds: 3 }, on: { spotted: "n3" } },
         { id: "n2", action: { type: "door", key: "door:front", op: "open" } },
@@ -149,10 +150,20 @@ describe("the next plan is asked for while the last step runs", () => {
     expect(wakes).toHaveLength(0); // the thinking layer was never asked twice
   });
 
+  // a last step that does something (a walk) is served to the end; one that only waits is cut (see the wait test in dmn.test.ts)
+  const walkTail = () =>
+    plan({
+      nodes: [
+        { id: "n1", action: { type: "door", key: "door:front", op: "open" } },
+        { id: "n2", action: { type: "move_to", x: HOME.x + 3, y: HOME.y } },
+      ],
+    });
+
   test("the running step is not cut by the queued plan", async () => {
     const { bridge, exec, tails } = rig();
     bridge.doorList = [frontDoor()];
-    exec.load(twoStep());
+    bridge.walkMs = 400;
+    exec.load(walkTail());
     await until(() => tails.length > 0, 2_000, "the tail wake");
     const started = Date.now();
     exec.queueAfter(next());
@@ -163,7 +174,8 @@ describe("the next plan is asked for while the last step runs", () => {
   test("a last step that ends on something else drops the queue and wakes the thinking layer", async () => {
     const { bridge, exec, wakes, tails } = rig();
     bridge.doorList = [frontDoor()];
-    exec.load(twoStep());
+    bridge.walkMs = 400;
+    exec.load(walkTail());
     await until(() => tails.length > 0, 2_000, "the tail wake");
     expect(exec.queueAfter(next())).toBe(true);
     bridge.setZombies([{ id: 1, distance: 1.5, x: HOME.x + 1.5, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);

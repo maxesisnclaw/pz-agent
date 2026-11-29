@@ -1,4 +1,4 @@
-import { BridgeError } from "../src/bridge-client";
+﻿import { BridgeError } from "../src/bridge-client";
 import type {
   ActiveMove,
   AttackReply,
@@ -454,7 +454,9 @@ export class FakeBridge implements BridgeApi {
     return { ok: true, accepted: true, itemId: target.id, itemName: target.name, recipe: target.rippable, expectedOutput: { fullType: "Base.RippedSheets", count: sheets ? 10 : null } };
   }
 
-  async sitRest(): Promise<QueuedReply> {
+  async sitRest(sit = true): Promise<QueuedReply> {
+    this.record("sitRest", sit);
+    this.player.sitting = sit;
     return { ok: true, accepted: true };
   }
 

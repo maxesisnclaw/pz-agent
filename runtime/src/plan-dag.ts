@@ -1,4 +1,4 @@
-/**
+﻿/**
  * One plan, submitted whole: an ordered, strictly one-directional graph of player-level actions.
  *
  * The whole design is: the thinking layer hands down one small graph ("1–6 steps, each step knows where it goes when
@@ -36,6 +36,47 @@ export const WHILE_THINKING_LABELS: Record<WhileThinkingAction, string> = {
   hold_and_finish: "先把手头的事做完",
   stand_still: "原地警戒",
 };
+
+/**
+ * The default-mode action (DMN): what the body does in the 6–10 s between a plan that has just ended well and the next
+ * one arriving, instead of standing where it is. Five scene-level primitives; the executor decides the details.
+ */
+export type DmnAction = "loot_more" | "tidy_home" | "cautious_drift" | "sit_rest" | "stand_still";
+
+export const DMN_ACTIONS: readonly DmnAction[] = ["loot_more", "tidy_home", "cautious_drift", "sit_rest", "stand_still"];
+
+export const DMN_LABELS: Record<DmnAction, string> = {
+  loot_more: "顺手翻找",
+  tidy_home: "顺手整理",
+  cautious_drift: "戒备移动",
+  sit_rest: "坐下歇口气",
+  stand_still: "原地警戒",
+};
+
+const DMN_ALIASES: Record<string, DmnAction> = {
+  loot: "loot_more",
+  search: "loot_more",
+  scavenge: "loot_more",
+  tidy: "tidy_home",
+  clean: "tidy_home",
+  organize: "tidy_home",
+  drift: "cautious_drift",
+  patrol: "cautious_drift",
+  sneak: "cautious_drift",
+  rest: "sit_rest",
+  sit: "sit_rest",
+  wait: "stand_still",
+  stand: "stand_still",
+  guard: "stand_still",
+  none: "stand_still",
+};
+
+/** The DMN action that makes sense where the character is: what was written when it fits, else the safe default for the spot. */
+export function resolveDmn(written: DmnAction | null | undefined, outside: boolean): DmnAction {
+  if (outside) return written === "cautious_drift" || written === "stand_still" ? written : "cautious_drift";
+  if (written === "cautious_drift") return "tidy_home";
+  return written ?? "tidy_home";
+}
 
 export type DagEvent = "ok" | "blocked" | "zombie_1" | "zombie_2plus" | "zombie_unaware" | "spotted" | "bleeding" | "low_endurance";
 
@@ -107,6 +148,8 @@ export interface PlanSubmission {
   title: string;
   reason: string;
   defaultWhileThinking: WhileThinkingAction;
+  /** What the body does after the last step while the next plan is being written (`DmnAction`; left out = by where it stands). */
+  dmn?: string;
   nodes: unknown[];
 }
 
@@ -114,6 +157,8 @@ export interface CompiledPlan {
   title: string;
   reason: string;
   defaultWhileThinking: WhileThinkingAction;
+  /** null / absent: not written, the executor picks the safe default for indoors / outdoors when the plan ends. */
+  dmn?: DmnAction | null;
   nodes: DagNode[];
   /** Human-readable notes about what normalisation changed (empty when the model wrote it exactly). */
   notes: string[];
@@ -542,6 +587,17 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
     notes.push("没有写 default_while_thinking，按 kite_away 处理");
   }
 
+  let dmn: DmnAction | null = null;
+  const dmnRaw = body.dmn ?? body.default_mode ?? body.defaultMode;
+  if (typeof dmnRaw === "string" && dmnRaw.trim() !== "") {
+    const key = snakeCase(dmnRaw);
+    const match = DMN_ACTIONS.find((candidate) => candidate === key) ?? DMN_ALIASES[key] ?? null;
+    if (match) {
+      dmn = match;
+      if (match !== key) notes.push(`dmn“${dmnRaw}”按 ${match} 处理`);
+    } else notes.push(`dmn“${dmnRaw}”不认识（可用：${DMN_ACTIONS.join("、")}），按所在位置的默认处理`);
+  }
+
   if (issues.length > 0) {
     return fail("有的步骤写法不对", issues, "按 issues 逐条改：动作类型、必填字段、数字格式；改完把整张图重新提交一次");
   }
@@ -604,7 +660,7 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
 
   const title = trimLabel(body.title) ?? "下一步";
   const reason = typeof body.reason === "string" ? body.reason.replace(/\s+/g, " ").trim().slice(0, 120) : "";
-  return { ok: true, plan: { title, reason, defaultWhileThinking, nodes, notes }, notes };
+  return { ok: true, plan: { title, reason, defaultWhileThinking, dmn, nodes, notes }, notes };
 }
 
 // ---- what the screen shows -------------------------------------------------------------------------------------------
@@ -619,6 +675,8 @@ export interface PlanProgress {
   thinking: boolean;
   whileThinking: WhileThinkingAction | null;
   triggerNote: string | null;
+  /** The default-mode action the body is doing right now while the next plan is written. */
+  dmn?: DmnAction | null;
 }
 
 export interface PlanView {
@@ -629,6 +687,10 @@ export interface PlanView {
   thinking: boolean;
   whileThinkingLabel: string | null;
   triggerNote: string | null;
+  /** 「顺手整理」「戒备移动」…: what the body does between plans (null when it is not doing one). */
+  dmnLabel?: string | null;
+  /** The one line the screen shows while the body keeps busy between two plans (顺手整理 · 正在规划下一步). */
+  dmnNote?: string | null;
 }
 
 /** The destination in the viewer's words: a later step's label, or what the body does while the thinking layer works. */
@@ -666,5 +728,7 @@ export function planView(plan: CompiledPlan, progress: Partial<PlanProgress> = {
     thinking: progress.thinking === true,
     whileThinkingLabel: progress.whileThinking ? WHILE_THINKING_LABELS[progress.whileThinking] : null,
     triggerNote: progress.triggerNote ?? null,
+    dmnLabel: progress.dmn ? DMN_LABELS[progress.dmn] : null,
+    dmnNote: progress.dmn ? `${DMN_LABELS[progress.dmn]} · 正在规划下一步` : null,
   };
 }

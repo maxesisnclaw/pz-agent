@@ -1,4 +1,4 @@
-// /overlay: the transparent layer over the game picture. Plain module, no build step.
+﻿// /overlay: the transparent layer over the game picture. Plain module, no build step.
 import { TOKEN_KEY, connectLive, el, gameClockText, millionsText, moneyText, percentText, tokenFromLocation } from "./live.js";
 
 const STALE_MS = 9000;
@@ -54,6 +54,8 @@ export function goalLine(broadcast) {
  */
 export function planReason(broadcast) {
   const plan = broadcast.plan;
+  // between two plans the body keeps busy (tidying, a slow watchful step...): say so instead of showing a stalled route
+  if (plan.dmnLabel) return { chip: "顺手", text: plan.dmnNote, subject: false };
   const text = (plan.thinking ? plan.triggerNote : null) || plan.reason || (broadcast.evolution?.currentExperiment ? `当前课题：${broadcast.evolution.currentExperiment}` : null);
   return { chip: plan.thinking ? "应变" : "思路", text, subject: !text };
 }
@@ -101,10 +103,10 @@ export function renderDag(doc, broadcast) {
     flow.append(item);
   });
   dag.classList.toggle("thinking", plan.thinking);
-  const shown = plan.activeBranches.slice(0, 3);
+  const shown = plan.dmnLabel ? [] : plan.activeBranches.slice(0, 3);
   branches.hidden = shown.length === 0;
   branches.classList.toggle("triggered", plan.thinking);
-  doc.getElementById("ov-dag-tag").textContent = plan.thinking ? "触发预案" : "突发预案";
+  doc.getElementById("ov-dag-tag").textContent = plan.dmnLabel ? plan.dmnNote : plan.thinking ? "触发预案" : "突发预案";
   const box = doc.getElementById("ov-branches");
   box.textContent = "";
   for (const branch of shown) {

@@ -66,6 +66,7 @@ export const SUBMIT_PLAN_DESCRIPTION = [
   "把你这一轮的决定整张交上去：1 到 6 步、按顺序执行的一张图。",
   "每一步是一个玩家级动作（走路/开门/翻窗/打/翻箱/穿衣/吃喝/睡觉/看电视/等），可以给某一步挂分支：遇到什么情况就跳到后面的哪一步，或者 ask_l2:<空档动作> 交回给你、身体同时先做着应急动作。",
   "只能往后跳（不能指自己或更早的步骤）；不写的分支自动补：正常做完走下一步，突发默认交给 ask_l2。",
+  "dmn 是图走完之后、你想下一张图的那几秒身体顺手做的事（loot_more / tidy_home / cautious_drift / sit_rest / stand_still），别让角色在原地干站着。",
   "只能引用现场清单里给出的门窗 key、容器 key、物品编号；编出来的 key 会被当场拒绝并列出可用的。",
   ACTION_GRAMMAR,
 ].join("\n");
@@ -77,6 +78,12 @@ export const SUBMIT_PLAN_PARAMETERS = Type.Object({
   default_while_thinking: Type.Optional(
     Type.String({
       description: "所有没写明的突发情况先照这个做，然后等你的新图：kite_away 背向拉开 / kite_sprint 快步脱离 / shove_or_fight 迎战推击 / close_nearest_door 顺手关门 / climb_escape_window 翻逃生窗 / hold_and_finish 先做完手头的事 / stand_still 原地警戒。默认 kite_away",
+    }),
+  ),
+  dmn: Type.Optional(
+    Type.String({
+      description:
+        "这张图走完后、等你下一张图的那几秒，身体顺手做什么（不填=按所在位置自动：室内 tidy_home，室外 cautious_drift）：loot_more 在室内顺手继续翻身边没翻过的容器、把缺的衣鞋和更好的背包穿上 / tidy_home 在室内顺手关上敞开的门窗、在安全屋把多余战利品归箱 / cautious_drift 在室外贴边远离最近的僵尸慢步戒备（别在街心罚站）/ sit_rest 在室内坐下回耐力 / stand_still 原地警戒。新图一到立刻停手；僵尸贴身或流血会自动打断。",
     }),
   ),
   nodes: Type.Array(

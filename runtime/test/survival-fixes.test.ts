@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+﻿import { describe, expect, test } from "bun:test";
 import { AlertLog } from "../src/alerts";
 import { ChatOutbox } from "../src/chat";
 import { describeMove, DagExecutor, PAIR_RADIUS, type PlanWake } from "../src/dag-executor";
@@ -177,7 +177,7 @@ describe("fight_nearest: the doorway rhythm", () => {
     exec.load(plan({ title: "两只", default_while_thinking: "kite_away", nodes: [{ id: "n1", action: { type: "fight_nearest" }, on: { zombie_2plus: "ask_l2:kite_away" } }] }));
     await until(() => wakes.length > 0, 3_000, "the wake");
     expect(wakes[0]!.event).toBe("zombie_2plus");
-    expect(wakes[0]!.whileThinking).toBe("kite_away");
+    expect(wakes[0]!.whileThinking).toBe("kite_sprint"); // two on the character: a short sprint first, not a walk
     expect(bridge.attacks).toHaveLength(0); // no duel with two
   });
 

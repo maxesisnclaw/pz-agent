@@ -49,7 +49,7 @@ describe("plan executor: walking the steps", () => {
     expect(names.indexOf("sitRest")).toBeLessThan(names.indexOf("doorToggle"));
     expect(bridge.called("doorToggle")[0]!.args).toMatchObject({ objectKey: "door:front", op: "close" });
     // the last step hands back instead of inventing a follow-up
-    expect(exec.planView?.triggerNote ?? "").toContain("等你安排下一步");
+    expect(exec.planView?.triggerNote ?? "").toContain("做完了");
   });
 
   test("a live event whose branch points at a later step stops the step and jumps there at once", async () => {

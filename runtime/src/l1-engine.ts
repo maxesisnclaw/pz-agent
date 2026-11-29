@@ -10,7 +10,7 @@ import { evaluateIntent, type GuardVerdict, type Intent, type RejectReason } fro
 import { DagExecutor, type PlanTail, type PlanWake } from "./dag-executor";
 import { AbortedError, CooldownLedger, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import { describeOpportunity, describeSpot, OpportunisticScanner } from "./opportunistic";
-import { compilePlan, EVENT_LABELS, planView, type CompiledPlan, type PlanView, type WhileThinkingAction } from "./plan-dag";
+import { compilePlan, DMN_LABELS, EVENT_LABELS, planView, type CompiledPlan, type PlanView, type WhileThinkingAction } from "./plan-dag";
 import { plainWords } from "./plain";
 import { activeCurfew, type CurfewWindow, type Policy, type PolicyStore } from "./policy";
 import { safehouseFromState, scanStorage } from "./safehouse";
@@ -204,6 +204,7 @@ export class L1Engine {
       onAskL2: (wake) => this.onPlanWake(wake),
       onTail: (tail) => this.onPlanTail(tail),
       onKill: (kind) => this.shift.recordKill(kind),
+      inSafehouse: (state) => inSafehouse(state, this.policyStore.get().safehouse),
       onNote: (text) => this.feed.push("assistant", text, { tag: "task" }),
     });
   }
@@ -371,7 +372,7 @@ export class L1Engine {
     // overlay and the owner's feed show
     if (compiled.plan.reason) this.feed.push("assistant", plainWords(compiled.plan.reason), { tag: "decision" });
     this.log("plan_accepted", { title: compiled.plan.title, nodes: compiled.plan.nodes.length, queued });
-    if (queued) return { ok: true, plan: planView(compiled.plan, {}), notes: [...compiled.notes, "这张图排在当前最后一步做完之后，现在那一步没有被打断"] };
+    if (queued) return { ok: true, plan: planView(compiled.plan, {}), notes: [...compiled.notes, "这张图排在当前最后一步做完之后（那一步如果只是等待就马上切过去），做事的那一步不会被打断"] };
     return { ok: true, plan: this.dag.planView!, notes: compiled.notes };
   }
 
@@ -382,7 +383,7 @@ export class L1Engine {
 
   /** Wakes L2 with the stop point, the event and what the body is doing meanwhile. The situation rides along. */
   private onPlanWake(wake: PlanWake): void {
-    const whileLabel = wake.whileThinking === "hold_and_finish" ? "先做完手头这件事" : "先换成应急动作";
+    const whileLabel = wake.dmn ? "身体先顺手（新图一到就停）" : wake.whileThinking === "hold_and_finish" ? "先做完手头这件事" : "先换成应急动作";
     // the note already names the event; repeating it in brackets read as "（被挡住）（被挡住）" in every wake
     const label = EVENT_LABELS[wake.event];
     const shown = wake.note.includes(label) ? wake.note : `${wake.note}（${label}）`;
