@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>直播叠加层</title>
+  <link rel="stylesheet" href="/live.css">
+  <link rel="stylesheet" href="/overlay.css">
+</head>
+<body data-mode="hidden" data-who="ai">
+  <!-- only drawn with ?preview=1: where the game's own HUD sits, so a preview shows the overlay stays clear of it -->
+  <div class="guides" aria-hidden="true">
+    <div class="guide g-left" data-label="原版左侧栏"></div>
+    <div class="guide g-top" data-label="原版顶部背包栏"></div>
+    <div class="guide g-moodle" data-label="情绪"></div>
+    <div class="guide g-chat" data-label="原版聊天框"></div>
+    <div class="guide g-belt" data-label="原版腰带栏 1 2 3"></div>
+    <div class="guide g-version" data-label="版本号"></div>
+  </div>
+
+  <main id="overlay-root">
+    <header class="topbar" id="topbar">
+      <div class="row">
+        <span class="name" id="ov-name"></span>
+        <span class="capsule" id="ov-status"></span>
+      </div>
+      <div class="meta num">
+        <span class="clock" id="ov-clock"></span>
+        <span class="region" id="ov-region"></span>
+      </div>
+    </header>
+
+    <section class="panel ai" id="panel-ai" aria-label="AI 操作面板">
+      <div class="cost" id="ov-cost">
+        <div class="money"><small>近 24h 模型花费</small><b class="num" id="ov-cny"></b></div>
+        <div class="tok num">
+          <span>输入<b id="ov-tok-in"></b></span>
+          <span>输出<b id="ov-tok-out"></b></span>
+          <span class="cr">缓存读<b id="ov-tok-cr"></b></span>
+          <span>缓存写<b id="ov-tok-cw"></b></span>
+        </div>
+      </div>
+      <div class="cbar" id="ov-cbar" aria-hidden="true"><i class="c-in"></i><i class="c-out"></i><i class="c-cr"></i></div>
+      <div class="body">
+        <div class="vitals" id="ov-vitals"></div>
+        <div class="facts">
+          <span class="goal" id="ov-goal"></span>
+          <span class="threat" id="ov-zombie"></span>
+        </div>
+        <ol class="steps" id="ov-steps"></ol>
+        <p class="decision" id="ov-decision"></p>
+      </div>
+    </section>
+
+    <section class="panel human" id="panel-human" aria-label="本人接管中">
+      <div class="vitals" id="hm-vitals"></div>
+    </section>
+  </main>
+  <div class="note" id="ov-note" hidden></div>
+  <script type="module" src="/overlay.js"></script>
+</body>
+</html>

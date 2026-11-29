@@ -1,0 +1,531 @@
+# pz-agent Java Bridge — HTTP contract
+
+Project Zomboid **Build 42.22.2** client-side `-javaagent` that exposes the local player's senses and hands over
+HTTP on `127.0.0.1:18799`. Pure JDK (no third-party jars), compiled with `--release 21` against `projectzomboid.jar`.
+All game-state access runs on the game main thread; actions are the game's own Lua timed actions, i.e. exactly what
+the vanilla UI would queue (no packet forging, no Lua/jar patching; the client still passes `DoLuaChecksum`).
+
+## Run
+
+```powershell
+bridge\build.ps1      # javac + jar -> bridge\build\pz-agent-bridge.jar (JDK from JAVA_HOME / PZ_JDK_BIN)
+bridge\launch.ps1     # starts the game's own JRE with -javaagent (same vmArgs as ProjectZomboid64.json), logs in .\logs
+```
+
+`PZ_JDK_BIN` / `PZ_GAME_DIR` override the JDK `bin` and game directories (`bridge\env.ps1`); without them the script
+uses `JAVA_HOME`, then a JDK on `PATH`, and finds the game through Steam's `libraryfolders.vdf`. Nothing inside the game
+directory is modified. Use windowed mode (`fullScreen=false` in `Zomboid\options.ini`): a virtual display can freeze screen
+capture in fullscreen.
+
+## Conventions
+
+* Request/response bodies are UTF-8 JSON (`Content-Type: application/json; charset=utf-8`), Chinese text round-trips
+  byte-exact. Numbers in requests may also be numeric strings.
+* Every reply is a JSON object with `"ok": true|false`. Failures: `{"ok":false,"error":"<code>","message":"…", …detail}`.
+* HTTP status: `200` ok, `400` bad request, `404` unknown endpoint/object/item, `409` precondition not met (the code
+  says which), `503` game main thread not running, `504` main thread did not run the job within 5 s, `500` bug.
+* Actions never block on game time: they return once the action is **queued** (`accepted` tells whether the game's
+  queue kept it) and progress is observed through `/state` (`currentActions`, `activeMove`) or the affected object.
+  Only `walk_to` has an optional blocking mode (`"wait": true`).
+* Stable ids: item `id` (= `InventoryItem.getID()`), `containerKey`, `objectKey`. Keys encode coordinates, so they stay
+  valid between calls but can go stale (`404 container_not_found` / `object_not_found`).
+* A game session exists only in `IngameState` with a living local player; otherwise state/action endpoints answer
+  `409 not_in_game` / `409 player_dead`. `/health` and `safe_logout` still work.
+
+### Threading model
+
+`TickPump` (daemon thread) queues at most one heartbeat job at a time through `MainThread.queueInvokeOnMainThread`
+(≈ every 50 ms, first one 3 s after JVM start). The job runs the tick tasks (walk supervisor, chat sequencer),
+refreshes the immutable `Health` snapshot and bumps `stateSeq` whenever the observable digest changes (game state,
+position at ¼-tile resolution, health, action queue, sitting, move status, chat seq, disconnect flag).
+HTTP threads reach game objects only through `GameThread.call`, which checks `MainThread.isRunning()`, queues the job,
+waits ≤ 5 s and drops the job if it times out. `/health` reads only the snapshot and never touches game objects.
+
+## Perception
+
+### `GET /health`
+```json
+{"ok":true,"agent":{"name":"pz-agent-bridge","version":"0.1.0","status":"running","uptimeMs":941051},
+ "jvm":"25.0.5 OpenJDK 64-Bit Server VM","gameVersion":"42.22.2","gameState":"IngameState","inGame":true,
+ "multiplayer":true,"playerDead":false,"zombieKills":0,
+ "tick":16035,"stateSeq":1281,"msSinceLastTick":35,"mainThreadResponsive":true,
+ "connection":{"multiplayer":true,"connected":true,"serverIp":"203.0.113.10","serverPort":16261,"serverName":"MyServer",
+               "username":"player","serverDisconnected":false,"disconnectReason":null}}
+```
+`gameState` is `GameWindow.states.current` (`MainScreenState`, `GameLoadingState`, `IngameState`, …).
+`disconnectReason` is `GameWindow.kickReason`. `stateSeq` is monotonic for the lifetime of the JVM.
+
+Since 0.5.0: `multiplayer` (= `GameClient.client`; `false` is a single-player world), `playerDead`
+(`IsoGameCharacter.isDead()` of the local character) and `zombieKills` (`IsoGameCharacter.getZombieKills()`, this
+character's lifetime kills). All three come from the same main-thread snapshot as the rest of this reply, so `/health` keeps
+answering normally while the character is dead — `/state` does not (it answers `409 player_dead`), which is why the kill
+count is here too.
+
+### `GET /state`
+Character: `name, username, onlineId, x, y, z, isOutside, roomName, buildingId, buildingDefId, sitting, running` and, since 0.4.0,
+`sneaking` (`IsoGameCharacter.isSneaking()`, the game's own crouch state) and `backBag` — the backpack in the game's back
+slot (`getWornItem(ItemBodyLocation.BACK)`), `{name, fullType, capacity, effectiveCapacity, weightReduction}` or `null`.
+`buildingId` is `IsoBuilding.getID()` — a **runtime handle**, not stable across client restarts (the same house can come
+back with a different number in the next session). `buildingDefId` (0.4.2) is `BuildingDef.getID()`, the id the
+map itself persists, as a **decimal string** (`"5911077590138929"`, `null` outdoors): `javap` says the getter is `long`, and
+the bridge's JSON reader hands numbers back as doubles, so the string form is what callers store and compare.
+Vitals: `health, bodyHealth, hunger, thirst, fatigue, endurance, stress, pain` (0‒1 stats; `bodyHealth` 0‒100),
+`inventoryWeight, maxWeight`. `injuries`: one entry per body part with a condition
+`{part, bleeding, scratched, cut, deepWounded, bitten, burnt, infected, stitched, bandaged, bandageLife, pain, health}`.
+Time: `gameTime` (`yyyy-MM-dd HH:mm`), `timeOfDay`, `day` (day of month), `daysSurvived`.
+Threats: `zombieCount`, `nearestZombies` (≤ 15: `id, distance, x, y, floor, knockedDown, targetsPlayer`, plus the **wall-awareness** triple
+`sameBuilding` (player and zombie are in the same `IsoBuilding`), `sameRoom` (same non-null `IsoRoom`), `visible`
+(`LosUtil.lineClear(cell, px,py,pz, zx,zy,zz, false) != Blocked`; an unloaded square counts as visible)), `nearbyPlayers`
+(`username, name, x, y, z, distance`). Actions: `currentActions`
+(`[{position,type,started,progress,maxTime}]`, position 1 is the running one) and `activeMove`
+(see `walk_to`; status `idle|moving|arrived|aborted_zombie|aborted_stuck|failed`).
+
+Since 0.5.0 the same document carries the single-player fields: `multiplayer` (`GameClient.client`), `playerDead`
+(always `false` here — a dead character makes `/state` answer `409 player_dead`; the flag is in `/health`), `isAsleep`
+(`IsoGameCharacter.isAsleep()`), `zombieKills` (`getZombieKills()`) and `equippedWeapon`:
+`{id, name, fullType, maxDamage, maxRange, condition, conditionMax, twoHanded, ranged}` — the primary-hand `HandWeapon`, or
+the secondary-hand one when the primary hand is empty, or `null` when both hands are empty. `nearestZombies[]` gained `id`
+(`IsoZombie.zombieId`, what `/action/attack.targetId` takes) and `knockedDown` (`IsoGameCharacter.isKnockedDown()` — the
+one a stomp is for).
+
+### `GET /inventory`
+`containers` = main inventory (`key:"inventory"`) plus every carried bag (`key:"inv:<bagItemId>"`);
+`items` = all items with `{id, fullType, name, category, weight, container, equipped, favorite}` plus, when applicable,
+`food{hungerChange,thirstChange,calories,cooked,burnt,rotten,dangerousUncooked,poison,tainted,frozen,sealed,ageDays}`,
+`fluid{amount,capacity,primary,waterSource,cleanWater,tainted,poisonous}` (B42 `FluidContainer`),
+`drainable{usesLeft}`, `medical{canBandage,bandagePower,alcoholic}`, `book{pages,pagesRead,alreadyRead,skill,skillLevel}`,
+`bag{capacity,key,weightReduction,canBeEquipped}` (0.4.0 adds the last two: `InventoryContainer.getWeightReduction()` and
+`canBeEquipped().toString()` — on a live B42.22.2 client that string is **`base:back`**, the enum prefix included, not the
+bare `BACK` this doc used to claim; the runtime normalises both — so the runtime can tell a clearly better backpack from a
+worse one). Since 0.5.0 a `HandWeapon` also carries
+`weapon{maxDamage,minDamage,maxRange,condition,conditionMax,twoHanded,ranged}` — what the runtime's melee scoring needs to
+pick a weapon that is not about to break.
+
+### `GET /containers?radius=4&includeFloor=false&includeVehicles=false` (radius 1‒24)
+World containers on the player's floor within the radius, nearest first: furniture/appliances (`obj:x,y,z:objectIndex:slot`).
+Each: `containerKey, type` (`counter`, `fridge`, `freezer`, …), `object`,
+`sprite`, `x, y, z, distance, explored, itemsPending, capacity, itemCount, items[]`.
+Like the vanilla loot window, a not-yet-explored container within 2 tiles gets `requestServerItemsForContainer()` +
+`setExplored(true)` in multiplayer; `itemsPending:true` means the contents arrive a moment later — query again.
+
+Optional extras (both default off; older bridges always listed vehicles as `veh:` keys, which are still *accepted*
+by `transfer_item`):
+
+* `includeFloor=true` — every tile that has loose items (`IsoGridSquare.getWorldObjects()` →
+  `IsoWorldInventoryObject.getItem()`) becomes one pseudo container `floor:<x>,<y>,<z>` with `type:"floor"`,
+  `capacity:0`, `explored:true`, `itemsPending:false` and the items listed with `container:"floor:x,y,z"`. Floor piles are
+  pick-up sources only.
+* `includeVehicles=true` — every `BaseVehicle` part with an item container (`TruckBed`, `GloveBox`, `Seat*`, …, within
+  `radius + 2` tiles of the vehicle's centre, same floor) becomes `vehicle:<vehicleId>:<partId>` with extra fields
+  `vehicleId, partId, vehicleName` (= `getScriptName()`), `locked`, `doorOpen`, `accessibleNow`
+  (`BaseVehicle.canAccessContainer(partIndex, player)`), `interactX, interactY` (the tile the game uses for that part's area,
+  `getSquareForArea`). `locked` follows the game's access rules (Vehicles.lua `ContainerAccess.*`): the guarding door part
+  (`TrunkDoor`/`DoorRear`/`TrunkDoorOpened` for `TruckBed`, `DoorFrontRight` for `GloveBox`, `getPassengerDoor(seat)` for
+  seats) is installed, closed and `VehicleDoor.isLocked()`, or the trunk is closed and `BaseVehicle.isTrunkLocked()`.
+
+### `GET /nearby/doors?radius=5&buildingId=<id>` / `?buildingDefId=<decimal string>` (radius 1‒12)
+Doors and windows (incl. player-built `IsoThumpable` ones): `objectKey` (`door|window:x,y,z:objectIndex`), `type`, `class`,
+`x, y, z, north, open, locked, barricaded, climbable, exterior`, `hasCurtain, curtainOpen, distance`, plus since 0.4.0
+`buildingId` (the building the opening belongs to, or `null`), `exterior` for **doors and windows alike**, and
+`insideSquare: {x,y,z} | null`, the tile on the interior side of the opening. Since 0.4.2 every entry also carries
+`buildingDefId` (the map-stable `BuildingDef.getID()` as a decimal string, `null` when the opening belongs to no building).
+`locked` = `isLocked() || isLockedByKey()`; a door locked "by key" is still passable from inside by the game's own
+pathing, so `locked` describes the lock state, not impassability. `climbable` is true only for a glass `IsoWindow` that
+is neither locked/perma-locked, nor barricaded, nor smashed/destroyed — i.e. what `POST /action/climb_window` accepts.
+
+**How `exterior` and `insideSquare` are derived (0.4.0).** Every wall in the map is drawn on the north or west edge of the
+square that carries it (`collideN`/`collideW`, the only two wall flags the game has), so the two tiles of one opening are
+always the carrying square and the square one step north (north flag) or west (west flag) of it. Whichever of the two has a
+room or a building (`getRoom()`, `getBuilding()`, `getBuildingDef()`) is the interior side; the other one is the outside.
+One side interior and one side exterior → `exterior:true` and `insideSquare` set. Both sides interior (a door between two
+rooms) → `exterior:false`, `insideSquare:null`. Both sides outside (a yard gate) → the game's own `IsoDoor.isExterior()` /
+`IsoWindow.isExterior()` decides. This recognises a front door whichever side of the footprint its square is stored on, so
+`exterior` is no longer a doors-only field that could be `null` for the front door.
+
+**`buildingId=<id>` (0.4.0).** Lists *every* door and window of one building on the player's floor instead of a radius
+scan: the whole footprint, one tile of margin, plus the openings B42 stores on the outer square (a south or east wall
+opening belongs to the square just outside the footprint and is matched through the interior tile behind it, which carries
+the `BuildingDef`). The scan looks one tile beyond the footprint on **all four** sides — a north/west opening stored on the
+outer square is matched the same way — and only openings whose square or interior tile belongs to that `BuildingDef` are
+listed, so nothing from the house next door leaks in. `id` is the id `/state.buildingId` reports (`IsoBuilding.getID()`)
+when the building is loaded, and falls back to the map-stable `BuildingDef.getID()` (`/nearby/buildings.defId`). Reply
+adds `buildingId`, `defId`, `resolvedVia`, `z`; an id that is neither loaded nor a known definition answers
+`404 building_not_found`. Radius is ignored on this path (the field is echoed for shape stability).
+
+**`buildingDefId=<decimal string>` (0.4.2).** The same whole-building list, asked for by the id that survives a restart:
+`BuildingDef.getID()` as a decimal string (`?buildingDefId=5911077590138929`, parsed with `Long.parseLong`, never through a
+double). The query wins when both are given. Lookup order: the cell's `IsoBuilding` list, then the loaded squares around
+the player (so the reply still knows the current `IsoBuilding` id), then `getMetaGrid().getBuildings()` — `resolvedVia` says
+which. Reply: `buildingId` (the loaded `IsoBuilding` id, **`null`** when only the definition is known), `buildingDefId`
+(string), `defId` (the same number as a JSON number), `resolvedVia`, `z`, `count`, `doors[]`. An id no definition or
+loading knows answers `404 building_not_found`; a malformed one `400`.
+
+**`resolvedVia` (0.4.1).** `cellBuildingList` / `buildingDef` / `loadedSquare` — which lookup answered. It exists because
+on a live B42.22.2 client `IsoCell.getBuildingList()` did **not** contain the buildings whose squares were loaded: every id
+`/nearby/buildings` had just reported (including the safehouse, four sessions in a row: ids 4, 14, 13, 19, 20) answered
+`404 building_not_found`, so the whole-building door list was never used on a real client and `shelter_and_lock` silently
+fell back to the 12-tile radius scan. 0.4.1 keeps the two original lookups and adds a third: the `IsoBuilding` behind the
+loaded squares within 40 tiles of the player, whose `BuildingDef` is what the scan needs. A live call now answers
+`resolvedVia: "loadedSquare"` with 21 openings for the test house (front door, back door, 16 windows).
+
+### `GET /nearby/buildings?radius=60` (1‒120, `includeUnloaded=false`)
+Buildings (`BuildingDef` from `IsoWorld.getMetaGrid().getBuildings()`) whose footprint is within `radius` tiles of the player,
+nearest first (≤ 60). Only buildings with at least one loaded ground-floor square are listed unless `includeUnloaded=true`
+(`skippedUnloaded` says how many were left out). Each:
+
+| field | meaning |
+|---|---|
+| `id`, `buildingDefId` | the map-stable `BuildingDef.getID()` as a decimal string — the same value `/state.buildingDefId` reports (0.4.2) |
+| `buildingId` | `IsoBuilding.getID()` of the loaded building — the same number `/state.buildingId` reports; `null` when nothing of it is loaded |
+| `defId` | `BuildingDef.getID()` (long, map-stable; the number form of `buildingDefId`) |
+| `residential`, `loaded`, `playerInside` | `BuildingDef.isResidential()`; has loaded squares; player stands in it |
+| `roomTypes` | `{roomName: count}` from `BuildingDef.getRooms()` (`RoomDef.getName()`) |
+| `minX, maxX, minY, maxY`, `centerX, centerY` | `BuildingDef.getX()/getX2()/getY()/getY2()` (inclusive tile bounds) and the centre of the footprint |
+| `distance`, `distanceToCenter` | player → nearest footprint edge (0 inside) / → centre |
+| `zombiesInside` | living zombies whose `getCurrentSquare().getBuildingDef()` is this building (all floors) |
+| `zombiesAround6` | living zombies outside any building within 6 tiles of the footprint |
+| `entrances` | `{doors, doorsUnlocked, windows, windowsClimbable, list[≤16]}`; `list` items = `{objectKey,type,x,y,z,open,locked,barricaded,climbable}` for exterior doors/windows on the **ground floor**: squares of the footprint + 1 tile margin whose `getBuildingDef()` is this building, **plus** openings stored on the square just outside the footprint — a door or window in a south or east wall belongs to the outer square, which has no `BuildingDef`; it is counted when the interior square behind it (`WorldDoors.innerNeighbour`: y−1 for a north-facing opening, x−1 otherwise) belongs to this building. Before the fix a house whose only door was on its south/east side reported `doors:0` and its south windows were missing |
+
+### `GET /nearby/tvs?radius=12` (1‒24)
+Television sets (`IsoTelevision`, same floor as the player): `objectKey` (`tv:x,y,z:objectIndex`), `class`, `name`
+(`DeviceData.getDeviceName()`), `x,y,z,distance`, `on` (`getIsTurnedOn()`), `powered` (battery: `getPower() > 0`; else
+`canBePoweredHere()`), `batteryPowered`, `volume` (`getDeviceVolume()`, 0‒1), `frequency` (`getChannel()`), `channelName`
+(`ZomboidRadio.getChannelName(freq)`), `minChannel/maxChannel`, and `channels[]` = every television channel
+`{frequency, name}` from `ZomboidRadio.getFullChannelList()["Television"]` (e.g. `203 Life and Living TV`).
+
+### `GET /nearby/beds?radius=16&buildingDefId=<decimal string>` (1‒24)
+Sleepable furniture on the player's floor within the radius, nearest first:
+`{radius, count, beds[]}`, each bed `{objectKey, name, x, y, z, bedType, inside, buildingDefId, distance}`.
+`objectKey` is `bed:x,y,z:objectIndex` (the index inside `IsoGridSquare.getObjects()`), `inside`
+(`square.getBuilding() != null`), `buildingDefId` the map-stable `BuildingDef.getID()` as a decimal string (0.4.2
+convention).
+
+A square counts as a bed when one of its objects carries the map's own **`BedType`** tile property
+(`IsoObject.getProperties().has("BedType")`). That is exactly what the vanilla sleep path reads:
+`ISWorldObjectContextMenu.getBedQuality` does `bedType = bed:getProperties():get("BedType") or "averageBed"` on the object it
+was handed, and `onSleepWalkToComplete` stores that string as the character's bed type. Tents are not listed: their sleep
+quality comes from the tent's own container tags, not from a `BedType` property.
+
+### `GET /chat/recent?since=<seq>`
+`{"lastSeq":12,"count":1,"messages":[{"seq":12,"time":"2026-11-28T00:01:52.966708200","channel":"all","author":"阿狸","text":"测试中文 1","serverAlert":false}]}`.
+`seq` is assigned by the bridge (monotonic, per JVM) when it first sees a message in any `ChatBase` buffer
+(`general` is reported as `all`; others: `say`, `shout`, `server`, `faction`, `safehouse`, `radio`, `admin`, `whisper`).
+The last 500 messages are kept. Messages are discovered every ≈ 0.5 s and on every call.
+
+## Actions
+
+All action endpoints are `POST` with a JSON body and require a living local player.
+
+### `POST /action/walk_to`
+`{"x":..,"y":..,"z":..,"minZombieClearance":4.0,"run":false,"ignoreWalledZombies":true,"timeoutMs":15000,"wait":false}` — `z` defaults to the
+player's floor, `timeoutMs` 1000‒120000, `wait:true` blocks until the move ends. Clears the action queue and queues
+`ISPathFindAction:pathToLocationF` (native `PathFindBehavior2`). The supervisor checks every tick:
+
+| status | meaning |
+|---|---|
+| `moving` | path action still queued |
+| `arrived` | action finished and the player is ≤ 1.6 tiles from the target on the target floor |
+| `aborted_zombie` | a living zombie on the player's floor is closer than `minZombieClearance` — queue cleared immediately. With `ignoreWalledZombies:true` (default) a zombie that is **not in the player's building and has no line of sight** (`Zombies.walledOff` = `!sameBuilding && !visible`, see `/state`) is skipped; a zombie in the same building, or outdoors with a clear line, or seen through a window/open door still aborts at once. `false` restores the old behaviour (straight-line distance, walls ignored) |
+| `aborted_stuck` | displacement < 0.15 tiles over 2.5 s while the action is still queued — queue cleared |
+| `failed` | pathfinding ended short of the target (`reason` says how far), or the timeout elapsed, or the action was rejected |
+| `idle` | nothing happened yet / stopped by request / no active character |
+
+Reply and `/state.activeMove`: `{status, reason, moveId, target{x,y,z}, minZombieClearance, run, ignoreWalledZombies, elapsedMs, distanceRemaining, closestZombieSeen}`.
+`run:true` sets `IsoPlayer.setRunning(true)` every tick; whether the engine honours it for pathing was not verified.
+
+### `POST /action/stop`
+Cancels the walk and clears the whole action queue (`ISTimedActionQueue.clear`). Returns `{"activeMove":{…}}`.
+
+### `POST /action/eat`
+`{"itemId":123,"percent":1.0}` — both optional. Without `itemId` the carried food that lowers hunger most is chosen
+among items that are not rotten, poisonous, tainted, raw-dangerous (`isbDangerousUncooked && !cooked`), burnt, frozen,
+sealed or spices. Items inside bags are first moved to the main inventory (`ISInventoryPaneContextMenu.transferIfNeeded`),
+then `ISEatFoodAction:new(player, food, percent)` is queued. Errors: `404 item_not_found` (not carried), `409 not_food`,
+`409 unsafe_food` (`problems[]`), `409 no_safe_food`.
+
+### `POST /action/drink`
+`{"itemId":123,"percent":0.5}` — optional. With an item: B42 fluid container → `ISDrinkFluidAction:new(player,item,fraction)`
+(`fraction` defaults to what quenches the current thirst: `min(2·thirst, amount)/amount`, floor 5 %). Without an item:
+the carried container with clean water wins, otherwise the nearest untainted water source within 6 tiles (sinks, etc.):
+`luautils.walkAdjObject` + `ISTakeWaterAction:new(player, nil, source, tainted)` → reply `mode:"water_source"`.
+Errors: `409 not_a_fluid_container`, `409 unsafe_drink` (`empty|tainted|poisonous|too_large_to_drink_from|sealed`),
+`409 no_water`, `409 unreachable`.
+
+### `POST /action/bandage`
+Treats every unbandaged wound (scratch, cut, deep wound, bite, burn, bleeding; bleeding first) with carried clean
+bandages (`isCanBandage()` and not `*Dirty*`, strongest first): `ISApplyBandage:new(player, player, bandage, bodyPart, true)`.
+`untreatedForLackOfBandages` lists wounds that did not get a bandage. Errors: `409 no_wounds`,
+`409 missing_supplies` — tearing clothes into rags is a B42 crafting recipe and is **not** automated.
+
+### `POST /action/sit_rest`
+`{"sit":true}` / `{"sit":false}` — same calls as the vanilla key binding: `reportEvent("EventSitOnGround")` /
+`StopAllActionQueue()` + `setVariable("forceGetUp", true)`. Poll `/state.sitting`.
+
+### `POST /action/transfer_item`
+`{"itemId":123,"from":"inventory"|"inv:<bagId>"|<containerKey>,"to":…}` — one item, `ISInventoryTransferAction:new(player,item,src,dest)`.
+For world containers the player first walks next to them (`luautils.walkToContainer`). Errors: `404 item_not_found`,
+`404 container_not_found`, `409 not_allowed`, `409 no_room`, `409 unreachable`.
+
+Sources and destinations:
+
+* **`floor:<x>,<y>,<z>` as `from`** (pick-up; destination must be `inventory`/`inv:<bagId>`): the player walks next to the
+  tile (`luautils.walkAdj(player, square, true)`, queue kept). Online the move is
+  `ISInventoryTransferUtil.newInventoryTransferAction(player, item, item:getContainer(), dest)` exactly like
+  `ISWorldObjectContextMenu.onGrabWItem` does when `isClient()`; offline it is `ISGrabItemAction:new(player, worldItem,
+  ISWorldObjectContextMenu.grabItemTime(player, worldItem))`. `ISGrabItemAction.isValid` refuses to reach through walls
+  (`IsoWorldInventoryObject:getSquare():isBlockedTo(character:getSquare())`) and needs room (`hasRoomFor`). `floor:` as `to` is
+  `409 unsupported`.
+* **`vehicle:<id>:<partId>`** (and the older `veh:` form) either way: a locked vehicle answers `409 vehicle_locked`
+  (`containerKey, vehicleName, partId`) — the bridge never forces entry. Otherwise the player walks to the part's area
+  (`luautils.walkToContainer` → `ISPathFindAction:pathToVehicleArea`) and, if the guarding door is installed but closed,
+  `ISOpenVehicleDoor:new(player, vehicle, doorPart)` is queued before the transfer.
+
+### `POST /action/door_toggle`
+`{"objectKey":"door:10771,10269,0:3","op":"open|close|toggle|lock|unlock|curtain_toggle","preferSide":"inside|any"}`
+(`preferSide` is 0.4.0, default `any`). Walks next to the door/window (`luautils.walkAdjWindowOrDoor`) and queues
+`ISOpenCloseDoor` / `ISOpenCloseWindow` / `ISLockDoor` (doors only; needs the vanilla preconditions: key, or standing
+inside). A request that already holds returns `accepted:false, note:"already in the requested state"`. Errors: `409 locked`,
+`409 no_curtain`, `409 unreachable`, `409 no_inside_tile`, `409 outside_lock`, `409 unsupported`, `400` (bad `preferSide`),
+`404 object_not_found`.
+
+**`preferSide:"inside"` (0.4.0, stand tile fixed in 0.4.1).** For `close` and `lock` the interaction is performed from the
+opening's interior side: the bridge picks a stand tile and queues `ISWalkToTimedAction` **in front of** the action, so the
+walk finishes before the action starts and the game evaluates `ISLockDoor.isValid` with the character already inside.
+`lock` additionally answers `409 outside_lock` when the character is already on that tile and the tile is still flagged
+`IsoFlagType.exterior` without a key in the pack: the game would drop the lock silently (`ISLockDoor.isValid` is
+`not currentSquare:has(IsoFlagType.exterior)` unless the key is carried), and a silent no-op must not look like a locked
+house. Reply: `{accepted, preferSide, walkQueued, standOn:{x,y,z}, queued[]}`.
+
+**The stand tile (0.4.1).** One step *inside* from the opening — `insideSquare` moved one tile along the wall normal
+(`inside − outside`) — not the opening's own square, and only then `insideSquare` itself, then the interior neighbours
+(straight, then diagonals with both corners walkable), and the opening's own square last. Why: a walk to a door or window
+tile that a bed stands next to does not fail, it routes **around the house and in from the street**, and the character then
+closes/locks from the outside — which leaves the character locked out of its own safehouse with both doors shut
+(and `ISOpenCloseCurtain` accepts a curtain action from the street that silently does nothing). `409 no_inside_tile`
+answers when no interior tile next to the opening can be stood on. The reply carries where the character stands
+(`standOn {x,y}`) so a caller can check it.
+
+`curtain_toggle` follows `ISWorldObjectContextMenu.onOpenCloseCurtain` exactly (0.4.0 fix): an opening already within reach
+(same tile or edge-neighbour) is used as is — **but only from a tile on the interior side when `preferSide:"inside"`**
+(0.4.1); else with `preferSide:"inside"` the stand tile above is walked onto first; else a free curtain tile is walked onto
+(`isFree(false)`); else the vanilla fallback `luautils.walkAdjWindowOrDoor` picks the tile on the player's room side, then any
+reachable neighbour **including diagonals**, and the action is queued without an explicit walk. `ISOpenCloseCurtain:isValid`
+is always true and the action only needs the character next to the curtain, so a blocked curtain tile is not a reason to
+refuse: `409 unreachable` is only answered when no tile around the curtain is reachable either. The reply adds `inside`
+(whether the stand tile is on the inner side). As before, the `IsoCurtain` object is passed for windows and the door itself
+for doors.
+
+**A curtain can be out of reach from inside and there is nothing to fix in code:** in the test house two west windows
+(`window:6398,5497`, `window:6398,5498`) hang over a bed; their only free neighbour is the street, so the game itself cannot
+draw them from indoors. The action now reports `inside:false` instead of pretending, and the runtime names the window in its
+result instead of the generic `unreachable`.
+
+### `POST /action/sneak` (0.4.0)
+`{"enabled":true}` — the character's own crouch toggle (`IsoGameCharacter.setSneaking`), exactly what the game's crouch key
+and the controller radial use; multiplayer visibility is the game's normal player-state sync, nothing is forged. Reply:
+`{accepted, sneaking, wasSneaking}`. `400` when `enabled` is missing or not a boolean.
+
+### `POST /action/equip_bag` (0.4.0)
+`{"itemId":1234}` — wears a carried backpack through the game's own wear action (`ISWearClothing`), which goes through
+`setWornItem` + the clothing sync, i.e. other players see it. Requirements and replies:
+`404 item_not_found` (not carried), `409 not_a_bag` (not an `InventoryContainer`), `409 not_equippable` (no body location,
+`InventoryContainer.canBeEquipped()` returns null), `409 not_in_main_inventory` (a bag inside another bag must be moved to the
+main inventory first — `ISWearClothing.isValid` looks there). Already worn → `{accepted:true, alreadyWorn:true, slot}`.
+**Replacing a bag never loses its contents:** every item inside the bag currently worn in that slot is moved out first — into
+the new bag when `hasRoomFor` accepts it, otherwise into the main inventory — as an `ISInventoryTransferAction` queued in
+front of the wear action; if a move cannot be queued the request answers `409 old_bag_not_empty` and nothing is worn. Reply:
+`{accepted, slot, movedOut, replacing, queued[]}`.
+
+### `POST /action/climb_window`
+`{"objectKey":"window:10771,10269,0:4"}`. Climbs through a glass window **without ever smashing it**. Checks, in order:
+`409 not_a_window` (not an `IsoWindow`), `409 window_barricaded` (`isBarricaded()`), `409 window_locked`
+(`isLocked() || isPermaLocked()`), `409 window_broken_glass` (smashed/destroyed and `!isGlassRemoved()`), `409 unreachable`.
+Then it queues, as the vanilla context menu does (`ISWorldObjectContextMenu.onClimbThroughWindow`):
+`luautils.walkAdjWindowOrDoor(player, square, window, true)` → `ISOpenCloseWindow:new(player, window)` when the window is
+closed → `ISClimbThroughWindow:new(player, window, 0)`. A closed window cannot be tested with `IsoWindow.canClimbThrough`
+beforehand (it returns `open` for an intact pane), so the real landing check is `ISClimbThroughWindow:isValid` at start;
+observe the result through the player's position / `currentActions`. Reply: `{accepted, queued[], wasOpen, deferredClimb}`.
+
+**Online behaviour (B42.22.2):** queueing `ISOpenCloseWindow` and `ISClimbThroughWindow` back to back does not work online — the open is confirmed by the server a moment later, the climb is validated while the window is still shut and the game drops it silently (the window ends up open, the character stays outside). So for a closed window the bridge now queues walk + open only (`wasOpen:false, deferredClimb:true`, the climb entry in `queued[]` carries `deferred:true`) and `ClimbWindowAction.tick()` (a TickPump task) queues the climb once `IsoWindow.IsOpen()` is true (give-up: 90 s from the request, or 3 s after the open action left the queue with the window still shut). For an open window the climb is queued at once. In both cases **the climb itself is an animation, not an entry of the action queue**: `/state.currentActions` is empty while the character moves through the frame (≈ 0.7 s), so "queue empty" does not mean "inside" — check `isOutside`.
+
+### `POST /action/tv`
+`{"objectKey":"tv:10771,10269,0:5","power":true,"volume":0.15,"channel":"Life and Living"}` — every field except
+`objectKey` is optional; `channel` is a frequency (`203`) or a name (exact, then case-insensitive fragment). Errors:
+`409 no_power` (turning on without grid/generator/battery), `404 channel_not_found` (`available[]`), `400` (volume outside 0‒1;
+volume/channel together with `power:false`), `409 unreachable`, `404 object_not_found`. Walks next to the set
+(`luautils.walkAdjObject(player, tv, true, true)`) and queues `ISRadioAction:new(mode, player, tv, value)` for
+`ToggleOnOff` (only when the power state differs), `SetChannel` (frequency) and `SetVolume` (0‒1), in that order — these are
+the exact modes the vanilla radio/TV window uses (`DeviceData.setIsTurnedOn / setChannel / setDeviceVolume`). Reply:
+`{accepted, queued[], expected{on,frequency,volume}}`; confirm with `GET /nearby/tvs`.
+
+### `POST /action/read_book`
+`{"itemId":123}` → `ISReadABook:new(player, item)`; moves the item to the main inventory first. Errors: `409 not_readable`
+(not `Literature`, or tagged `UNINTERESTING`), `409 too_dark`, `404 item_not_found`.
+
+### `POST /action/sleep` (0.5.0)
+`{"objectKey":"bed:…"}` → walks next to the bed and goes to sleep through the vanilla path. Reply
+`{accepted, objectKey, bedType, distance, note}` (or `{alreadyAsleep:true}`). Errors, all from the checks the vanilla
+function itself makes, in the same order: `409 not_safe` (any zombie visible, chasing or very close —
+`Stats.getNumVisibleZombies/getNumChasingZombies/getNumVeryCloseZombies`), `409 pain_blocks_sleep` (pain moodle ≥ 2 while
+fatigue ≤ 0.85), `409 panic_blocks_sleep` (panic moodle ≥ 1), `409 unreachable` (no free tile next to the bed), `404
+object_not_found`.
+
+The walk is `luautils.walkAdj(player, bed:getSquare(), true)` (a plain `ISWalkToTimedAction`, which is what the menu's own
+`sleep` branch uses for a bed without a sprite grid). A per-tick supervisor calls
+`ISWorldObjectContextMenu.onSleepWalkToComplete(playerIndex, bed)` once the character stands within 1.5 tiles, and drops the
+attempt after 30 s if the walk never arrives. Two details read out of the Lua and reproduced on purpose: the function
+returns immediately unless `ExerciseEnded` is true (its only caller, `onConfirmSleep`, sets `ExerciseStarted=false`,
+`ExerciseEnded=true` a line earlier), and it is the only place that sets `setBed/setBedType/setForceWakeUpTime/setAsleepTime/
+setAsleep(true)`. Confirm with `/state.isAsleep`.
+
+### `POST /action/equip_weapon` (0.5.0)
+`{"itemId":123}` → `ISEquipWeaponAction:new(player, item, 50, primary=true, twoHands, alwaysTurnOn=false)`, the action every
+"Equip" entry of the inventory context menu and the hotbar queues. `twoHands` is
+`item.isTwoHandWeapon() || item.isRequiresEquippedBothHands()` (the action itself forces it for the second case). Reply
+`{accepted, itemId, name, fullType, twoHanded, ranged, from}` (`from` = the carried container key the item sits in). Errors:
+`404 item_not_found` (not carried), `409 not_a_weapon` (not a `HandWeapon`). Firearms are equipped like anything else — the
+melee-only choice is the runtime's, not the bridge's. Confirm with `/state.equippedWeapon`.
+
+### `POST /action/attack` (0.5.0)
+`{"targetId":123}` or `{"x":..,"y":..}` (the closest zombie to that tile), `mode` = `auto` (default) | `melee` | `shove`.
+Faces the target (`IsoGameCharacter.setForwardDirection(dx,dy)`, normalized), sets the shove intent
+(`setDoShove(mode==="shove")`, and in `auto`: shove when nothing is ready in the hands or a prone target is inside 0.6
+tiles), then calls `IsoPlayer.pressedAttack()` — the entry the left mouse button uses. Reply after the swing resolves
+(≤ 2.5 s):
+`{accepted, mode, targetId, targetAlive, targetKnockedDown, distance, zombieKills, kills}` where `mode` is what the game
+actually did (`melee`, `shove`, `stomp` — read from `IsoPlayer.getAttackType()` during the swing), `kills` the increase of
+the character's lifetime kill counter. Errors: `409 no_target` (nothing loaded on this floor / nothing inside reach), `404
+target_not_found`, `409 target_out_of_reach` (> 6 tiles), `409 attack_refused` (`pressedAttack` returned without starting a
+swing; the detail carries `weaponReady, doShove, handToHand, bannedAttacking`), `400` for a bad `mode`, `504 attack_timeout`.
+
+### `POST /chat`
+`{"channel":"all|say|shout","text":"测试中文 1"}` → `ChatManager.sendMessageToChat(ChatType, text)` (the Java entry the vanilla
+chat window uses). `409 chat_unavailable` if `isPlayerCanUseChat` says no.
+
+### `POST /emote`
+`{"name":"wavehi"}` → `IsoPlayer.playEmote(name)`.
+
+### `POST /action/safe_logout`
+Calls `Core.getInstance().exitToMenu()` (sets `Core.exiting`; `IngameState` then tears the session down and the client
+disconnects normally). Works for a dead character too. Poll `/health` until `gameState == "MainScreenState"`;
+the JVM and the agent stay alive.
+
+### Development only: `POST /debug/connect`
+Opens the multiplayer join exactly like the vanilla client, for runs where nobody can click through the menu (locked workstation). Only on `MainScreenState` (`409 not_on_main_menu`). It calls `ConnectToServer.instance:connect(MainScreen.instance.bottomPanel, serverName, user, password, host, "", port, serverPassword, false, doHash, authType)`. B42.22.2 (javap + `media/lua/client/OptionScreens`): `ConnectToServer:connect(previousScreen, serverName, userName, password, IP, localIP, port, serverPassword, useSteamRelay, doHash, authType)` forwards to `LuaManager.GlobalObject.serverConnect(11 args)` -> `ConnectionManager.serverConnect(...)`; `doHash` tells the client whether to bcrypt `password`. The "Connect to server" popup passes `doHash=true` with plain text; the saved-account screen (`MultiplayerUI`) passes `doHash=false` with `Account.getPwd()`, which is already a bcrypt string (`$2a$12$...`). Encrypting that string again is why a saved account used to be refused with `Wrong username or password given`.
+
+Ways to authenticate (the reply carries `mode` and `hashed`, never the credentials):
+
+| body | meaning | `doHash` |
+|---|---|---|
+| `{"host","port","username","password":"plain"}` | plain text, the client bcrypts it | `true` |
+| `{"host","port","username","password":"$2a$12$..."}` | a bcrypt-shaped `password` (`$2a/$2b/$2x/$2y$NN$` + 53 chars, 60 in all) is detected and sent as is | `false` |
+| `{"host","port","username","passwordHash":"$2a$12$..."}` | explicit bcrypt string | `false` |
+| `{"host","username","useSavedAccount":true}` (also the default when neither `password` nor `passwordHash` is given) | the account saved in the client's own server list (`getServerList()` -> `Server.getAccounts()`), matched by `host` (`getIp()`/`getIp2()`, case-insensitive), optional `port` and `username`; takes its stored password, the server password and `Account.getAuthType()`; nothing is written back to the saved list | `false` |
+
+Optional `serverPassword` (default empty; with `useSavedAccount` default is the saved server's) and `authType` (default 1; with `useSavedAccount` default is the saved account's). Errors: `409 saved_account_not_found`, `409 saved_password_not_stored` (the account was saved without "remember password"). Credentials are never logged or echoed. Progress: `/health.gameState`; a refusal shows only in the game console (`AccessDeniedPacket ... Wrong username or password given`) and the state stays `MainScreenState`. The character-creation screen (no living character) is not scripted. Compile-verified only (`bridge\build.ps1`, zero errors, `-Xlint:all` silent); no PZ client was started for this change.
+
+### Development only: `POST /debug/skip_tos`
+Leaves the first-run Terms-of-Service screen through `TermsOfServiceState.fromLua0("exit")` **without** recording
+acceptance. Not part of the stable contract.
+
+### Development only: `POST /debug/new_singleplayer` (0.5.0)
+`{"saveName":"pz-agent-gen-2","preset":"Apocalypse","spawnRegion":"…","forename":"…","surname":"…"}` — builds a brand-new
+single-player world from the main menu (`409 not_on_main_menu` anywhere else) with the same calls the menu makes, in the
+same order (`NewGameScreen:clickPlay` → `MapSpawnSelect:clickNext` → `CharacterCreationMain` "NEXT"):
+
+1. `getWorld():setGameMode(mode)` (and `setPreset(mode)` for everything but Sandbox);
+2. `MainScreen:setDefaultSandboxVars()` + `setSandboxPreset(sandOptions:getSandboxPreset(mode))` (Sandbox uses the
+   Apocalypse preset as its starting point);
+3. `getWorld():setMap("DEFAULT")`, `getWorld():setWorld(<saveName>)`, `setSpawnRegion(<spawnRegion>)` when given;
+4. `MainScreen.instance.createWorld = true` and `MainScreen.instance.desc` = `SurvivorFactory.CreateSurvivor()` with the
+   given names and the `UNEMPLOYED` profession (`setProfessionSkills` + `setCharacterProfession`, exactly what
+   `CharacterCreationProfession` writes on "next");
+5. then, on the game main thread, `createWorld(saveName)` and `forceChangeState(LoadingQueueState.new())`.
+
+Reply `{started, saveName, preset, spawnRegion, note}` — world generation runs on the main thread, so the reply comes
+before the loading screen exists: poll `/health` for `gameState == "GameLoadingState"`.
+
+`preset` must be one of this build's modes — **Apocalypse, Outbreak, Extinction, Rising, Sandbox**
+(`zombie.core.GameMode` static fields; `NewGameScreen.defaultGameModeData` lists exactly the first five plus Challenges).
+`Builder` and `Survivor` are B41 names that do not exist in B42.22.2 and are refused with `400 unknown_preset` and the list,
+rather than being silently mapped onto something else. `saveName` is checked against the game's own
+`GlobalObject.sanitizeWorldName` and must come back unchanged (`400` otherwise); an unknown `spawnRegion` is `400
+unknown_spawn_region` with the regions `SpawnRegionMgr.getSpawnRegions()` knows.
+
+### Development only: `POST /debug/click_to_start` (0.5.0)
+Enters the game from the loading screen without a mouse. `GameLoadingState.update()` (bytecode, B42.22.2) returns
+`StateAction.Remain` while the static `done` or the static `showedClickToSkip` is false, then sets the instance field
+`forceDone` when `Mouse.isButtonDown(0)` (or a joypad is active) and returns `Continue` on the next frame when `forceDone` is
+set. This route reads `done`/`showedClickToSkip` and sets that same `forceDone` — the click, without synthetic input.
+Reply `{clicked, loadingDone, waitingForClick, note}`; `409 not_loading` (`current state is …`) when the game is not on that
+screen, `409 still_loading` with `{loadingDone:false}` while `done` is still false. Confirm with `/health` (`IngameState`).
+
+## UI (since bridge 0.3.0)
+
+Only these two routes touch the game's UI layer. Both run on the game main thread (`GameThread.call`) and work on any
+screen (menu or in game).
+
+### `GET /ui/windows`
+Read-only list of the **visible top-level** elements of `UIManager.getUI()` (Lua windows are `zombie.ui.UIElement`s whose
+`getTable()` is the Lua object; the class name is its Lua `Type`, read through the metatable chain, the title is the Lua
+field `title` when it is a string). Reply:
+
+```json
+{"ok":true,"survivalGuideVisible":true,"showSurvivalGuideOption":true,"dismissable":["survival_guide"],
+ "windows":[{"className":"SurvivalGuide","title":"Survival Guide","x":160,"y":60,"width":1060,"height":655,"dismissKey":"survival_guide"}]}
+```
+`dismissKey` is non-null only for windows `POST /ui/dismiss` is allowed to close.
+
+### `POST /ui/dismiss`
+White-list only. Body `{"target":"survival_guide","persist":false}` (`target` defaults to `survival_guide`; `persist` defaults
+to false). Any other `target` is refused with `400 dismiss_not_allowed` and the list of allowed names. Nothing else is ever
+closed: spawn-point choice, character creation, faction / safehouse invitations, trade windows and panels a person opened by
+hand are not reachable through this route.
+
+What it does for `survival_guide` (the tutorial window titled `Survival Guide` (localized) that opens on its first entry `Walking & Running`; B42.22.2 facts below):
+1. `Core.getInstance().setOptionShowSurvivalGuide(false)` (in memory; with `persist:true` also `Core.saveOptions()`, the same
+   call the guide's own tick box makes): from now on the guide hides itself when it is created.
+2. If `SurvivalGuide.instance` (Lua global) is in `UIManager.getUI()` **and visible**, it calls the guide's own
+   `SurvivalGuide:setVisible(false)` through `LuaManager.thread.pcall`. That Lua method also restores the game speed and the
+   joypad focus; the tick-box handler `onClickShowSurvivalGuide` is deliberately not used (it opens a "press F1" modal).
+Reply `{"ok":true,"target":"survival_guide","wasVisible":true,"dismissed":true,"optionWas":true,"optionNow":false,"persisted":false}`.
+`wasVisible:false` is a normal answer (the guide was not open, the option is still switched off). Setting the option first
+makes the call race-free against `Events.OnGameStart` creating the window either before or after it.
+
+The runtime's L1 loop calls it once per session, on the first tick in `IngameState`, unless a person has the keyboard
+(AI control paused); an older bridge answering 404 only costs a log line.
+
+Media check (`media/lua/client/SurvivalGuide/SurvivalGuide.lua`):
+* There is **no Java-side survival-guide manager**; the only jar class with the name is the data class
+  `zombie.core.SurvivalGuideEntry`. The window is the Lua class `SurvivalGuide = ISCollapsableWindowJoypad:derive("SurvivalGuide")`
+  (title `getText("SurvivalGuide_WindowTitle")`), one instance in `SurvivalGuide.instance`, created by `createSurvivalGuide()` on
+  `Events.OnGameStart` and hidden there when `getCore():getOptionShowSurvivalGuide()` is false; F1 toggles it.
+* `Core.getOptionShowSurvivalGuide() : boolean`, `Core.setOptionShowSurvivalGuide(boolean)`, `Core.saveOptions() throws IOException`.
+* `UIManager.UI : ArrayList<UIElementInterface>` (public static final) and `UIManager.getUI()`;
+  `UIElementInterface.isVisible() : Boolean / getX() / getY() / getWidth() / getHeight() : Double`; `UIElement.getTable() : KahluaTable`;
+  `KahluaThread.tableget(Object, Object)` (metatable-aware), `pcall(Object, Object[])`.
+
+## Updating to a new game build
+
+The bridge calls the game's own classes directly, so a game update can break it at compile time — or worse, at runtime
+without a compile error. When you move to another Build 42 patch: rebuild (`bridge\build.ps1`) and fix whatever `javac`
+rejects, then re-check the few behaviours no compiler covers — `LosUtil.lineClear` (wall-aware zombies), `BuildingDef`
+ids (`/nearby/doors`, `/nearby/beds`), the `ISClimbThroughWindow` landing tiles and the `ISRadioAction` TV sequence.
+Every game class the bridge touches is imported at the top of `bridge/src/pzagent/**`; `javap -p -classpath
+projectzomboid.jar <class>` prints the same members from your own jar.
+
+## Known limits
+
+* `bandage`'s success path was not exercised on a live wound (no bandage was available in the test world); the
+  `no_wounds` / `missing_supplies` answers were. Ripping clothes into rags is not supported.
+* `walk_to` `aborted_stuck` is implemented (sliding 2.5 s / 0.15-tile window) but no unreachable test produced it:
+  unreachable goals ended as `failed` within 0.1‒2 s (pathfinder refusal) or `timeout`. `run:true` is best-effort.
+* The zombie guard uses straight-line distance on the same floor; `walk_to` skips zombies that are outside the player's
+  building and hidden by a wall (`ignoreWalledZombies`, default on), and `/state` exposes `sameBuilding/sameRoom/visible`.
+* `climb_window` handles glass `IsoWindow` only (not `IsoThumpable` windows or empty `IsoWindowFrame`s); `/nearby/tvs` and
+  floor/vehicle scans cover the player's current floor only. Whether a real wall is classified as blocking
+  (`LosUtil.lineClear`) depends on the map build, so treat `walledOff` as a heuristic when you write your own rules.
+* `drink` from rain barrels/puddles/rivers other than `IsoObject.hasFluid()` sources is not searched; corpses are not
+  listed as containers (vehicle parts and floor piles are, behind `includeVehicles` / `includeFloor`).
+* One local player (split-screen is not handled). The agent starts with the JVM and survives menu ↔ game transitions;
+  logging in again after `safe_logout` still needs the UI (or a future `connect` primitive).

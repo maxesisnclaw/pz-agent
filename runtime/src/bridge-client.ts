@@ -1,0 +1,206 @@
+import type {
+  BridgeApi,
+  BridgeHealth,
+  BuildingsReply,
+  ChatReply,
+  ContainersOptions,
+  ContainersReply,
+  DoorToggleArgs,
+  DoorsQuery,
+  DoorsReply,
+  InventorySnapshot,
+  PlayerState,
+  QueuedReply,
+  TvRequest,
+  TvsReply,
+  WalkReply,
+  WalkRequest,
+  ActiveMove,
+  AttackReply,
+  AttackRequest,
+  BedsReply,
+  ClickToStartReply,
+  DismissTarget,
+  EquipWeaponReply,
+  NewSingleplayerReply,
+  NewSingleplayerRequest,
+  SleepReply,
+  UiDismissReply,
+  UiWindowsReply,
+} from "./bridge-types";
+
+export type BridgeErrorKind = "timeout" | "network" | "http" | "protocol";
+
+/** Structured failure of a bridge call. `code` is the bridge's own error code for kind "http" (e.g. `not_in_game`). */
+export class BridgeError extends Error {
+  constructor(
+    readonly kind: BridgeErrorKind,
+    readonly endpoint: string,
+    message: string,
+    readonly status?: number,
+    readonly code?: string,
+    readonly detail?: Record<string, unknown>,
+  ) {
+    super(`${endpoint}: ${message}`);
+    this.name = "BridgeError";
+  }
+
+  /** The game is not in a playable session (menu, loading, dead player). */
+  get notInGame(): boolean {
+    return this.code === "not_in_game" || this.code === "player_dead";
+  }
+}
+
+export interface BridgeClientOptions {
+  baseUrl?: string;
+  /** Default per-request timeout. Bridge jobs may wait up to 5 s on the main thread. */
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export class BridgeClient implements BridgeApi {
+  private readonly baseUrl: string;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: BridgeClientOptions = {}) {
+    this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:18799").replace(/\/+$/, "");
+    this.timeoutMs = options.timeoutMs ?? 8_000;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  private async request<T>(method: "GET" | "POST", path: string, body?: unknown, timeoutMs = this.timeoutMs): Promise<T> {
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method,
+        headers: body === undefined ? undefined : { "Content-Type": "application/json; charset=utf-8" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      const name = (error as { name?: string }).name;
+      if (name === "TimeoutError" || name === "AbortError") throw new BridgeError("timeout", path, `no reply within ${timeoutMs} ms`);
+      throw new BridgeError("network", path, (error as Error).message);
+    }
+    let payload: Record<string, unknown>;
+    try {
+      payload = (await response.json()) as Record<string, unknown>;
+    } catch {
+      throw new BridgeError("protocol", path, `non-JSON reply (HTTP ${response.status})`, response.status);
+    }
+    if (!response.ok || payload.ok === false) {
+      const { ok: _ok, error, message, ...detail } = payload;
+      throw new BridgeError("http", path, String(message ?? error ?? `HTTP ${response.status}`), response.status, error as string | undefined, detail);
+    }
+    return payload as T;
+  }
+
+  health() {
+    return this.request<BridgeHealth>("GET", "/health");
+  }
+  state() {
+    return this.request<PlayerState>("GET", "/state");
+  }
+  inventory() {
+    return this.request<InventorySnapshot>("GET", "/inventory");
+  }
+  containers(radius = 4, options: ContainersOptions = {}) {
+    const flags = (options.includeFloor ? "&includeFloor=true" : "") + (options.includeVehicles ? "&includeVehicles=true" : "");
+    return this.request<ContainersReply>("GET", `/containers?radius=${clampRadius(radius, 24)}${flags}`);
+  }
+  doors(radius = 5, query: DoorsQuery = {}) {
+    const building = query.buildingId === undefined || query.buildingId === null ? "" : `&buildingId=${Math.round(query.buildingId)}`;
+    const def = query.buildingDefId === undefined || query.buildingDefId === null || query.buildingDefId === "" ? "" : `&buildingDefId=${encodeURIComponent(query.buildingDefId)}`;
+    return this.request<DoorsReply>("GET", `/nearby/doors?radius=${clampRadius(radius)}${building}${def}`);
+  }
+  buildings(radius = 60) {
+    return this.request<BuildingsReply>("GET", `/nearby/buildings?radius=${clampRadius(radius, 120)}`);
+  }
+  tvs(radius = 12) {
+    return this.request<TvsReply>("GET", `/nearby/tvs?radius=${clampRadius(radius, 24)}`);
+  }
+  chatRecent(since = 0) {
+    return this.request<ChatReply>("GET", `/chat/recent?since=${since}`);
+  }
+  walkTo(request: WalkRequest) {
+    // a blocking walk legitimately outlives the default timeout
+    const timeout = request.wait ? (request.timeoutMs ?? 15_000) + 5_000 : this.timeoutMs;
+    return this.request<WalkReply>("POST", "/action/walk_to", request, timeout);
+  }
+  stop() {
+    return this.request<{ ok: true; activeMove: ActiveMove }>("POST", "/action/stop", {});
+  }
+  eat(args: { itemId?: number; percent?: number } = {}) {
+    return this.request<QueuedReply>("POST", "/action/eat", args);
+  }
+  drink(args: { itemId?: number; percent?: number } = {}) {
+    return this.request<QueuedReply>("POST", "/action/drink", args);
+  }
+  bandage() {
+    return this.request<QueuedReply>("POST", "/action/bandage", {});
+  }
+  sitRest(sit: boolean) {
+    return this.request<QueuedReply>("POST", "/action/sit_rest", { sit });
+  }
+  transferItem(args: { itemId: number; from: string; to: string }) {
+    return this.request<QueuedReply>("POST", "/action/transfer_item", args);
+  }
+  doorToggle(args: DoorToggleArgs) {
+    return this.request<QueuedReply>("POST", "/action/door_toggle", args);
+  }
+  sneak(enabled: boolean) {
+    return this.request<QueuedReply & { sneaking?: boolean; wasSneaking?: boolean }>("POST", "/action/sneak", { enabled });
+  }
+  equipBag(itemId: number) {
+    return this.request<QueuedReply & { slot?: string; movedOut?: number; alreadyWorn?: boolean }>("POST", "/action/equip_bag", { itemId });
+  }
+  climbWindow(objectKey: string) {
+    return this.request<QueuedReply>("POST", "/action/climb_window", { objectKey });
+  }
+  tv(args: TvRequest) {
+    return this.request<QueuedReply>("POST", "/action/tv", args);
+  }
+  readBook(itemId: number) {
+    return this.request<QueuedReply>("POST", "/action/read_book", { itemId });
+  }
+  beds(radius = 16, buildingDefId: string | null = null) {
+    const def = buildingDefId ? `&buildingDefId=${encodeURIComponent(buildingDefId)}` : "";
+    return this.request<BedsReply>("GET", `/nearby/beds?radius=${clampRadius(radius, 24)}${def}`);
+  }
+  sleep(objectKey: string) {
+    return this.request<SleepReply>("POST", "/action/sleep", { objectKey });
+  }
+  equipWeapon(itemId: number) {
+    return this.request<EquipWeaponReply>("POST", "/action/equip_weapon", { itemId });
+  }
+  attack(request: AttackRequest) {
+    // the bridge waits for the swing to resolve (up to 2.5 s) before answering
+    return this.request<AttackReply>("POST", "/action/attack", request, this.timeoutMs + 3_000);
+  }
+  newSingleplayer(request: NewSingleplayerRequest) {
+    return this.request<NewSingleplayerReply>("POST", "/debug/new_singleplayer", request, 30_000);
+  }
+  clickToStart() {
+    return this.request<ClickToStartReply>("POST", "/debug/click_to_start", {});
+  }
+  chat(channel: "all" | "say" | "shout", text: string) {
+    return this.request<QueuedReply>("POST", "/chat", { channel, text });
+  }
+  emote(name: string) {
+    return this.request<QueuedReply>("POST", "/emote", { name });
+  }
+  uiWindows() {
+    return this.request<UiWindowsReply>("GET", "/ui/windows");
+  }
+  uiDismiss(target: DismissTarget, options: { persist?: boolean } = {}) {
+    return this.request<UiDismissReply>("POST", "/ui/dismiss", { target, persist: options.persist === true });
+  }
+  safeLogout() {
+    return this.request<QueuedReply>("POST", "/action/safe_logout", {});
+  }
+}
+
+function clampRadius(radius: number, max = 12): number {
+  return Math.min(max, Math.max(1, Math.round(radius)));
+}

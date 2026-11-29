@@ -1,0 +1,21 @@
+# build output
+bridge/build/
+
+# local runtime state, secrets and logs
+runtime/.env
+runtime/node_modules/
+runtime/data/
+logs/
+*.log
+
+# regenerated javap dumps from the game jar
+research/
+
+# acceptance evidence and screenshots
+docs/evidence/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

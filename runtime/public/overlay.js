@@ -1,0 +1,140 @@
+// /overlay: the transparent layer over the game picture. Plain module, no build step.
+import { TOKEN_KEY, connectLive, el, gameClockText, millionsText, moneyText, percentText, tokenFromLocation } from "./live.js";
+
+const STALE_MS = 9000;
+
+/** The vitals row the viewer reads: hunger, thirst, stamina, load. Health only joins it once it is critical. */
+export function vitalRows(vitals) {
+  const rows = [];
+  for (const vital of vitals) {
+    if (vital.key === "health") {
+      if (vital.tone === "warn") rows.push({ label: "生命", value: percentText(vital.percent), warn: true, flag: vital.flag });
+    } else if (vital.key === "satiety") rows.push({ label: "饥饿", value: percentText(vital.percent), warn: vital.tone === "warn", flag: vital.flag });
+    else if (vital.key === "hydration") rows.push({ label: "口渴", value: percentText(vital.percent), warn: vital.tone === "warn", flag: vital.flag });
+    else if (vital.key === "endurance") rows.push({ label: "耐力", value: percentText(vital.percent), warn: vital.tone === "warn", flag: vital.flag });
+    else if (vital.key === "weight") {
+      const known = Number.isFinite(vital.value) && Number.isFinite(vital.max);
+      rows.push({ label: "负重", value: known ? `${vital.value} / 上限 ${vital.max}` : percentText(vital.percent), warn: vital.tone === "warn", flag: vital.flag });
+    }
+  }
+  return rows;
+}
+
+function renderVitals(doc, box, vitals) {
+  box.textContent = "";
+  for (const row of vitalRows(vitals)) {
+    const item = el(doc, "span", `vital${row.warn ? " warn" : ""}`);
+    item.append(el(doc, "span", "", row.label), el(doc, "b", "num", row.value));
+    if (row.flag) item.append(el(doc, "em", "", row.flag));
+    box.append(item);
+  }
+}
+
+function renderSteps(doc, list, action) {
+  list.textContent = "";
+  if (action.steps.length === 0) {
+    list.append(el(doc, "li", "steps-idle", "暂时空闲，正在观察周边"));
+    return;
+  }
+  action.steps.forEach((step, index) => {
+    if (index > 0) list.append(el(doc, "li", "arr", "→"));
+    list.append(el(doc, "li", step.state, step.label));
+  });
+}
+
+/**
+ * The one line under the steps: the newest decision of this life, else this life's question; never a repeat of the goal.
+ * `subject` marks the fallback (this life has not decided anything yet), which is drawn on a single truncated line.
+ */
+export function reasonText(broadcast) {
+  const goal = broadcast.goal;
+  const decision = broadcast.decision?.text;
+  const repeatsGoal = decision && [goal.label, goal.brief, `目标：${goal.label}`].some((text) => decision.replace(/[。\s]/g, "") === text.replace(/[。\s]/g, ""));
+  if (decision && !repeatsGoal) return { text: decision, subject: false };
+  const experiment = broadcast.evolution?.currentExperiment;
+  return experiment ? { text: `当前课题：${experiment}`, subject: true } : { text: null, subject: false };
+}
+
+function renderDecision(doc, box, reason) {
+  box.textContent = "";
+  box.classList.toggle("muted", !reason.text);
+  box.classList.toggle("subject", reason.subject);
+  box.append(el(doc, "span", "chip", "决策理由"));
+  box.append(doc.createTextNode(reason.text ?? "还没有新的决策，按现有计划行动"));
+}
+
+/** Share bar of the three token kinds the viewer cares about (input, output, cache read). */
+function renderCost(doc, cost) {
+  const $ = (id) => doc.getElementById(id);
+  $("ov-cost").hidden = !cost;
+  $("ov-cbar").hidden = !cost;
+  if (!cost) return;
+  $("ov-cny").textContent = moneyText(cost.symbol, cost.local);
+  $("ov-tok-in").textContent = millionsText(cost.inputM);
+  $("ov-tok-out").textContent = millionsText(cost.outputM);
+  $("ov-tok-cr").textContent = millionsText(cost.cacheReadM);
+  $("ov-tok-cw").textContent = millionsText(cost.cacheWriteM);
+  const total = cost.input + cost.output + cost.cacheRead;
+  const bars = doc.querySelectorAll("#ov-cbar i");
+  [cost.input, cost.output, cost.cacheRead].forEach((tokens, index) => {
+    bars[index].style.width = `${total > 0 ? Math.round((tokens / total) * 1000) / 10 : 0}%`;
+  });
+}
+
+/** The capsule: generation number and state in one line; without a known generation just the state. */
+export function capsuleText(broadcast) {
+  const generation = broadcast.generation?.generation;
+  return Number.isFinite(generation) && generation >= 1 ? `第 ${generation} 代 · ${broadcast.header.statusLabel}` : broadcast.header.statusLabel;
+}
+
+/** Paints one broadcast picture. `root` is the document; everything is plain text, nothing from the server is parsed as HTML. */
+export function renderOverlay(doc, broadcast) {
+  const body = doc.body;
+  const hidden = broadcast.mode === "standby"; // the standby screen is up: nothing of the game may linger here
+  body.dataset.mode = hidden ? "hidden" : broadcast.header.paused ? "human" : "ai";
+  body.dataset.who = broadcast.header.paused ? "human" : "ai";
+  const $ = (id) => doc.getElementById(id);
+  $("ov-name").textContent = broadcast.header.name || "角色";
+  $("ov-status").textContent = capsuleText(broadcast);
+  $("ov-clock").textContent = gameClockText(broadcast.header.gameDay, broadcast.header.clock);
+  $("ov-region").textContent = broadcast.header.region || "未知";
+  if (hidden) return;
+
+  renderVitals(doc, $("ov-vitals"), broadcast.vitals);
+  renderVitals(doc, $("hm-vitals"), broadcast.vitals);
+  renderCost(doc, broadcast.cost24h);
+  $("ov-goal").textContent = `目标：${broadcast.goal.label}`;
+  const threat = $("ov-zombie");
+  threat.textContent = broadcast.zombie.brief;
+  threat.classList.toggle("alert", broadcast.zombie.level === "alert");
+  renderSteps(doc, $("ov-steps"), broadcast.action);
+  renderDecision(doc, $("ov-decision"), reasonText(broadcast));
+}
+
+function start() {
+  const doc = document;
+  const note = doc.getElementById("ov-note");
+  if (new URLSearchParams(location.search).get("preview") === "1") doc.body.classList.add("preview");
+  const token = tokenFromLocation(location.search, localStorage.getItem(TOKEN_KEY) || "");
+  let lastAt = 0;
+  const problem = (text) => {
+    note.textContent = text;
+    note.hidden = false;
+    doc.body.dataset.mode = "hidden";
+  };
+  connectLive({
+    token,
+    onStatus: (data) => {
+      lastAt = Date.now();
+      note.hidden = true;
+      renderOverlay(doc, data.broadcast);
+    },
+    onProblem: problem,
+  });
+  // no news for a while (service stopped): show nothing rather than an old picture
+  setInterval(() => {
+    if (lastAt && Date.now() - lastAt > STALE_MS) doc.body.dataset.mode = "hidden";
+  }, 2000);
+}
+
+if (typeof document !== "undefined" && document.getElementById("overlay-root") && typeof location !== "undefined") start();

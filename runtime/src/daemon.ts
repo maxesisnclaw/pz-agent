@@ -1,0 +1,261 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { AlertLog } from "./alerts";
+import { BridgeClient } from "./bridge-client";
+import { ChatOutbox } from "./chat";
+import type { RuntimeConfig } from "./config";
+import { startControlServer } from "./control-server";
+import { EventQueue } from "./events";
+import { ExploredBuildings } from "./explored";
+import {
+  EvolutionLedger,
+  GenerationCycle,
+  GENERATIONS_FILE,
+  parseAutopsy,
+  saveNameOf,
+  type DeathSnapshot,
+  type GenerationStatus,
+  type RespawnPort,
+} from "./generations";
+import { createLogger } from "./infra";
+import { L1Engine, type DeathFacts } from "./l1-engine";
+import { L2Brain } from "./l2-brain";
+import { ObsController } from "./obs-controller";
+import { createGameTools } from "./l2-tools";
+import { createPiBrainSession } from "./pi-session";
+import { describePolicyChange, PolicyStore } from "./policy";
+import { systemPromptFor } from "./prompt";
+import { TokenCostLedger } from "./token-cost";
+
+/** A stable id per install: sent as the configured session header so the endpoint keeps prompt-cache affinity. */
+function stableSessionId(dataDir: string): string {
+  const file = join(dataDir, "session-id.txt");
+  if (existsSync(file)) return readFileSync(file, "utf8").trim();
+  const id = `pz-agent-${randomUUID().slice(0, 8)}`;
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(file, `${id}\n`, "utf8");
+  return id;
+}
+
+/** The death report as the autopsy reads it: numbers, the last minute of telemetry, the recent actions. */
+export function deathFactsText(death: DeathSnapshot): string {
+  const minutes = Math.round(death.aliveMs / 60_000);
+  const telemetry = death.telemetry
+    .filter((_, index, all) => index % Math.max(1, Math.floor(all.length / 12)) === 0)
+    .map((sample) => `${new Date(sample.at).toISOString().slice(11, 19)} (${sample.x},${sample.y},${sample.z}) 生命 ${sample.health}% 周围僵尸 ${sample.zombies} 正在 ${sample.task ?? "空闲"}`);
+  return [
+    `代：第 ${death.generation} 代`,
+    `存活：${minutes} 分钟，${death.gameDays} 个游戏日`,
+    `击杀：${death.zombieKills}，搜空栋数：${death.clearedHouses}，入库：${death.storedItems} 件`,
+    `死因（引擎记录的事实）：${death.cause}`,
+    "",
+    "死前遥测（采样）：",
+    ...(telemetry.length > 0 ? telemetry : ["（没有遥测）"]),
+    "",
+    "最近的动作：",
+    ...(death.actions.length > 0 ? death.actions.map((line) => `- ${line}`) : ["（没有记录）"]),
+  ].join("\n");
+}
+
+export async function startDaemon(config: RuntimeConfig) {
+  mkdirSync(join(config.dataDir, "logs"), { recursive: true });
+  const log = createLogger(join(config.dataDir, "logs", "runtime.jsonl"));
+  const sessionId = stableSessionId(config.dataDir);
+
+  const policy = new PolicyStore(join(config.dataDir, "policy.json"));
+  policy.watchFile((error) => log("policy_file_rejected", { error: error.message }));
+  const events = new EventQueue();
+  const alerts = new AlertLog();
+  const explored = new ExploredBuildings(join(config.dataDir, "explored-buildings.json"));
+  const bridge = new BridgeClient({ baseUrl: config.bridgeUrl });
+  const tokenCost = new TokenCostLedger({ file: join(config.dataDir, "token-usage.jsonl"), price: config.price, currencyRate: config.currencyRate, currencySymbol: config.currencySymbol });
+  const ledger = new EvolutionLedger(join(config.dataDir, GENERATIONS_FILE));
+  // generation 0 means a fresh install: the first life is generation 1 and gets the first experiment
+  ledger.advanceGeneration(Math.max(1, ledger.generation));
+
+  log("model_config", { baseUrl: config.llm.baseUrl, model: config.llm.model, contextWindow: config.llm.contextWindow, maxOutputTokens: config.llm.maxOutputTokens, sessionId });
+  log("token_cost_loaded", { calls: tokenCost.size, window: tokenCost.window24h() });
+
+  // one brain per generation: its system prompt carries that generation's four-column brief, unchanged for the whole life
+  let brain: L2Brain;
+  let brainGeneration = -1;
+  const startBrain = async (generation: number): Promise<L2Brain> => {
+    const prompt = systemPromptFor(ledger.summary());
+    const session = await createPiBrainSession({
+      llm: config.llm,
+      sessionId,
+      dataDir: config.dataDir,
+      thinkingLevel: config.thinkingLevel,
+      keepRecentTokens: config.compactKeepRecentTokens,
+      tools,
+      systemPrompt: prompt,
+    });
+    const created = new L2Brain({
+      session,
+      engine,
+      events,
+      policy,
+      log,
+      feed: engine.feed,
+      options: { compactSoftRatio: config.compactSoftRatio, heartbeatMs: config.heartbeatMs },
+      model: config.llm.model,
+      onUsage: (model, usage) => tokenCost.record(model, usage),
+    });
+    brainGeneration = generation;
+    log("system_prompt_fingerprint", { generation, chars: session.systemPrompt.length, sha256: new Bun.CryptoHasher("sha256").update(session.systemPrompt).digest("hex") });
+    return created;
+  };
+
+  const engine = new L1Engine({
+    bridge,
+    policy,
+    events,
+    log,
+    explored,
+    options: { tickMs: config.tickMs },
+    onDeath: (facts) => void handleDeath(facts),
+  });
+  const outbox = new ChatOutbox(bridge, () => engine.actionBlock());
+
+  // L2 is told about policy changes as an event at the end of its next batch; its own edits need no echo
+  policy.onChange((change) => {
+    log("policy_changed", { version: change.next.version, changedKeys: change.changedKeys, source: change.source });
+    if (change.source !== "l2") events.push({ kind: "POLICY_UPDATE", text: describePolicyChange(change), stateSeq: engine.stateSeq, at: Date.now() });
+  });
+
+  const tools = createGameTools({
+    engine,
+    bridge,
+    policy,
+    outbox,
+    alerts,
+    feed: engine.feed,
+    viewSeq: () => brain.viewSeq,
+    chatAllowed: () => brain.chatAllowedForRun,
+  });
+
+  brain = await startBrain(ledger.generation);
+
+  /** What the control server reads from the brain; the instance behind it is replaced on every new generation. */
+  const brainSurface = {
+    status: () => brain.status(),
+    kick: () => brain.kick(),
+    requestCompactWhenSafe: (reason: string) => brain.requestCompactWhenSafe(reason),
+  };
+
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log("shutdown_begin");
+    server.stop(true);
+    clearInterval(obsTimer);
+    clearInterval(cycleTimer);
+    obs.stop();
+    await engine.stop();
+    await brain.stop();
+    policy.close();
+    log("shutdown_done");
+    process.exit(0);
+  };
+
+  // OBS follows the game state; unconfigured or unreachable OBS only ever costs a log line, never a tick
+  const obs = new ObsController({ config: config.obs, log });
+  const pushScene = () => {
+    const status = engine.status();
+    obs.update({ bridgeReachable: status.bridgeReachable, inGame: status.inGame, gameState: status.gameState, loggedOut: status.loggedOut, paused: status.paused });
+  };
+  obs.update({ bridgeReachable: false, inGame: false, gameState: "unknown", loggedOut: false, paused: false });
+  engine.onChange(pushScene);
+  const obsTimer = setInterval(pushScene, 2_000); // backstop: a manual scene change in OBS is corrected within seconds
+  obs.start();
+
+  const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  /** Polls /health until `done` holds; false on timeout. */
+  const waitFor = async (timeoutMs: number, done: (health: Awaited<ReturnType<BridgeClient["health"]>>) => boolean): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const health = await bridge.health().catch(() => null);
+      if (health && done(health)) return true;
+      await pause(1_000);
+    }
+    return false;
+  };
+
+  const respawn: RespawnPort = {
+    standby: async (label) => {
+      engine.feed.push("assistant", label, { tag: "system" });
+      await obs.manualSwitch("standby").catch((error: Error) => log("obs_standby_failed", { error: error.message }));
+    },
+    safeLogout: async (reason) => engine.safeLogout(reason),
+    newSingleplayer: (request) => bridge.newSingleplayer({ saveName: request.saveName, preset: "Apocalypse" }),
+    // the world is generated on the game's main thread: the loading screen appears when that is done
+    waitForLoading: (timeoutMs) => waitFor(timeoutMs, (health) => health.gameState === "GameLoadingState" || (health.inGame && health.playerDead !== true)),
+    clickToStart: () => bridge.clickToStart(),
+    waitForInGame: (timeoutMs) => waitFor(timeoutMs, (health) => health.inGame && health.gameState === "IngameState" && health.playerDead !== true),
+    onGenerationStart: async (state) => {
+      // a new life starts from a clean conversation: the new brief is the only thing carried over
+      await brain.stop();
+      brain = await startBrain(state.generation);
+      brain.start();
+      engine.feed.push("assistant", `第 ${state.generation} 代开局：${state.currentExperiment?.text ?? "没有课题"}`, { tag: "system" });
+      // the dead life's last decision (its autopsy line) belongs to that life, not to this one
+      engine.beginSession();
+      log("generation_brain_started", { generation: state.generation });
+    },
+  };
+
+  const cycle = new GenerationCycle({ ledger, respawn, log, preset: "Apocalypse", respawnDelayMs: config.respawnDelayMs });
+
+  async function handleDeath(facts: DeathFacts): Promise<void> {
+    if (facts.multiplayer) {
+      log("death_multiplayer", { cause: facts.cause, kills: facts.zombieKills });
+      return;
+    }
+    const generation = Math.max(1, ledger.generation);
+    const death: DeathSnapshot = {
+      generation,
+      saveName: saveNameOf(generation),
+      aliveMs: facts.aliveMs,
+      gameDays: facts.gameDays,
+      zombieKills: facts.zombieKills,
+      clearedHouses: facts.clearedHouses,
+      storedItems: facts.storedItems,
+      cause: facts.cause,
+      telemetry: facts.telemetry,
+      actions: facts.actions,
+    };
+    const answer = await brain.autopsy(deathFactsText(death)).catch(() => "");
+    const report = answer ? parseAutopsy(answer) : null;
+    if (answer && !report) log("autopsy_rejected", { chars: answer.length, head: answer.slice(0, 200) });
+    const status = await cycle.onDeath(death, report);
+    log("generation_after_death", { generation: status.generation, dead: status.dead, endsAt: status.countdownEndsAt, remainingSec: status.countdownRemainingSec });
+  }
+
+  const server = startControlServer({
+    host: config.controlHost,
+    port: config.controlPort,
+    token: config.controlToken,
+    engine,
+    brain: brainSurface,
+    policy,
+    events,
+    alerts,
+    bridge,
+    feed: engine.feed,
+    explored,
+    shift: engine.shift,
+    obs,
+    log,
+    cost24h: () => tokenCost.window24h(),
+    generation: () => cycle.status() as GenerationStatus,
+    shutdown: () => void shutdown(),
+  });
+  const cycleTimer = setInterval(() => void cycle.tick(), 1_000);
+  engine.start();
+  brain.start();
+  log("daemon_started", { control: `${config.controlHost}:${config.controlPort}`, bridge: config.bridgeUrl, model: config.llm.model, tickMs: config.tickMs, generation: brainGeneration });
+  return { engine, brain, policy, events, alerts, server, obs, cycle, tokenCost, ledger, shutdown, sessionId };
+}

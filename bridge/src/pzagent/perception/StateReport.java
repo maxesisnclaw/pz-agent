@@ -1,0 +1,199 @@
+package pzagent.perception;
+
+import pzagent.action.TimedActions;
+import pzagent.json.Json;
+import pzagent.world.Round;
+import pzagent.world.Squares;
+import pzagent.world.WorldDoors;
+import pzagent.world.Zombies;
+import zombie.GameTime;
+import zombie.characters.BodyDamage.BodyPart;
+import zombie.characters.CharacterStat;
+import zombie.characters.IsoPlayer;
+import zombie.characters.Stats;
+import zombie.inventory.InventoryItem;
+import zombie.inventory.types.HandWeapon;
+import zombie.inventory.types.InventoryContainer;
+import zombie.iso.BuildingDef;
+import zombie.iso.IsoGridSquare;
+import zombie.network.GameClient;
+import zombie.scripting.objects.ItemBodyLocation;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+/** Builds the GET /state document (main thread only). */
+public final class StateReport {
+    private static final int NEAREST_ZOMBIE_LIMIT = 15;
+
+    private StateReport() { }
+
+    public static Map<String, Object> build(IsoPlayer player, Map<String, Object> activeMove) {
+        Map<String, Object> report = Json.obj(
+                "name", player.getFullName(),
+                "username", player.getUsername(),
+                "onlineId", (int) player.getOnlineID());
+        report.put("multiplayer", GameClient.client);
+        report.put("playerDead", player.isDead());
+        report.put("isAsleep", player.isAsleep());
+        report.put("zombieKills", player.getZombieKills());
+        report.put("equippedWeapon", equippedWeapon(player));
+        report.putAll(location(player));
+        report.putAll(vitals(player));
+        report.put("injuries", injuries(player));
+        report.putAll(gameTime());
+        report.putAll(threats(player));
+        report.put("nearbyPlayers", nearbyPlayers(player));
+        report.put("currentActions", TimedActions.describeQueue(player));
+        report.put("activeMove", activeMove);
+        return report;
+    }
+
+    private static Map<String, Object> location(IsoPlayer player) {
+        IsoGridSquare square = player.getCurrentSquare();
+        boolean inBuilding = square != null && square.getBuilding() != null;
+        // the map-stable definition id (long): IsoBuilding.getID() is a runtime handle that changes with every restart,
+        // BuildingDef.getID() is the id the map itself persists — so it is sent as a decimal string and survives JSON
+        // numbers being read back as doubles
+        BuildingDef def = WorldDoors.defOf(square);
+        return Json.obj(
+                "x", Round.two(player.getX()),
+                "y", Round.two(player.getY()),
+                "z", Round.two(player.getZ()),
+                "isOutside", player.isOutside(),
+                "roomName", square != null && square.getRoom() != null ? square.getRoom().getName() : null,
+                "buildingId", inBuilding ? square.getBuilding().getID() : null,
+                "buildingDefId", def == null ? null : Long.toString(def.getID()),
+                "sitting", player.isSitOnGround(),
+                "running", player.isRunning(),
+                "sneaking", player.isSneaking(),
+                "backBag", backBag(player));
+    }
+
+    /** The backpack worn on the back (the game's own worn-item slot), or null when nothing is worn there. */
+    private static Map<String, Object> backBag(IsoPlayer player) {
+        InventoryItem worn = player.getWornItem(ItemBodyLocation.BACK);
+        if (!(worn instanceof InventoryContainer bag)) {
+            return null;
+        }
+        return Json.obj(
+                "name", bag.getName(),
+                "fullType", bag.getFullType(),
+                "capacity", bag.getCapacity(),
+                "effectiveCapacity", bag.getEffectiveCapacity(player),
+                "weightReduction", bag.getWeightReduction());
+    }
+
+    /** The weapon in the hands (primary hand first, then the secondary), or null when bare-handed. */
+    private static Map<String, Object> equippedWeapon(IsoPlayer player) {
+        InventoryItem held = player.getPrimaryHandItem();
+        if (!(held instanceof HandWeapon)) {
+            held = player.getSecondaryHandItem();
+        }
+        if (!(held instanceof HandWeapon weapon)) {
+            return null;
+        }
+        return Json.obj(
+                "id", weapon.getID(),
+                "name", weapon.getName(),
+                "fullType", weapon.getFullType(),
+                "maxDamage", Round.two(weapon.getMaxDamage()),
+                "maxRange", Round.two(weapon.getMaxRange()),
+                "condition", weapon.getCondition(),
+                "conditionMax", weapon.getConditionMax(),
+                "twoHanded", weapon.isTwoHandWeapon(),
+                "ranged", weapon.isRanged());
+    }
+
+    private static Map<String, Object> vitals(IsoPlayer player) {
+        Stats stats = player.getStats();
+        return Json.obj(
+                "health", Round.two(player.getHealth()),
+                "bodyHealth", Round.two(player.getBodyDamage().getOverallBodyHealth()),
+                "hunger", Round.two(stats.get(CharacterStat.HUNGER)),
+                "thirst", Round.two(stats.get(CharacterStat.THIRST)),
+                "fatigue", Round.two(stats.get(CharacterStat.FATIGUE)),
+                "endurance", Round.two(stats.get(CharacterStat.ENDURANCE)),
+                "stress", Round.two(stats.get(CharacterStat.STRESS)),
+                "pain", Round.two(stats.get(CharacterStat.PAIN)),
+                "inventoryWeight", Round.two(player.getInventoryWeight()),
+                "maxWeight", player.getMaxWeight());
+    }
+
+    /** Only body parts with something wrong with them are listed. */
+    public static List<Map<String, Object>> injuries(IsoPlayer player) {
+        List<Map<String, Object>> injured = new ArrayList<>();
+        for (BodyPart part : player.getBodyDamage().getBodyParts()) {
+            if (hasCondition(part)) {
+                injured.add(Json.obj(
+                        "part", part.getType().name(),
+                        "bleeding", part.bleeding(),
+                        "scratched", part.scratched(),
+                        "cut", part.isCut(),
+                        "deepWounded", part.deepWounded(),
+                        "bitten", part.bitten(),
+                        "burnt", part.isBurnt(),
+                        "infected", part.IsInfected(),
+                        "stitched", part.stitched(),
+                        "bandaged", part.bandaged(),
+                        "bandageLife", Round.two(part.getBandageLife()),
+                        "pain", Round.two(part.getPain()),
+                        "health", Round.two(part.getHealth())));
+            }
+        }
+        return injured;
+    }
+
+    public static boolean hasCondition(BodyPart part) {
+        return part.bleeding() || part.scratched() || part.isCut() || part.deepWounded() || part.bitten()
+                || part.isBurnt() || part.bandaged() || part.IsInfected() || part.stitched();
+    }
+
+    private static Map<String, Object> gameTime() {
+        GameTime time = GameTime.getInstance();
+        return Json.obj(
+                "gameTime", String.format("%04d-%02d-%02d %02d:%02d", time.getYear(), time.getMonth() + 1,
+                        time.getDayPlusOne(), time.getHour(), time.getMinutes()),
+                "timeOfDay", Round.two(time.getTimeOfDay()),
+                "day", time.getDayPlusOne(),
+                "daysSurvived", time.getDaysSurvived(),
+                // world clock, not the character's: day 1 is the first 24 h of the world (TV schedule, header clock)
+                "gameDay", (int) Math.floor(time.getWorldAgeHours() / 24.0) + 1);
+    }
+
+    private static Map<String, Object> threats(IsoPlayer player) {
+        List<Zombies.Sighting> sightings = Zombies.byDistance(player);
+        List<Map<String, Object>> nearest = new ArrayList<>();
+        for (Zombies.Sighting sighting : sightings.subList(0, Math.min(NEAREST_ZOMBIE_LIMIT, sightings.size()))) {
+            nearest.add(Json.obj(
+                    "id", sighting.zombie().zombieId,
+                    "distance", Round.two(sighting.distance()),
+                    "x", Round.two(sighting.zombie().getX()),
+                    "y", Round.two(sighting.zombie().getY()),
+                    "floor", (int) Math.floor(sighting.zombie().getZ()),
+                    "knockedDown", sighting.zombie().isKnockedDown(),
+                    "targetsPlayer", sighting.zombie().getTarget() == player,
+                    "sameBuilding", Zombies.sameBuilding(player, sighting.zombie()),
+                    "sameRoom", Zombies.sameRoom(player, sighting.zombie()),
+                    "visible", Zombies.visible(player, sighting.zombie())));
+        }
+        return Json.obj("zombieCount", sightings.size(), "nearestZombies", nearest);
+    }
+
+    private static List<Map<String, Object>> nearbyPlayers(IsoPlayer self) {
+        List<Map<String, Object>> others = new ArrayList<>();
+        for (IsoPlayer other : GameClient.IDToPlayerMap.values().toArray(new IsoPlayer[0])) {
+            if (other != self && other != null) {
+                others.add(Json.obj(
+                        "username", other.getUsername(),
+                        "name", other.getFullName(),
+                        "x", Round.two(other.getX()),
+                        "y", Round.two(other.getY()),
+                        "z", Round.two(other.getZ()),
+                        "distance", Round.two(Squares.distance(self, other.getX(), other.getY()))));
+            }
+        }
+        return others;
+    }
+}

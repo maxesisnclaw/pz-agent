@@ -1,0 +1,1003 @@
+import { BridgeError } from "./bridge-client";
+import type { BridgeApi, BridgeHealth, ChatMessage, PlayerState } from "./bridge-types";
+import { briefTaskEnd, briefTaskStart } from "./briefs";
+import { ChatDeduper, isSystemChat } from "./chat-filter";
+import type { EventKind, EventQueue } from "./events";
+import { ExploredBuildings } from "./explored";
+import { FeedLog } from "./feed";
+import type { TelemetrySample } from "./generations";
+import { evaluateIntent, type GuardVerdict, type Intent, type RejectReason } from "./guard";
+import { AbortedError, CooldownLedger, silentLog, systemClock, type Clock, type LogFn } from "./infra";
+import { describeOpportunity, describeSpot, OpportunisticScanner } from "./opportunistic";
+import { activeCurfew, type CurfewWindow, type Policy, type PolicyStore } from "./policy";
+import { safehouseFromState, scanStorage } from "./safehouse";
+import { ShiftTracker } from "./shift";
+import { sneakDecision } from "./sneak";
+import { assessCombat, ENGAGE_RADIUS, fightNearby } from "./skills/combat";
+import { checkAborted, transferItem, type SkillContext, type SkillResult, type TaskKind } from "./skills/context";
+import { assessNeeds, maintainNeeds } from "./skills/needs";
+import { scavengeNeighborhood } from "./skills/neighborhood";
+import { readBook } from "./skills/read";
+import { scavengeNearby } from "./skills/scavenge";
+import { shelterAndLock } from "./skills/shelter";
+import { shouldSleep, sleepAtHome } from "./skills/sleep";
+import { tvDue, watchTv } from "./skills/tv";
+import { unloadToBase } from "./skills/unload";
+import { bleedingParts, compactState, inSafehouse, round, zombiesWithin, type CompactState } from "./world";
+
+export type TaskOrigin = "l0" | "l2" | "control";
+
+/** Escape beats a fight beats housekeeping beats the TV beats L2 errands: a higher number preempts a lower one. */
+const PRIORITY: Record<TaskKind, number> = { shelter_and_lock: 100, fight: 90, maintain_needs: 60, sleep: 50, watch_tv: 30, scavenge_nearby: 20, scavenge_neighborhood: 20, unload_to_base: 20, read_book: 20, opportunistic_grab: 10 };
+
+/** Body health at or below which a bleeding single-player character stops everything to get patched up. */
+export const SINGLE_PLAYER_WOUNDED_BODY_HEALTH = 55;
+/** Telemetry kept for the death report: ~70 s of ticks. */
+const TELEMETRY_LIMIT = 200;
+
+export interface EngineOptions {
+  tickMs: number;
+  /** Poll interval skills use while waiting for game actions. */
+  skillPollMs: number;
+  chatPollMs: number;
+  ambientScanMs: number;
+}
+
+export const DEFAULT_ENGINE_OPTIONS: EngineOptions = { tickMs: 350, skillPollMs: 200, chatPollMs: 1000, ambientScanMs: 4000 };
+
+export interface EngineDeps {
+  bridge: BridgeApi;
+  policy: PolicyStore;
+  events: EventQueue;
+  clock?: Clock;
+  log?: LogFn;
+  options?: Partial<EngineOptions>;
+  /** Action/chat feed shown on the control surface; the engine makes its own when none is given. */
+  feed?: FeedLog;
+  /** Neighbourhood ledger; in-memory when none is given. */
+  explored?: ExploredBuildings;
+  /** Shift statistics for the stream pages; the engine makes its own (reading `explored`) when none is given. */
+  shift?: ShiftTracker;
+  /** Called once per death with the generation's final numbers, the last minute of telemetry and the recent actions. */
+  onDeath?: (facts: DeathFacts) => void | Promise<void>;
+}
+
+/** Everything the death report (and the L2 autopsy on top of it) is written from. */
+export interface DeathFacts {
+  name: string | null;
+  /** Time in the game during this life. */
+  aliveMs: number;
+  gameDays: number;
+  zombieKills: number;
+  clearedHouses: number;
+  storedItems: number;
+  /** Short factual cause built from the last telemetry: what was around the character when it stopped. */
+  cause: string;
+  telemetry: TelemetrySample[];
+  /** The last decisions and task lines, oldest first. */
+  actions: string[];
+  multiplayer: boolean;
+}
+
+export interface TaskSummary {
+  id: number;
+  kind: TaskKind;
+  origin: TaskOrigin;
+  status: "running" | SkillResult["status"];
+  progress: string;
+  startedAt: number;
+  finishedAt?: number;
+  summary?: string;
+}
+
+interface TaskRecord extends TaskSummary {
+  priority: number;
+  args: unknown;
+  abort: AbortController;
+  settled: Promise<SkillResult>;
+  abortReason?: string;
+}
+
+export type IntentResult =
+  | { accepted: true; taskId: number; kind: TaskKind; stateSeq: number; staleBy: number }
+  | { accepted: false; reason: RejectReason; message: string; liveState?: CompactState; stateSeq: number; staleBy: number; currentTask?: TaskSummary };
+
+export interface EngineStatus {
+  online: boolean;
+  /** Whether the last health request got an answer; `gameState` and `inGame` are only as fresh as that answer. */
+  bridgeReachable: boolean;
+  inGame: boolean;
+  gameState: string;
+  /** On a server (`GameClient.client`, bridge 0.5.0): changes the death rule and the chat polling. */
+  multiplayer: boolean;
+  /** The character is dead; the next generation is the respawn controller's business. */
+  dead: boolean;
+  paused: boolean;
+  loggedOut: boolean;
+  stateSeq: number;
+  curfew: CurfewWindow | null;
+  lockedInSafehouse: boolean;
+  /** Feed id that was the newest when the character last entered the game; older decision lines belong to an earlier session. */
+  sessionStartFeedId: number;
+  task: TaskSummary | null;
+  recentTasks: TaskSummary[];
+  ledger: ReturnType<CooldownLedger["snapshot"]>;
+  character: CompactState | null;
+  lastReflex: string | null;
+}
+
+const NOT_AN_ESCAPE = (kind: TaskKind) => kind !== "shelter_and_lock";
+
+export class L1Engine {
+  readonly ledger: CooldownLedger;
+  readonly scanner: OpportunisticScanner;
+  readonly feed: FeedLog;
+  readonly explored: ExploredBuildings;
+  readonly shift: ShiftTracker;
+  private readonly tvDone = new Set<string>();
+  private readonly changeListeners = new Set<() => void>();
+  private lastChangeKey = "";
+  private bridgeReachable = false;
+  private readonly bridge: BridgeApi;
+  private readonly policyStore: PolicyStore;
+  private readonly events: EventQueue;
+  private readonly clock: Clock;
+  private readonly log: LogFn;
+  private readonly options: EngineOptions;
+  private readonly deps: EngineDeps;
+
+  private snapshot: { state: PlayerState; health: BridgeHealth; at: number } | null = null;
+  private lastHealth: BridgeHealth | null = null;
+  private online = false;
+  private paused = false;
+  private loggedOut = false;
+  private lockedInSafehouse = false;
+  private task: TaskRecord | null = null;
+  private startChain: Promise<unknown> = Promise.resolve();
+  private readonly recent: TaskSummary[] = [];
+  private nextTaskId = 1;
+  private running = false;
+  private ticking = false;
+  private loopDone: Promise<void> | null = null;
+  private lastChatSeq: number | null = null;
+  private lastChatPoll = 0;
+  private lastAmbientScan = 0;
+  private lastReflex: string | null = null;
+  private noSafehouseAlertedFor: string | null = null;
+  private shelterEscalated = false;
+  private readonly chatDeduper = new ChatDeduper();
+  private sessionStartFeedId = 0;
+  private guideHandled = false;
+  private dead = false;
+  private multiplayer = true;
+  private telemetry: TelemetrySample[] = [];
+
+  constructor(deps: EngineDeps) {
+    this.deps = deps;
+    this.bridge = deps.bridge;
+    this.policyStore = deps.policy;
+    this.events = deps.events;
+    this.clock = deps.clock ?? systemClock;
+    this.log = deps.log ?? silentLog;
+    this.options = { ...DEFAULT_ENGINE_OPTIONS, ...deps.options };
+    this.ledger = new CooldownLedger(() => this.clock.now(), 20_000, 10 * 60_000);
+    this.scanner = new OpportunisticScanner(() => this.policyStore.get());
+    this.feed = deps.feed ?? new FeedLog();
+    this.explored = deps.explored ?? new ExploredBuildings(null);
+    this.shift = deps.shift ?? new ShiftTracker(this.explored, () => this.clock.now());
+  }
+
+  /**
+   * Called whenever what the stream cares about changes: the bridge answers or stops answering, the game state, pause,
+   * safe logout. The listener must not throw and must not block.
+   */
+  onChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => this.changeListeners.delete(listener);
+  }
+
+  private emitChange(): void {
+    const key = [this.bridgeReachable, this.lastHealth?.inGame, this.lastHealth?.gameState, this.paused, this.loggedOut, this.online].join("|");
+    if (key === this.lastChangeKey) return;
+    this.lastChangeKey = key;
+    for (const listener of this.changeListeners) {
+      try {
+        listener();
+      } catch (error) {
+        this.log("change_listener_failed", { error: (error as Error).message });
+      }
+    }
+  }
+
+  // ---- lifecycle -------------------------------------------------------------------------------------------------
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.loopDone = (async () => {
+      while (this.running) {
+        await this.tick();
+        try {
+          await this.clock.sleep(this.options.tickMs);
+        } catch {
+          return;
+        }
+      }
+    })();
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    if (this.task) await this.abortTask("engine stopping");
+    await this.loopDone;
+  }
+
+  // ---- observation -----------------------------------------------------------------------------------------------
+
+  get stateSeq(): number {
+    return this.lastHealth?.stateSeq ?? 0;
+  }
+
+  latestState(): PlayerState | null {
+    return this.snapshot?.state ?? null;
+  }
+
+  get isPaused(): boolean {
+    return this.paused;
+  }
+
+  get isOnline(): boolean {
+    return this.online;
+  }
+
+  /** Why the character cannot be acted on right now, or null when it can. */
+  actionBlock(): string | null {
+    if (this.paused) return "AI control is paused";
+    if (this.loggedOut) return "the character has logged out";
+    if (!this.online) return "the game is not in a playable session";
+    return null;
+  }
+
+  status(): EngineStatus {
+    const state = this.snapshot?.state ?? null;
+    const policy = this.policyStore.get();
+    return {
+      online: this.online,
+      bridgeReachable: this.bridgeReachable,
+      inGame: this.bridgeReachable && this.lastHealth?.inGame === true,
+      gameState: this.lastHealth?.gameState ?? "unknown",
+      multiplayer: this.multiplayer,
+      dead: this.dead,
+      paused: this.paused,
+      loggedOut: this.loggedOut,
+      stateSeq: this.stateSeq,
+      curfew: state ? activeCurfew(policy, state.timeOfDay) : null,
+      lockedInSafehouse: this.lockedInSafehouse,
+      sessionStartFeedId: this.sessionStartFeedId,
+      task: this.task?.status === "running" ? this.summarize(this.task) : null,
+      recentTasks: [...this.recent],
+      ledger: this.ledger.snapshot(),
+      character: state ? compactState(state, policy) : null,
+      lastReflex: this.lastReflex,
+    };
+  }
+
+  /** A fresh, read-only picture for the `get_world_snapshot` tool. */
+  async worldSnapshot() {
+    const [state, inventory, containers, doors] = await Promise.all([this.bridge.state(), this.bridge.inventory(), this.bridge.containers(6), this.bridge.doors(6)]);
+    const policy = this.policyStore.get();
+    return {
+      stateSeq: this.stateSeq,
+      character: compactState(state, policy),
+      injuries: state.injuries.filter((injury) => injury.bleeding || injury.scratched || injury.cut || injury.deepWounded || injury.bitten || injury.burnt).map((injury) => ({ part: injury.part, bleeding: !!injury.bleeding, bandaged: !!injury.bandaged })),
+      inventory: inventory.items.filter((item) => !item.equipped || item.food || item.book).map((item) => ({ id: item.id, name: item.name, type: item.fullType, weight: item.weight, in: item.container })),
+      equippedCount: inventory.items.filter((item) => item.equipped).length,
+      containers: containers.containers.map((container) => ({
+        key: container.containerKey,
+        type: container.type,
+        distance: container.distance,
+        items: container.itemCount,
+        sample: container.items.slice(0, 12).map((item) => item.name),
+        pending: container.itemsPending,
+      })),
+      doors: doors.doors.map((door) => ({ key: door.objectKey, type: door.type, open: door.open, locked: door.locked, exterior: door.exterior, curtainOpen: door.hasCurtain ? door.curtainOpen : null })),
+      task: this.task?.status === "running" ? this.summarize(this.task) : null,
+      lockedInSafehouse: this.lockedInSafehouse,
+      paused: this.paused,
+      strategy: { focus: policy.focus, scavengeRadius: policy.scavengeRadius, curfew: policy.curfew, tvSchedule: policy.tvSchedule, noSmashGlass: policy.noSmashGlass, locks: policy.locks, wishlist: policy.wishlist },
+      neighborhood: this.explored.summary(),
+    };
+  }
+
+  // ---- control ---------------------------------------------------------------------------------------------------
+
+  async pause(): Promise<void> {
+    if (this.paused) return;
+    this.paused = true;
+    this.emitChange();
+    if (this.task) await this.abortTask("paused by control");
+    else await this.bridge.stop().catch(() => undefined);
+    this.log("paused");
+  }
+
+  resume(): void {
+    this.paused = false;
+    this.emitChange();
+    this.log("resumed");
+  }
+
+  /** Leave the server through the game's own exit path. Everything running is stopped first. */
+  async safeLogout(reason: string): Promise<{ ok: boolean; finalState: string; error?: string }> {
+    this.log("safe_logout_requested", { reason });
+    this.loggedOut = true;
+    this.shift.recordLogout(reason);
+    this.emitChange(); // the stream cuts to the standby screen before the game starts tearing the session down
+    if (this.task) await this.abortTask(`safe_logout: ${reason}`);
+    await this.bridge.stop().catch(() => undefined);
+    try {
+      await this.bridge.safeLogout();
+    } catch (error) {
+      return { ok: false, finalState: this.lastHealth?.gameState ?? "unknown", error: (error as Error).message };
+    }
+    const deadline = this.clock.now() + 45_000;
+    let health: BridgeHealth | null = null;
+    while (this.clock.now() < deadline) {
+      health = await this.bridge.health().catch(() => null);
+      if (health && health.gameState === "MainScreenState") break;
+      await this.clock.sleep(400);
+    }
+    if (health) {
+      this.lastHealth = health;
+      this.bridgeReachable = true;
+    }
+    this.setOnline(false, "safe logout");
+    this.emitChange();
+    this.pushEvent("L0", `safe_logout done (${reason}); game state ${health?.gameState ?? "unknown"}`, "l0:logout");
+    return { ok: health?.gameState === "MainScreenState", finalState: health?.gameState ?? "unknown" };
+  }
+
+  // ---- Guarded Intent --------------------------------------------------------------------------------------------
+
+  /**
+   * L2 → L1 order entry. The ticket is checked against a fresh /state taken now; a refused order comes back with that
+   * live picture so L2 can re-plan from facts instead of from its stale view.
+   */
+  async submitIntent(intent: Intent, options: { origin?: TaskOrigin; basedOnSeq?: number } = {}): Promise<IntentResult> {
+    const origin = options.origin ?? "l2";
+    const reject = (reason: RejectReason, message: string, extra: { liveState?: CompactState; currentTask?: TaskSummary } = {}): IntentResult => ({
+      accepted: false,
+      reason,
+      message,
+      stateSeq: this.stateSeq,
+      staleBy: options.basedOnSeq === undefined ? 0 : Math.max(0, this.stateSeq - options.basedOnSeq),
+      ...extra,
+    });
+    if (this.paused) return reject("paused", "AI control is paused (the owner is playing); no actions are taken");
+    if (this.loggedOut) return reject("logged_out", "the character has logged out");
+    let state: PlayerState;
+    try {
+      const [fresh, health] = await Promise.all([this.bridge.state(), this.bridge.health()]);
+      state = fresh;
+      this.lastHealth = health;
+      this.bridgeReachable = true;
+    } catch (error) {
+      if (error instanceof BridgeError && error.notInGame) return reject("not_in_game", "the game is not in a playable session");
+      return reject("bridge_error", (error as Error).message);
+    }
+    this.setSnapshot(state, this.lastHealth!);
+    const policy = this.policyStore.get();
+    const verdict: GuardVerdict = evaluateIntent(intent, state, policy);
+    if (!verdict.ok) {
+      this.log("intent_rejected", { intent, reason: verdict.reason, message: verdict.message });
+      return reject(verdict.reason, verdict.message, { liveState: compactState(state, policy) });
+    }
+    const started = await this.startTask(intent.kind, this.runnerFor(intent), { origin, args: intent });
+    if (!started.started) return reject("task_running", `another task is running: ${started.current.kind} (${started.current.progress})`, { currentTask: started.current, liveState: compactState(state, policy) });
+    return { accepted: true, taskId: started.id, kind: intent.kind, stateSeq: this.stateSeq, staleBy: options.basedOnSeq === undefined ? 0 : Math.max(0, this.stateSeq - options.basedOnSeq) };
+  }
+
+  private runnerFor(intent: Intent): (ctx: SkillContext) => Promise<SkillResult> {
+    switch (intent.kind) {
+      case "shelter_and_lock":
+        return (ctx) => shelterAndLock(ctx);
+      case "scavenge_nearby":
+        return (ctx) => scavengeNearby(ctx, { radius: intent.radius, thenUnload: intent.thenUnload });
+      case "scavenge_neighborhood":
+        return (ctx) => scavengeNeighborhood(ctx, { radius: intent.radius, maxBuildings: intent.maxBuildings, thenUnload: intent.thenUnload });
+      case "unload_to_base":
+        return (ctx) => unloadToBase(ctx, { sourceContainerKey: intent.sourceContainerKey });
+      case "maintain_needs":
+        return (ctx) => {
+          const wanted = assessNeeds(ctx.cached() ?? ({ hunger: 0, thirst: 0, injuries: [] } as unknown as PlayerState), this.policyStore.get().needs);
+          const explicit = intent.eat !== undefined || intent.drink !== undefined || intent.bandage !== undefined;
+          return maintainNeeds(ctx, explicit ? { eat: !!intent.eat, drink: !!intent.drink, bandage: !!intent.bandage } : { eat: wanted.eat, drink: wanted.drink, bandage: wanted.bandage });
+        };
+      case "read_book":
+        return (ctx) => readBook(ctx, { itemId: intent.itemId });
+    }
+  }
+
+  // ---- tasks -----------------------------------------------------------------------------------------------------
+
+  private summarize(task: TaskRecord): TaskSummary {
+    const { id, kind, origin, status, progress, startedAt, finishedAt, summary } = task;
+    return { id, kind, origin, status, progress, startedAt, finishedAt, summary };
+  }
+
+  private makeContext(task: TaskRecord): SkillContext {
+    return {
+      bridge: this.bridge,
+      clock: this.clock,
+      signal: task.abort.signal,
+      ledger: this.ledger,
+      scanner: this.scanner,
+      explored: this.explored,
+      log: this.log,
+      policy: () => this.policyStore.get(),
+      refresh: async () => {
+        const [state, health] = await Promise.all([this.bridge.state(), this.bridge.health()]);
+        this.lastHealth = health;
+        this.setSnapshot(state, health);
+        return state;
+      },
+      cached: () => this.snapshot?.state ?? null,
+      stored: (item) => this.shift.recordStored(item, this.policyStore.get()),
+      kill: (kind) => this.shift.recordKill(kind),
+      emit: (event) => this.pushEvent(event.kind, event.text, event.key),
+      report: (progress) => {
+        task.progress = progress;
+      },
+      feed: (text) => {
+        this.feed.push("assistant", text, { tag: "system" });
+      },
+      pollMs: this.options.skillPollMs,
+    };
+  }
+
+  /** Starts a task unless a task of equal or higher priority is running; a lower-priority one is aborted first. */
+  startTask(
+    kind: TaskKind,
+    run: (ctx: SkillContext) => Promise<SkillResult>,
+    meta: { origin: TaskOrigin; args?: unknown },
+  ): Promise<{ started: true; id: number } | { started: false; current: TaskSummary }> {
+    // serialised: the tick and an L2 order may both try to claim the action queue in the same instant
+    const next = this.startChain.then(() => this.startTaskNow(kind, run, meta));
+    this.startChain = next.catch(() => undefined);
+    return next;
+  }
+
+  private async startTaskNow(
+    kind: TaskKind,
+    run: (ctx: SkillContext) => Promise<SkillResult>,
+    meta: { origin: TaskOrigin; args?: unknown },
+  ): Promise<{ started: true; id: number } | { started: false; current: TaskSummary }> {
+    const priority = PRIORITY[kind];
+    if (this.task && this.task.status === "running") {
+      if (priority <= this.task.priority) return { started: false, current: this.summarize(this.task) };
+      await this.abortTask(`preempted by ${kind}`);
+    }
+    const abort = new AbortController();
+    const record = { id: this.nextTaskId++, kind, origin: meta.origin, status: "running", progress: "starting", startedAt: this.clock.now(), priority, args: meta.args, abort } as TaskRecord;
+    const ctx = this.makeContext(record);
+    record.settled = (async (): Promise<SkillResult> => {
+      let result: SkillResult;
+      try {
+        result = await run(ctx);
+      } catch (error) {
+        if (error instanceof AbortedError || abort.signal.aborted) result = { status: "aborted", summary: record.abortReason ?? "aborted" };
+        else if (error instanceof BridgeError && error.notInGame) result = { status: "aborted", summary: "the game session ended (character not in game)" };
+        else {
+          this.log("task_crashed", { kind, error: (error as Error).message });
+          result = { status: "failed", summary: `crashed: ${(error as Error).message}`, detail: { reason: "exception" } };
+        }
+      }
+      this.finishTask(record, result);
+      return result;
+    })();
+    this.task = record;
+    this.log("task_started", { id: record.id, kind, origin: meta.origin, args: meta.args });
+    if (kind !== "opportunistic_grab") this.feed.push("assistant", briefTaskStart(kind, meta.origin), { tag: "task" });
+    return { started: true, id: record.id };
+  }
+
+  async abortTask(reason: string): Promise<void> {
+    const task = this.task;
+    if (!task || task.status !== "running") return;
+    task.abortReason = reason;
+    task.abort.abort();
+    await this.bridge.stop().catch(() => undefined);
+    await Promise.race([task.settled, this.clock.sleep(3_000).catch(() => undefined)]);
+    this.log("task_aborted", { id: task.id, kind: task.kind, reason });
+  }
+
+  private finishTask(task: TaskRecord, result: SkillResult): void {
+    task.status = result.status;
+    task.summary = result.summary;
+    task.finishedAt = this.clock.now();
+    this.recent.unshift(this.summarize(task));
+    this.recent.length = Math.min(this.recent.length, 12);
+    this.log("task_finished", { id: task.id, kind: task.kind, status: result.status, summary: result.summary, detail: result.detail });
+    if (task.kind !== "opportunistic_grab" || result.status === "done") this.feed.push("assistant", briefTaskEnd(task.kind, result, task.abortReason), { tag: "task" });
+
+    if (task.kind === "shelter_and_lock") {
+      if (result.status === "done") {
+        this.lockedInSafehouse = true;
+        this.shelterEscalated = false;
+        this.ledger.succeed("shelter");
+      } else if (result.status !== "aborted") this.ledger.fail("shelter");
+    }
+    // a fight or a night's sleep that did not work must back off instead of retrying every tick
+    if (task.kind === "fight" || task.kind === "sleep") {
+      if (result.status === "done" || result.status === "aborted") this.ledger.succeed(task.kind);
+      else this.ledger.fail(task.kind);
+    }
+
+    const detailText = result.detail ? ` ${JSON.stringify(result.detail).slice(0, 600)}` : "";
+    if (result.status === "aborted") {
+      if (task.origin === "l2" && task.abortReason && !task.abortReason.startsWith("engine stopping")) this.pushEvent("L0", `your ${task.kind} was stopped: ${task.abortReason}`, `l0:abort:${task.kind}`);
+    } else if (result.status === "escalate") {
+      const escalate = task.kind === "shelter_and_lock" && task.origin === "l0" ? !this.shelterEscalated : true;
+      if (escalate) this.pushEvent("TASK_ESCALATION", `${task.kind} needs you: ${result.summary}${detailText}`, `esc:${task.kind}`);
+      if (task.kind === "shelter_and_lock") this.shelterEscalated = true;
+    } else if (task.origin !== "l0" || (result.status === "failed" && task.kind === "shelter_and_lock")) {
+      this.pushEvent("TASK_DONE", `${task.kind} ${result.status}: ${result.summary}`, `done:${task.kind}`);
+    } else if (task.kind === "shelter_and_lock") {
+      this.pushEvent("L0", `L0 sent the character home: ${result.summary}`, "l0:shelter");
+    }
+  }
+
+  // ---- the tick --------------------------------------------------------------------------------------------------
+
+  /** One pass of the L0/L1 loop. Public so tests can single-step the engine. */
+  async tick(): Promise<void> {
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      let health: BridgeHealth;
+      try {
+        health = await this.bridge.health();
+      } catch (error) {
+        this.bridgeReachable = false;
+        this.setOnline(false, `bridge unreachable: ${(error as Error).message}`);
+        return;
+      }
+      this.bridgeReachable = true;
+      this.lastHealth = health;
+      this.multiplayer = health.multiplayer ?? health.connection?.multiplayer ?? true;
+      if (health.playerDead === true) {
+        await this.handleDeath();
+        return;
+      }
+      if (!health.inGame || health.gameState !== "IngameState") {
+        this.setOnline(false, `game state ${health.gameState}`);
+        if (this.task) await this.abortTask("left the game session");
+        return;
+      }
+      this.dead = false;
+      let state: PlayerState;
+      try {
+        state = await this.bridge.state();
+      } catch (error) {
+        if (error instanceof BridgeError && error.notInGame) this.setOnline(false, error.code ?? "not in game");
+        else this.log("state_error", { error: (error as Error).message });
+        return;
+      }
+      // a new session started after a logout: only when we saw the old one end (offline in between). During the seconds the
+      // game needs to tear the session down it still answers as IngameState with a living player: that is not a new session.
+      if (this.loggedOut && !this.online) {
+        this.loggedOut = false;
+        this.shift.onOnline(true, { loggedOut: false });
+      }
+      this.setOnline(true);
+      this.setSnapshot(state, health);
+      this.recordTelemetry(state);
+      await this.adoptStartingBuilding(state);
+      await this.dismissSurvivalGuideOnce();
+      await this.pollChat(state);
+      if (this.paused) return;
+      await this.applySneak(state);
+      await this.reflexes(state);
+      await this.scanBase(state);
+    } catch (error) {
+      this.log("tick_error", { error: (error as Error).message });
+    } finally {
+      this.ticking = false;
+      this.emitChange();
+    }
+  }
+
+  /**
+   * Conditional stealth: crouch only outdoors with unalerted zombies at medium range and endurance to spare, stand up
+   * when a zombie is hunting, one is close, the character is tired or there is a roof over its head. The bridge reports
+   * the real crouch state, so the toggle is only sent when it differs (older bridges do not report it: nothing is sent).
+   */
+  private async applySneak(state: PlayerState): Promise<void> {
+    if (state.sneaking === undefined) return;
+    const decision = sneakDecision(state, this.policyStore.get());
+    if (decision.sneaking === state.sneaking) return;
+    try {
+      const reply = await this.bridge.sneak(decision.sneaking);
+      this.log("sneak", { enabled: decision.sneaking, reason: decision.reason, accepted: reply.accepted });
+    } catch (error) {
+      this.log("sneak_failed", { enabled: decision.sneaking, reason: decision.reason, error: (error as Error).message });
+    }
+  }
+
+  /** Once a minute at home: count the food in the base boxes for the shift report. */
+  private async scanBase(state: PlayerState): Promise<void> {
+    const policy = this.policyStore.get();
+    if (!this.shift.baseScanDue() || !ShiftTracker.canScanBase(state, policy) || this.task?.status === "running") return;
+    const safehouse = policy.safehouse!;
+    try {
+      const reply = await this.bridge.containers(Math.min(24, Math.ceil(safehouse.radius + 4)));
+      this.shift.recordBaseScan(reply.containers, policy);
+    } catch {
+      // a failed look leaves the previous figure in place
+    }
+  }
+
+  private setOnline(online: boolean, why?: string): void {
+    if (online === this.online) return;
+    this.online = online;
+    if (online) this.beginSession();
+    this.shift.onOnline(online, { loggedOut: this.loggedOut });
+    this.log(online ? "online" : "offline", { why });
+  }
+
+  /**
+   * A session starts here: what the assistant decided before it (the last life's death autopsy, a logout reason) is not
+   * about this one. `broadcast.ts` cuts every "this session" line at this feed id; the next generation calls it too, so a
+   * new life cannot inherit the previous life's last decision while the client never left the game.
+   */
+  beginSession(): void {
+    this.sessionStartFeedId = this.feed.lastId;
+    this.guideHandled = false;
+  }
+
+  private setSnapshot(state: PlayerState, health: BridgeHealth): void {
+    this.snapshot = { state, health, at: this.clock.now() };
+    this.shift.observeState(state);
+    const policy = this.policyStore.get();
+    if (!inSafehouse(state, policy.safehouse)) this.lockedInSafehouse = false;
+  }
+
+  /** One tick's worth of what the death report needs: where, how hurt, how many zombies, what was running. */
+  private recordTelemetry(state: PlayerState): void {
+    this.telemetry.push({
+      at: this.clock.now(),
+      x: round(state.x),
+      y: round(state.y),
+      z: state.z,
+      health: round(state.health, 2),
+      bodyHealth: round(state.bodyHealth, 2),
+      zombies: zombiesWithin(state, 4).length,
+      task: this.task?.kind ?? null,
+    });
+    if (this.telemetry.length > TELEMETRY_LIMIT) this.telemetry.splice(0, this.telemetry.length - TELEMETRY_LIMIT);
+  }
+
+  /**
+   * A new world starts in whatever house the character spawns in. Until the owner names a base, that house is the base:
+   * the building is recorded as the safehouse (map-stable id included) and its boxes are scanned into the storage map,
+   * so the first night already has somewhere to go home to.
+   */
+  private async adoptStartingBuilding(state: PlayerState): Promise<void> {
+    const policy = this.policyStore.get();
+    if (policy.safehouse || state.isOutside || !state.buildingDefId) return;
+    const safehouse = safehouseFromState(state, { name: "初始安全屋" });
+    let storageUpdate: Record<string, unknown> = {};
+    try {
+      const containers = (await this.bridge.containers(Math.min(24, Math.ceil(safehouse.radius + 4)))).containers;
+      const scan = scanStorage(containers, policy.storageMap, safehouse, safehouse.radius, policy.hardSafety.forbiddenApplianceTypes);
+      storageUpdate = { storageMap: scan.storageMap };
+      this.log("safehouse_adopted_storage", { summary: scan.summary });
+    } catch (error) {
+      this.log("safehouse_adopted_scan_failed", { error: (error as Error).message });
+    }
+    try {
+      this.policyStore.update({ safehouse, ...storageUpdate }, "l1");
+    } catch (error) {
+      this.log("safehouse_adopt_failed", { error: (error as Error).message });
+      return;
+    }
+    this.feed.push("assistant", `把落脚的房子登记成${safehouse.name}，收纳箱也扫过一遍`, { tag: "system" });
+    this.log("safehouse_adopted", { safehouse, buildingDefId: state.buildingDefId });
+  }
+
+  /**
+   * The character died. Everything that was running stops, the generation's numbers are frozen, and the owner of the
+   * cycle (single-player: the respawn controller) is told once. `/state` answers 409 while dead, so the last live
+   * snapshot and the telemetry ring are what the report is built from.
+   */
+  private async handleDeath(): Promise<void> {
+    if (this.dead) return;
+    this.dead = true;
+    this.log("character_death", { at: { x: this.snapshot?.state.x, y: this.snapshot?.state.y }, lastReflex: this.lastReflex });
+    if (this.task) await this.abortTask("the character died");
+    this.setOnline(false, "character died");
+    const shift = this.shift.summary();
+    const last = this.telemetry.at(-1);
+    const cause = last && last.zombies > 0
+      ? `倒下时 ${last.zombies} 只僵尸在 4 格内，生命 ${last.health}%`
+      : `倒下时 4 格内没有僵尸，生命 ${last ? `${last.health}%` : "未知"}`;
+    const actions = this.feed
+      .recent(40)
+      .filter((item) => item.tag === "task" || item.tag === "decision")
+      .slice(-8)
+      .map((item) => item.text);
+    this.pushEvent("L0", `角色阵亡：${cause}`, "l0:death");
+    try {
+      await this.deps.onDeath?.({
+        name: shift.lastKnown.name,
+        aliveMs: shift.aliveMs,
+        gameDays: shift.gameDaysElapsed + 1,
+        zombieKills: shift.kills.total,
+        clearedHouses: shift.clearedHouses,
+        storedItems: shift.stored.total,
+        cause,
+        telemetry: [...this.telemetry],
+        actions,
+        multiplayer: this.multiplayer,
+      });
+    } catch (error) {
+      this.log("death_handler_failed", { error: (error as Error).message });
+    }
+  }
+
+  private pushEvent(kind: EventKind, text: string, key?: string): void {
+    this.events.push({ kind, text, key, stateSeq: this.stateSeq, at: this.clock.now() });
+  }
+
+  /**
+   * The tutorial window "Survival Guide" pops up when a character enters the world. Once per session the bridge is asked
+   * to close it (its white-listed dismiss: nothing else is ever closed); a person at the keyboard is left alone.
+   */
+  private async dismissSurvivalGuideOnce(): Promise<void> {
+    if (this.guideHandled) return;
+    this.guideHandled = true;
+    if (this.paused) return;
+    try {
+      const reply = await this.bridge.uiDismiss("survival_guide");
+      this.log("ui_dismiss", { target: reply.target, wasVisible: reply.wasVisible, dismissed: reply.dismissed });
+    } catch (error) {
+      this.log("ui_dismiss_failed", { error: (error as Error).message });
+    }
+  }
+
+  // ---- chat ------------------------------------------------------------------------------------------------------
+
+  private async pollChat(state: PlayerState): Promise<void> {
+    // a single-player world has no server chat: polling it would only cost ticks
+    if (!this.multiplayer) return;
+    const now = this.clock.now();
+    if (now - this.lastChatPoll < this.options.chatPollMs) return;
+    this.lastChatPoll = now;
+    let reply;
+    try {
+      reply = await this.bridge.chatRecent(this.lastChatSeq ?? 0);
+    } catch {
+      return;
+    }
+    if (this.lastChatSeq === null) {
+      this.lastChatSeq = reply.lastSeq; // history before we attached is not news
+      return;
+    }
+    this.lastChatSeq = Math.max(this.lastChatSeq, reply.lastSeq);
+    const own = new Set([state.username, state.name].map((name) => name?.toLowerCase()));
+    // the server's own announcements are not teammates, and a line the log repeats is one line
+    const heard = reply.messages.filter((message: ChatMessage) => !isSystemChat(message) && !this.chatDeduper.isDuplicate(message, now));
+    for (const message of heard) this.feed.push("pub", message.text, { author: message.author, own: own.has(message.author.toLowerCase()) });
+    const fresh = heard.filter((message: ChatMessage) => !own.has(message.author.toLowerCase()));
+    for (const message of fresh) {
+      const where = message.channel === "all" ? "" : `(${message.channel})`;
+      this.pushEvent("CHAT", `${message.author}${where}: ${message.text}`);
+    }
+  }
+
+  // ---- L0 reflexes -----------------------------------------------------------------------------------------------
+
+  private async reflexes(state: PlayerState): Promise<void> {
+    const policy = this.policyStore.get();
+    const threats = zombiesWithin(state, policy.minZombieClearance);
+    const curfew = activeCurfew(policy, state.timeOfDay);
+
+    if (this.isDesperate(state, policy)) {
+      this.lastReflex = "desperate → safe_logout";
+      await this.safeLogout(`desperate: bodyHealth ${state.bodyHealth}, bleeding ${bleedingParts(state).length} part(s), zombie on top of the character`);
+      return;
+    }
+
+    // single player: there is no character to save by logging out, so a bad wound means "get patched up", not "leave"
+    if (!this.multiplayer && (await this.singlePlayerWoundReflex(state, policy))) return;
+    // single player: one or two zombies already on the character are fought, not run from — with a hard way out
+    if (!this.multiplayer && (await this.combatReflex(state))) return;
+
+    const wantsShelter = (curfew !== null || threats.length > 0) && !this.lockedInSafehouse;
+    if (wantsShelter) {
+      const running = this.task?.status === "running" ? this.task : null;
+      if (running?.kind === "shelter_and_lock") return;
+      if (!this.ledger.ready("shelter")) {
+        // the way home is cooling down after a failure, but the hard rule still stops errands
+        if (running) await this.abortTask(curfew ? `curfew ${curfew.startHour}-${curfew.endHour}` : "zombie inside the warning distance");
+        return;
+      }
+      if (!policy.safehouse) {
+        const key = curfew ? `curfew:${curfew.startHour}-${curfew.endHour}` : "threat";
+        if (this.noSafehouseAlertedFor !== key) {
+          this.noSafehouseAlertedFor = key;
+          this.pushEvent("TASK_ESCALATION", `${curfew ? "curfew started" : "zombies close"} but no safehouse is configured; the character stays put`, "l0:no_safehouse");
+        }
+        if (running && threats.length > 0) await this.abortTask("zombie inside the warning distance");
+        return;
+      }
+      const reason = curfew ? `curfew ${curfew.startHour}-${curfew.endHour} (hour ${state.timeOfDay.toFixed(1)})` : `${threats.length} zombie(s) within ${policy.minZombieClearance} tiles`;
+      this.lastReflex = `shelter: ${reason}`;
+      this.log("reflex_shelter", { reason });
+      await this.startTask("shelter_and_lock", (ctx) => shelterAndLock(ctx), { origin: "l0", args: { reason } });
+      return;
+    }
+
+    // threat while already at the locked safehouse: whatever non-escape work is running stops
+    if (threats.length > 0 && this.task?.status === "running" && NOT_AN_ESCAPE(this.task.kind)) {
+      this.lastReflex = "abort: zombie inside the warning distance";
+      await this.abortTask(`zombie inside the ${policy.minZombieClearance}-tile warning distance`);
+      return;
+    }
+
+    await this.needsReflex(state, policy);
+    await this.sleepReflex(state, policy, threats.length > 0);
+    await this.tvReflex(state, policy, threats.length > 0);
+    await this.ambientScan(state, policy, threats.length > 0, curfew !== null);
+  }
+
+  /**
+   * The first days' television: in a "Life and Living" slot, with the schedule on and nothing escape-worthy going on,
+   * the character goes home and watches (ranks below the escape/curfew/needs reflexes, above L2 errands).
+   */
+  private async tvReflex(state: PlayerState, policy: Policy, threatened: boolean): Promise<void> {
+    if (threatened || !policy.safehouse) return;
+    const due = tvDue(policy, state);
+    if (!due || this.tvDone.has(due.key) || !this.ledger.ready(due.key)) return;
+    const running = this.task?.status === "running" ? this.task : null;
+    if (running && PRIORITY[running.kind] >= PRIORITY.watch_tv) return;
+    this.lastReflex = `tv: day ${due.day} slot ${due.slot.index + 1}`;
+    await this.startTask(
+      "watch_tv",
+      async (ctx) => {
+        const result = await watchTv(ctx, due);
+        if (result.status === "done") {
+          this.tvDone.add(due.key);
+          this.ledger.succeed(due.key);
+        } else if (result.status !== "aborted") {
+          this.ledger.fail(due.key);
+          const reason = (result.detail as { reason?: string } | undefined)?.reason;
+          if (reason === "no_tv" || reason === "no_power" || result.status === "escalate") this.tvDone.add(due.key); // nothing a retry in this slot can fix
+        }
+        return result;
+      },
+      { origin: "l0", args: due },
+    );
+  }
+
+  /** Desperate = badly hurt AND a zombie is on top of the character (or the way home already failed twice). */
+  private isDesperate(state: PlayerState, policy: Policy): boolean {
+    // logging out only saves a character on a server; in single player a death is the next generation's beginning
+    if (!this.multiplayer) return false;
+    const rule = policy.hardSafety.autoLogout;
+    if (!rule.enabled) return false;
+    const badlyHurt = state.bodyHealth <= rule.bodyHealthBelow || (bleedingParts(state).length >= rule.bleedingPartsAtLeast && state.bodyHealth <= rule.bleedingBodyHealthBelow);
+    if (!badlyHurt) return false;
+    const hunted = state.nearestZombies.some((zombie) => zombie.floor === state.z && zombie.targetsPlayer && zombie.distance < rule.threatRadius);
+    const noWayHome = this.ledger.failures("shelter") >= 2 && zombiesWithin(state, policy.minZombieClearance).length > 0;
+    return hunted || noWayHome;
+  }
+
+  /**
+   * Single player, bleeding and under `SINGLE_PLAYER_WOUNDED_BODY_HEALTH`: go home and bandage before anything else.
+   * No safe logout — that would just end the run — and no fight (the fight reflex is skipped by this one).
+   */
+  private async singlePlayerWoundReflex(state: PlayerState, policy: Policy): Promise<boolean> {
+    if (bleedingParts(state).length < 1 || state.bodyHealth > SINGLE_PLAYER_WOUNDED_BODY_HEALTH) return false;
+    const running = this.task?.status === "running" ? this.task : null;
+    if (running?.kind === "shelter_and_lock" || running?.kind === "maintain_needs") return true;
+    const atHome = inSafehouse(state, policy.safehouse);
+    if (!atHome && policy.safehouse && this.ledger.ready("shelter")) {
+      this.lastReflex = `wounded (${state.bodyHealth}%) → home to patch up`;
+      this.log("reflex_wounded_home", { bodyHealth: state.bodyHealth, bleeding: bleedingParts(state).length });
+      await this.startTask("shelter_and_lock", (ctx) => shelterAndLock(ctx), { origin: "l0", args: { reason: "wounded" } });
+      return true;
+    }
+    if (!this.ledger.ready("needs:bandage")) return atHome;
+    this.lastReflex = `wounded (${state.bodyHealth}%) → bandage now`;
+    this.log("reflex_wounded_bandage", { bodyHealth: state.bodyHealth, bleeding: bleedingParts(state).length });
+    await this.startTask("maintain_needs", (ctx) => maintainNeeds(ctx, { eat: false, drink: false, bandage: true }), {
+      origin: "l0",
+      args: { bandage: true, reason: "wounded" },
+    });
+    return true;
+  }
+
+  /** Single player: 1–2 zombies on the character and the boundaries of `skills/combat.ts` all hold → swing. */
+  private async combatReflex(state: PlayerState): Promise<boolean> {
+    const plan = assessCombat(state);
+    if (!plan.engage) return false;
+    const running = this.task?.status === "running" ? this.task : null;
+    // an escape already under way is never interrupted to start a fight
+    if (running && PRIORITY[running.kind] > PRIORITY.fight) return true;
+    if (!this.ledger.ready("fight")) return false;
+    this.lastReflex = `fight: ${plan.close.length} zombie(s) within ${ENGAGE_RADIUS} tiles`;
+    this.log("reflex_fight", { close: plan.close.length, near: plan.near.length, endurance: state.endurance, fatigue: state.fatigue });
+    const started = await this.startTask("fight", (ctx) => fightNearby(ctx), { origin: "l0", args: { close: plan.close.length } });
+    return started.started;
+  }
+
+  /** Single player, home, nothing hunting: tired enough to go to bed. */
+  private async sleepReflex(state: PlayerState, policy: Policy, threatened: boolean): Promise<void> {
+    if (threatened || !shouldSleep(state, policy.safehouse)) return;
+    if (!this.ledger.ready("sleep")) return;
+    const running = this.task?.status === "running" ? this.task : null;
+    if (running && PRIORITY[running.kind] >= PRIORITY.sleep) return;
+    this.lastReflex = `sleep: fatigue ${state.fatigue.toFixed(2)}`;
+    this.log("reflex_sleep", { fatigue: state.fatigue });
+    await this.startTask("sleep", (ctx) => sleepAtHome(ctx), { origin: "l0", args: { fatigue: state.fatigue } });
+  }
+
+  private async needsReflex(state: PlayerState, policy: Policy): Promise<void> {
+    const needs = assessNeeds(state, policy.needs);
+    if (!(needs.eat || needs.drink || needs.bandage)) return;
+    const running = this.task?.status === "running" ? this.task : null;
+    if (running && !(needs.urgent && PRIORITY[running.kind] < PRIORITY.maintain_needs)) return;
+    const wanted = {
+      eat: needs.eat && this.ledger.ready("needs:eat"),
+      drink: needs.drink && this.ledger.ready("needs:drink"),
+      bandage: needs.bandage && this.ledger.ready("needs:bandage"),
+    };
+    if (!(wanted.eat || wanted.drink || wanted.bandage)) return;
+    this.lastReflex = `needs: ${Object.entries(wanted).filter(([, on]) => on).map(([name]) => name).join("+")}`;
+    this.log("reflex_needs", { wanted, urgent: needs.urgent });
+    await this.startTask("maintain_needs", (ctx) => maintainNeeds(ctx, wanted), { origin: "l0", args: wanted });
+  }
+
+  /** Zero-cost side scan while idle: wishlist grabs, [OPPORTUNITY] and [SPOT] from the boxes around the character. */
+  private async ambientScan(state: PlayerState, policy: Policy, threatened: boolean, curfew: boolean): Promise<void> {
+    if (this.task?.status === "running") return;
+    const now = this.clock.now();
+    if (now - this.lastAmbientScan < this.options.ambientScanMs) return;
+    this.lastAmbientScan = now;
+    if (policy.wishlist.length === 0 && policy.treasureFilter.length === 0) return;
+    let containers;
+    try {
+      containers = (await this.bridge.containers(4)).containers.filter((container) => !container.itemsPending);
+    } catch {
+      return;
+    }
+    const atBase = inSafehouse(state, policy.safehouse);
+    const allowGrab = !threatened && !curfew && !atBase;
+    const first = this.scanner.scan(containers, { carried: [], weight: state.inventoryWeight, maxWeight: state.maxWeight, allowGrab, atBase });
+    for (const spot of first.spots) this.pushEvent("SPOT", describeSpot(spot));
+    for (const opportunity of first.opportunities) this.pushEvent("OPPORTUNITY", describeOpportunity(opportunity));
+    if (first.grabs.length === 0) return;
+
+    // exact per-wish counts need the real inventory, so confirm the grab list against it
+    const inventory = await this.bridge.inventory().catch(() => null);
+    if (!inventory) return;
+    const grabs = first.grabs.filter((grab) => inventory.items.filter((owned) => owned.fullType === grab.item.fullType).length < grab.entry.maxCount);
+    if (grabs.length === 0) return;
+    await this.startTask(
+      "opportunistic_grab",
+      async (ctx) => {
+        const taken: string[] = [];
+        for (const grab of grabs) {
+          checkAborted(ctx);
+          const outcome = await transferItem(ctx, { itemId: grab.item.id, from: grab.container.containerKey, to: "inventory" });
+          if (outcome.ok) {
+            taken.push(grab.item.name);
+            this.scanner.markHandled(grab.item.id);
+          }
+        }
+        return { status: "done", summary: `grabbed ${taken.length} wishlist item(s): ${taken.join(", ")}` };
+      },
+      { origin: "l0", args: { grabs: grabs.length } },
+    );
+  }
+}

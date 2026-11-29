@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>直播待机屏</title>
+  <link rel="stylesheet" href="/live.css">
+  <link rel="stylesheet" href="/standby.css">
+</head>
+<body>
+  <main class="wrap" id="standby-root" data-state="resting">
+    <header class="title-row">
+      <div>
+        <h1 id="sb-title">休息中，等待上线</h1>
+        <div class="sub">
+          <span id="sb-name"></span>
+          <span class="num" id="sb-real"></span>
+          <span class="num" id="sb-game"></span>
+        </div>
+      </div>
+      <div class="count" id="sb-count" hidden>
+        <span class="t num" id="sb-count-t">00:00</span>
+        <span class="l" id="sb-count-l"></span>
+      </div>
+    </header>
+
+    <section class="stats" aria-label="本代战绩">
+      <article class="stat"><div class="k" id="st-alive-k">本代存活</div><div class="v num" id="st-alive"></div><div class="s" id="st-alive-sub"></div></article>
+      <article class="stat"><div class="k">击杀僵尸</div><div class="v num" id="st-kills"></div><div class="s num" id="st-kills-sub"></div></article>
+      <article class="stat"><div class="k">搜刮成果</div><div class="v num" id="st-houses"></div><div class="v2 num" id="st-stored"></div><div class="s" id="st-stored-sub"></div></article>
+      <article class="stat cost"><div class="k">近 24h 模型花费</div><div class="v num" id="st-cny"></div><div class="s num" id="st-cost-sub"></div></article>
+    </section>
+
+    <section class="cols">
+      <article class="col">
+        <h2 id="evo-title"></h2>
+        <div class="blk" id="evo-champion"><small class="bt">历代纪录（跑通打法）</small><span class="tx"></span></div>
+        <div class="blk warn" id="evo-cause"><small class="bt"></small><span class="tx"></span></div>
+        <div class="blk" id="evo-adjust"><small class="bt">条件调整</small><span class="tx"></span></div>
+        <div class="blk new" id="evo-next"><small class="bt"></small><span class="tx"></span></div>
+      </article>
+      <article class="col">
+        <h2 id="recent-title">退服前行动摘要（最新在前）</h2>
+        <ol class="recent" id="recent-list"></ol>
+      </article>
+    </section>
+  </main>
+  <div class="note" id="sb-note" hidden></div>
+  <script type="module" src="/standby.js"></script>
+</body>
+</html>

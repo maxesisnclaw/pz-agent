@@ -1,0 +1,614 @@
+/** Shapes of the Java Bridge replies (docs/bridge-api.md). Only fields the runtime reads are typed. */
+
+export type MoveStatus = "idle" | "moving" | "arrived" | "aborted_zombie" | "aborted_stuck" | "failed";
+
+export interface ActiveMove {
+  status: MoveStatus;
+  reason?: string;
+  moveId?: number;
+  target?: { x: number; y: number; z: number };
+  minZombieClearance?: number;
+  elapsedMs?: number;
+  distanceRemaining?: number;
+  closestZombieSeen?: number;
+  ignoreWalledZombies?: boolean;
+}
+
+export interface ZombieSighting {
+  /** `IsoZombie.zombieId`, what `/action/attack.targetId` takes (bridge 0.5.0). */
+  id?: number;
+  distance: number;
+  x: number;
+  y: number;
+  /** Floor (z level) the zombie is on. */
+  floor: number;
+  /** On the ground (bridge 0.5.0): the one to stomp, and a shove target. */
+  knockedDown?: boolean;
+  targetsPlayer: boolean;
+  /** In the player's own building. Absent on bridges older than M2.5 (treated as unknown). */
+  sameBuilding?: boolean;
+  sameRoom?: boolean;
+  /** Clear line of sight (LosUtil.lineClear is not Blocked). */
+  visible?: boolean;
+}
+
+export interface InjuryEntry {
+  part: string;
+  bleeding?: boolean;
+  scratched?: boolean;
+  cut?: boolean;
+  deepWounded?: boolean;
+  bitten?: boolean;
+  burnt?: boolean;
+  infected?: boolean;
+  stitched?: boolean;
+  bandaged?: boolean;
+  bandageLife?: number;
+  pain?: number;
+  health?: number;
+}
+
+export interface QueuedAction {
+  position: number;
+  type: string;
+  started?: boolean;
+  progress?: number;
+  maxTime?: number;
+}
+
+/** The weapon in the character's hands (bridge 0.5.0 `/state.equippedWeapon`). */
+export interface EquippedWeapon {
+  id: number;
+  name: string;
+  fullType: string;
+  maxDamage: number;
+  maxRange: number;
+  condition: number;
+  conditionMax: number;
+  twoHanded: boolean;
+  ranged: boolean;
+}
+
+export interface PlayerState {
+  ok: true;
+  name: string;
+  username: string;
+  onlineId: number;
+  /** Single-player (no server): `false` (bridge 0.5.0). */
+  multiplayer?: boolean;
+  /** The local character is dead (bridge 0.5.0; `/state` itself answers 409 `player_dead` while dead). */
+  playerDead?: boolean;
+  /** Asleep in a bed (`IsoGameCharacter.isAsleep`, bridge 0.5.0). */
+  isAsleep?: boolean;
+  /** Lifetime kills of this character (`IsoGameCharacter.getZombieKills`, bridge 0.5.0). */
+  zombieKills?: number;
+  /** What is in the hands (bridge 0.5.0); null when bare-handed. */
+  equippedWeapon?: EquippedWeapon | null;
+  x: number;
+  y: number;
+  z: number;
+  isOutside: boolean;
+  roomName: string | null;
+  /** `IsoBuilding.getID()` of the building the character stands in — a runtime handle, not stable across restarts. */
+  buildingId: number | null;
+  /** `BuildingDef.getID()` (bridge 0.4.2), the map-stable id as a decimal string; null outdoors. */
+  buildingDefId?: string | null;
+  sitting: boolean;
+  running: boolean;
+  /** Crouched (bridge 0.4.0). Absent on older bridges. */
+  sneaking?: boolean;
+  /** The backpack worn on the back (bridge 0.4.0); null when nothing is worn there. */
+  backBag?: BackBagInfo | null;
+  health: number;
+  bodyHealth: number;
+  hunger: number;
+  thirst: number;
+  fatigue: number;
+  endurance: number;
+  stress: number;
+  pain: number;
+  inventoryWeight: number;
+  maxWeight: number;
+  injuries: InjuryEntry[];
+  gameTime: string;
+  /** Fractional hour of day, 0..24. */
+  timeOfDay: number;
+  day: number;
+  /** World day, 1 = the first 24 h of the world (M2.5 bridge). Older bridges: derive from daysSurvived. */
+  gameDay?: number;
+  daysSurvived: number;
+  zombieCount: number;
+  nearestZombies: ZombieSighting[];
+  nearbyPlayers: Array<{ username: string; name: string; x: number; y: number; z: number; distance: number }>;
+  currentActions: QueuedAction[];
+  activeMove: ActiveMove;
+}
+
+export interface BridgeHealth {
+  ok: true;
+  agent: { name: string; version: string; status: string; uptimeMs: number };
+  gameVersion: string | null;
+  gameState: string;
+  inGame: boolean;
+  /** Single-player client (`GameClient.client` false), bridge 0.5.0. */
+  multiplayer?: boolean;
+  /** The local character is dead; the rest of the reply stays valid (bridge 0.5.0). */
+  playerDead?: boolean;
+  /** Kill count of the (dead or living) character, bridge 0.5.0. */
+  zombieKills?: number;
+  tick: number;
+  stateSeq: number;
+  msSinceLastTick: number;
+  mainThreadResponsive: boolean;
+  connection: {
+    multiplayer: boolean;
+    connected: boolean;
+    serverIp: string | null;
+    serverPort: number;
+    serverName: string | null;
+    username: string | null;
+    serverDisconnected: boolean;
+    disconnectReason: string | null;
+  };
+}
+
+export interface ItemFood {
+  hungerChange?: number;
+  thirstChange?: number;
+  calories?: number;
+  cooked?: boolean;
+  burnt?: boolean;
+  rotten?: boolean;
+  dangerousUncooked?: boolean;
+  poison?: boolean;
+  tainted?: boolean;
+  frozen?: boolean;
+  sealed?: boolean;
+  ageDays?: number;
+}
+
+export interface ItemFluid {
+  amount?: number;
+  capacity?: number;
+  primary?: string;
+  waterSource?: boolean;
+  cleanWater?: boolean;
+  tainted?: boolean;
+  poisonous?: boolean;
+}
+
+export interface GameItem {
+  id: number;
+  fullType: string;
+  name: string;
+  category: string;
+  weight: number;
+  container: string;
+  equipped: boolean;
+  favorite: boolean;
+  food?: ItemFood;
+  fluid?: ItemFluid;
+  drainable?: { usesLeft: number };
+  medical?: { canBandage?: boolean; bandagePower?: number; alcoholic?: boolean };
+  book?: { pages?: number; pagesRead?: number; alreadyRead?: boolean; skill?: string; skillLevel?: number };
+  /** An InventoryContainer: its own storage, and the body slot it is worn in (bridge 0.4.0 adds weightReduction/canBeEquipped). */
+  bag?: { capacity: number; key: string; weightReduction?: number; canBeEquipped?: string | null };
+  /** A HandWeapon (bridge 0.5.0): what the melee scoring in `skills/combat.ts` needs. */
+  weapon?: { maxDamage?: number; minDamage?: number; maxRange?: number; condition?: number; conditionMax?: number; twoHanded?: boolean; ranged?: boolean };
+}
+
+/** The backpack in the game's own back slot (bridge 0.4.0 `/state.backBag`). */
+export interface BackBagInfo {
+  name: string;
+  fullType: string;
+  capacity: number;
+  effectiveCapacity?: number;
+  weightReduction: number;
+}
+
+export interface InventoryContainerInfo {
+  key: string;
+  name: string;
+  itemCount: number;
+  weight: number;
+  capacity: number;
+}
+
+export interface InventorySnapshot {
+  ok: true;
+  weight: number;
+  maxWeight: number;
+  containers: InventoryContainerInfo[];
+  itemCount: number;
+  items: GameItem[];
+}
+
+export interface WorldContainer {
+  containerKey: string;
+  type: string;
+  object: string;
+  sprite?: string;
+  x: number;
+  y: number;
+  z: number;
+  distance: number;
+  explored: boolean;
+  itemsPending: boolean;
+  capacity: number;
+  itemCount: number;
+  items: GameItem[];
+  /** Vehicle containers only (includeVehicles). */
+  vehicleId?: number;
+  partId?: string;
+  vehicleName?: string;
+  locked?: boolean;
+  doorOpen?: boolean;
+  accessibleNow?: boolean;
+  interactX?: number | null;
+  interactY?: number | null;
+}
+
+export interface ContainersOptions {
+  /** Pile up loose floor items per tile as loor:x,y,z pseudo containers. */
+  includeFloor?: boolean;
+  /** Vehicle trunks/glove boxes/seats as ehicle:<id>:<part> containers. */
+  includeVehicles?: boolean;
+}
+
+export interface ContainersReply {
+  ok: true;
+  radius: number;
+  count: number;
+  containers: WorldContainer[];
+}
+
+export interface DoorEntry {
+  objectKey: string;
+  type: "door" | "window" | string;
+  class: string;
+  x: number;
+  y: number;
+  z: number;
+  north: boolean;
+  open: boolean;
+  locked: boolean;
+  barricaded: boolean;
+  /** Glass window the bridge may climb through (unlocked, not barricaded, not smashed). */
+  climbable?: boolean;
+  exterior: boolean | null;
+  hasCurtain: boolean;
+  curtainOpen: boolean;
+  distance: number;
+  /** Building the opening belongs to (bridge 0.4.0). */
+  buildingId?: number | null;
+  /** Map-stable `BuildingDef.getID()` of that building (bridge 0.4.2), as a decimal string. */
+  buildingDefId?: string | null;
+  /** The tile on the interior side of the opening, when one exists (bridge 0.4.0). */
+  insideSquare?: { x: number; y: number; z: number } | null;
+}
+
+export interface DoorsReply {
+  ok: true;
+  radius: number;
+  count: number;
+  doors: DoorEntry[];
+  /** Echo of the building the list was scanned for (bridge 0.4.0 `buildingId` query). */
+  buildingId?: number | null;
+  /** Echo of the `buildingDefId` query / the map-stable definition id of the building listed (bridge 0.4.2). */
+  buildingDefId?: string | null;
+  defId?: number;
+  z?: number;
+}
+
+export interface DoorsQuery {
+  /** Every opening of one building on the player's floor (front door included), instead of a radius scan. */
+  buildingId?: number | null;
+  /** Same query by the map-stable `BuildingDef.getID()` (bridge 0.4.2); wins over `buildingId` when both are set. */
+  buildingDefId?: string | null;
+}
+
+export type PreferredSide = "any" | "inside";
+
+export interface DoorToggleArgs {
+  objectKey: string;
+  op: DoorOp;
+  /** "inside" walks onto the interior tile before closing/locking (never shut yourself out). */
+  preferSide?: PreferredSide;
+}
+
+export interface ChatMessage {
+  seq: number;
+  time: string;
+  channel: string;
+  author: string;
+  text: string;
+  serverAlert: boolean;
+}
+
+export interface ChatReply {
+  ok: true;
+  lastSeq: number;
+  count: number;
+  messages: ChatMessage[];
+}
+
+export interface WalkRequest {
+  x: number;
+  y: number;
+  z?: number;
+  minZombieClearance?: number;
+  run?: boolean;
+  /** Default true: a zombie behind a wall outside the player's building does not abort the walk. */
+  ignoreWalledZombies?: boolean;
+  timeoutMs?: number;
+  wait?: boolean;
+}
+
+export interface WalkReply extends ActiveMove {
+  ok: true;
+}
+
+export interface QueuedReply {
+  ok: true;
+  accepted?: boolean;
+  note?: string;
+  queued?: unknown[];
+  [extra: string]: unknown;
+}
+
+export interface BuildingEntrance {
+  objectKey: string;
+  type: "door" | "window" | string;
+  x: number;
+  y: number;
+  z: number;
+  open: boolean;
+  locked: boolean;
+  barricaded: boolean;
+  climbable: boolean;
+}
+
+export interface BuildingEntry {
+  /** /state.buildingId of the loaded building; null while nothing of it is loaded. */
+  buildingId: number | null;
+  /** Map-stable id of the building definition (number form, legacy). */
+  defId: number;
+  /** The same map-stable id as the decimal string /state.buildingDefId reports (bridge 0.4.2). */
+  buildingDefId?: string;
+  /** Alias of buildingDefId on bridge 0.4.2 (the building's `id` in the listing). */
+  id?: string;
+  residential: boolean;
+  loaded: boolean;
+  playerInside: boolean;
+  roomTypes: Record<string, number>;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  centerX: number;
+  centerY: number;
+  distance: number;
+  distanceToCenter: number;
+  zombiesInside: number;
+  zombiesAround6: number;
+  entrances: { doors: number; doorsUnlocked: number; windows: number; windowsClimbable: number; list: BuildingEntrance[] };
+}
+
+export interface BuildingsReply {
+  ok: true;
+  radius: number;
+  count: number;
+  skippedUnloaded?: number;
+  buildings: BuildingEntry[];
+}
+
+export interface TvChannel {
+  frequency: number;
+  name: string;
+}
+
+export interface TvEntry {
+  objectKey: string;
+  name?: string;
+  x: number;
+  y: number;
+  z: number;
+  distance: number;
+  on: boolean;
+  powered: boolean;
+  batteryPowered?: boolean;
+  volume: number;
+  frequency: number;
+  channelName: string | null;
+  minChannel?: number;
+  maxChannel?: number;
+  channels: TvChannel[];
+}
+
+export interface TvsReply {
+  ok: true;
+  radius: number;
+  count: number;
+  tvs: TvEntry[];
+}
+
+export interface TvRequest {
+  objectKey: string;
+  power?: boolean;
+  /** 0..1 */
+  volume?: number;
+  /** Channel name fragment or frequency. */
+  channel?: string | number;
+}
+
+export interface UiWindowEntry {
+  className: string;
+  title: string | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** Set only for windows the bridge is allowed to close (`survival_guide`). */
+  dismissKey: string | null;
+}
+
+export interface UiWindowsReply {
+  ok: true;
+  windows: UiWindowEntry[];
+  survivalGuideVisible: boolean;
+  showSurvivalGuideOption: boolean;
+  dismissable: string[];
+}
+
+/** The one thing the bridge may close without being asked by a person. */
+export type DismissTarget = "survival_guide";
+
+export interface UiDismissReply {
+  ok: true;
+  target: DismissTarget;
+  wasVisible: boolean;
+  dismissed: boolean;
+  optionWas: boolean;
+  optionNow: boolean;
+  persisted: boolean;
+}
+
+export type DoorOp = "open" | "close" | "toggle" | "lock" | "unlock" | "curtain_toggle";
+
+/** A sleepable piece of furniture (bridge 0.5.0 `GET /nearby/beds`). */
+export interface BedEntry {
+  objectKey: string;
+  name: string | null;
+  x: number;
+  y: number;
+  z: number;
+  /** The map's own `BedType` property (`goodBed`, `averageBed`, `badBed`, …), what the sleep quality is read from. */
+  bedType: string;
+  inside: boolean;
+  buildingDefId: string | null;
+  distance: number;
+}
+
+export interface BedsReply {
+  ok: true;
+  radius: number;
+  count: number;
+  beds: BedEntry[];
+}
+
+export interface SleepReply {
+  ok: true;
+  accepted: boolean;
+  objectKey: string;
+  bedType?: string;
+  distance?: number;
+  alreadyAsleep?: boolean;
+  note?: string;
+}
+
+export interface EquipWeaponReply {
+  ok: true;
+  accepted: boolean;
+  itemId: number;
+  name: string;
+  fullType?: string;
+  twoHanded: boolean;
+  ranged: boolean;
+}
+
+export type AttackMode = "auto" | "melee" | "shove";
+
+export interface AttackRequest {
+  /** `ZombieSighting.id`. */
+  targetId?: number;
+  /** Or the tile to hit near: the closest zombie to it on the same floor. */
+  x?: number;
+  y?: number;
+  mode?: AttackMode;
+}
+
+export interface AttackReply {
+  ok: true;
+  accepted: boolean;
+  /** What the game actually did: melee, shove or stomp. */
+  mode: "melee" | "shove" | "stomp" | "none";
+  targetId: number;
+  targetAlive: boolean;
+  targetKnockedDown: boolean;
+  distance: number;
+  zombieKills: number;
+  /** Kills this one attack added (0 or 1). */
+  kills: number;
+}
+
+export interface NewSingleplayerRequest {
+  saveName: string;
+  preset?: "Apocalypse" | "Outbreak" | "Extinction" | "Rising" | "Sandbox";
+  spawnRegion?: string;
+  forename?: string;
+  surname?: string;
+}
+
+export interface NewSingleplayerReply {
+  ok: true;
+  started: boolean;
+  saveName: string;
+  preset: string;
+  spawnRegion: string | null;
+  note?: string;
+}
+
+export interface ClickToStartReply {
+  ok: true;
+  clicked: boolean;
+  loadingDone: boolean;
+  waitingForClick: boolean;
+  note?: string;
+}
+
+/** The perception + action surface the L1 engine and skills depend on (implemented by BridgeClient and test fakes). */
+export interface BridgeApi {
+  health(): Promise<BridgeHealth>;
+  state(): Promise<PlayerState>;
+  inventory(): Promise<InventorySnapshot>;
+  containers(radius?: number, options?: ContainersOptions): Promise<ContainersReply>;
+  doors(radius?: number, query?: DoorsQuery): Promise<DoorsReply>;
+  buildings(radius?: number): Promise<BuildingsReply>;
+  tvs(radius?: number): Promise<TvsReply>;
+  chatRecent(since?: number): Promise<ChatReply>;
+  walkTo(request: WalkRequest): Promise<WalkReply>;
+  stop(): Promise<{ ok: true; activeMove: ActiveMove }>;
+  eat(args?: { itemId?: number; percent?: number }): Promise<QueuedReply>;
+  drink(args?: { itemId?: number; percent?: number }): Promise<QueuedReply>;
+  bandage(): Promise<QueuedReply>;
+  sitRest(sit: boolean): Promise<QueuedReply>;
+  transferItem(args: { itemId: number; from: string; to: string }): Promise<QueuedReply>;
+  doorToggle(args: DoorToggleArgs): Promise<QueuedReply>;
+  /** Crouch toggle (`/action/sneak`, bridge 0.4.0). */
+  sneak(enabled: boolean): Promise<QueuedReply & { sneaking?: boolean; wasSneaking?: boolean }>;
+  /** Wears a carried backpack from the main inventory (`/action/equip_bag`, bridge 0.4.0). */
+  equipBag(itemId: number): Promise<QueuedReply & { slot?: string; movedOut?: number; alreadyWorn?: boolean }>;
+  /** Climbs through an unlocked, unbarricaded window; never smashes glass (window_locked / window_barricaded). */
+  climbWindow(objectKey: string): Promise<QueuedReply>;
+  tv(args: TvRequest): Promise<QueuedReply>;
+  readBook(itemId: number): Promise<QueuedReply>;
+  /** Sleepable furniture around the character (`/nearby/beds`, bridge 0.5.0). */
+  beds(radius?: number, buildingDefId?: string | null): Promise<BedsReply>;
+  /** Walk to a bed and go to sleep the way the context menu does (`/action/sleep`, bridge 0.5.0). */
+  sleep(objectKey: string): Promise<SleepReply>;
+  /** Put a carried weapon in the hands (`/action/equip_weapon`, bridge 0.5.0). */
+  equipWeapon(itemId: number): Promise<EquipWeaponReply>;
+  /** One swing at one zombie (`/action/attack`, bridge 0.5.0). */
+  attack(request: AttackRequest): Promise<AttackReply>;
+  /** Development only: build a brand-new single-player world (`/debug/new_singleplayer`). */
+  newSingleplayer(request: NewSingleplayerRequest): Promise<NewSingleplayerReply>;
+  /** Development only: leave the loading screen without a mouse (`/debug/click_to_start`). */
+  clickToStart(): Promise<ClickToStartReply>;
+  chat(channel: "all" | "say" | "shout", text: string): Promise<QueuedReply>;
+  emote(name: string): Promise<QueuedReply>;
+  safeLogout(): Promise<QueuedReply>;
+  /** Read-only list of the visible top-level windows. */
+  uiWindows(): Promise<UiWindowsReply>;
+  /** White-listed: closes the Survival Guide tutorial window and turns its show-at-start option off. Nothing else. */
+  uiDismiss(target: DismissTarget, options?: { persist?: boolean }): Promise<UiDismissReply>;
+}

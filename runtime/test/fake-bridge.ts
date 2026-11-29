@@ -1,0 +1,637 @@
+import { BridgeError } from "../src/bridge-client";
+import type {
+  ActiveMove,
+  AttackReply,
+  AttackRequest,
+  BedEntry,
+  BedsReply,
+  BridgeApi,
+  BridgeHealth,
+  BuildingEntry,
+  BuildingsReply,
+  ChatMessage,
+  ClickToStartReply,
+  ContainersOptions,
+  ContainersReply,
+  DoorEntry,
+  DoorToggleArgs,
+  DoorsQuery,
+  DoorsReply,
+  EquipWeaponReply,
+  GameItem,
+  InventorySnapshot,
+  NewSingleplayerReply,
+  NewSingleplayerRequest,
+  PlayerState,
+  QueuedAction,
+  QueuedReply,
+  SleepReply,
+  TvEntry,
+  TvRequest,
+  TvsReply,
+  UiDismissReply,
+  UiWindowsReply,
+  WalkReply,
+  WalkRequest,
+  WorldContainer,
+  ZombieSighting,
+} from "../src/bridge-types";
+
+export function item(id: number, fullType: string, name: string, category: string, weight: number, extra: Partial<GameItem> = {}): GameItem {
+  return { id, fullType: `Base.${fullType}`, name, category, weight, container: "inventory", equipped: false, favorite: false, ...extra };
+}
+
+export function container(containerKey: string, type: string, x: number, y: number, capacity: number, items: GameItem[] = [], z = 0): WorldContainer {
+  return {
+    containerKey,
+    type,
+    object: "IsoObject",
+    x,
+    y,
+    z,
+    distance: 0,
+    explored: true,
+    itemsPending: false,
+    capacity,
+    itemCount: items.length,
+    items: items.map((entry) => ({ ...entry, container: containerKey })),
+  };
+}
+
+export function door(objectKey: string, type: "door" | "window", x: number, y: number, extra: Partial<DoorEntry> = {}): DoorEntry {
+  return { objectKey, type, class: type === "door" ? "IsoDoor" : "IsoWindow", x, y, z: 0, north: false, open: false, locked: false, barricaded: false, exterior: true, hasCurtain: false, curtainOpen: false, distance: 0, ...extra };
+}
+
+export const HOME = { x: 100, y: 100, z: 0 };
+
+/**
+ * In-memory stand-in for the Java bridge: same endpoint semantics (queued actions that finish later, error codes,
+ * walk supervisor with the zombie guard), driven by short real timers so the engine runs unmodified.
+ */
+export class FakeBridge implements BridgeApi {
+  player: PlayerState;
+  inventoryItems: GameItem[] = [];
+  containerList: WorldContainer[] = [];
+  doorList: DoorEntry[] = [];
+  chatLog: ChatMessage[] = [];
+  sentChat: Array<{ channel: string; text: string }> = [];
+  calls: Array<{ name: string; args?: unknown }> = [];
+  gameState = "IngameState";
+  seq = 1;
+  containerOptionsSeen: ContainersOptions[] = [];
+  actionMs = 4;
+  walkMs = 12;
+  /** Transfers into these container keys fail the way a full box does. */
+  lockedContainers = new Set<string>();
+  /** Vehicle containers (by key) that answer ehicle_locked. */
+  lockedVehicles = new Set<string>();
+  buildingList: BuildingEntry[] = [];
+  tvList: TvEntry[] = [];
+  /** Where climbing through a window (by objectKey) leaves the character: position and the building it is now in. */
+  windowDestinations = new Map<string, { x: number; y: number; buildingId: number; buildingDefId?: string }>();
+  /** null = the climb is queued at once; a number = B42-online behaviour (open first, climb queued this many ms later, empty queue in between). */
+  logoutTeardownMs = 0;
+  deferredClimbMs: number | null = null;
+  /** The Survival Guide tutorial window is open (the next ui dismiss closes it). */
+  survivalGuideVisible = false;
+  showSurvivalGuideOption = true;
+  /** Older bridges do not know /ui/dismiss: it answers 404. */
+  uiDismissMissing = false;
+  /** number = the climb never shows in currentActions and lands this many ms after the request. */
+  invisibleClimbMs: number | null = null;
+  private pending: Array<{ action: QueuedAction; apply: () => void; due: number }> = [];
+  private moveCounter = 0;
+  private move: ActiveMove = { status: "idle" };
+  private moveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(overrides: Partial<PlayerState> = {}) {
+    this.player = {
+      ok: true,
+      name: "Test Survivor",
+      username: "Survivor",
+      onlineId: 0,
+      x: HOME.x,
+      y: HOME.y,
+      z: 0,
+      isOutside: false,
+      roomName: "kitchen",
+      buildingId: 7,
+      sitting: false,
+      running: false,
+      sneaking: false,
+      backBag: null,
+      health: 1,
+      bodyHealth: 100,
+      hunger: 0,
+      thirst: 0,
+      fatigue: 0,
+      endurance: 1,
+      stress: 0,
+      pain: 0,
+      inventoryWeight: 0,
+      maxWeight: 20,
+      injuries: [],
+      gameTime: "1993-07-09 12:00",
+      timeOfDay: 12,
+      day: 9,
+      daysSurvived: 1,
+      zombieCount: 0,
+      nearestZombies: [],
+      nearbyPlayers: [],
+      currentActions: [],
+      activeMove: { status: "idle" },
+      ...overrides,
+    };
+  }
+
+  // ---- test helpers -------------------------------------------------------------------------------------------
+
+  setHour(hour: number) {
+    this.player.timeOfDay = hour;
+    this.bump();
+  }
+
+  setZombies(zombies: Array<Partial<ZombieSighting> & { distance: number }>) {
+    this.player.nearestZombies = zombies.map((zombie) => ({ x: 0, y: 0, floor: 0, targetsPlayer: false, ...zombie }));
+    this.player.zombieCount = zombies.length;
+    this.bump();
+  }
+
+  moveTo(x: number, y: number) {
+    this.player.x = x;
+    this.player.y = y;
+    this.bump();
+  }
+
+  called(name: string) {
+    return this.calls.filter((call) => call.name === name);
+  }
+
+  find(key: string): WorldContainer | undefined {
+    return this.containerList.find((entry) => entry.containerKey === key);
+  }
+
+  private bump() {
+    this.seq += 1;
+    this.recomputeWeight();
+  }
+
+  private recomputeWeight() {
+    this.player.inventoryWeight = this.inventoryItems.reduce((sum, entry) => sum + entry.weight, 0);
+  }
+
+  private record(name: string, args?: unknown) {
+    this.calls.push({ name, args });
+  }
+
+  private http(endpoint: string, code: string, status = 409, message = code): never {
+    throw new BridgeError("http", endpoint, message, status, code);
+  }
+
+  private queue(type: string, apply: () => void, delay = this.actionMs) {
+    const action: QueuedAction = { position: this.pending.length + 1, type, started: true, progress: 0, maxTime: delay };
+    const entry = { action, apply, due: Date.now() + delay };
+    this.pending.push(entry);
+    setTimeout(() => {
+      const index = this.pending.indexOf(entry);
+      if (index < 0) return; // cleared by stop()
+      this.pending.splice(index, 1);
+      apply();
+      this.bump();
+    }, delay);
+    this.bump();
+  }
+
+  // ---- BridgeApi ----------------------------------------------------------------------------------------------
+
+  async health(): Promise<BridgeHealth> {
+    return {
+      ok: true,
+      agent: { name: "fake", version: "0", status: "running", uptimeMs: 1 },
+      gameVersion: "42.22.2",
+      gameState: this.gameState,
+      inGame: this.gameState === "IngameState",
+      tick: 1,
+      stateSeq: this.seq,
+      msSinceLastTick: 1,
+      mainThreadResponsive: true,
+      multiplayer: this.player.multiplayer ?? true,
+      playerDead: false,
+      zombieKills: this.zombieKills,
+      connection: { multiplayer: true, connected: this.gameState === "IngameState", serverIp: "127.0.0.1", serverPort: 16261, serverName: "fake", username: "Survivor", serverDisconnected: false, disconnectReason: null },
+    };
+  }
+
+  async state(): Promise<PlayerState> {
+    if (this.gameState !== "IngameState") this.http("/state", "not_in_game");
+    return structuredClone({ ...this.player, currentActions: this.pending.map((entry, index) => ({ ...entry.action, position: index + 1 })), activeMove: this.move });
+  }
+
+  async inventory(): Promise<InventorySnapshot> {
+    this.record("inventory");
+    return structuredClone({
+      ok: true as const,
+      weight: this.player.inventoryWeight,
+      maxWeight: this.player.maxWeight,
+      containers: [{ key: "inventory", name: "Main inventory", itemCount: this.inventoryItems.length, weight: this.player.inventoryWeight, capacity: this.player.maxWeight }],
+      itemCount: this.inventoryItems.length,
+      items: this.inventoryItems,
+    });
+  }
+
+  async containers(radius = 4, options: ContainersOptions = {}): Promise<ContainersReply> {
+    this.record("containers", radius);
+    this.containerOptionsSeen.push(options);
+    const list = this.containerList
+      .filter((entry) => (options.includeFloor || !entry.containerKey.startsWith("floor:")) && (options.includeVehicles || !/^(vehicle|veh):/.test(entry.containerKey)))
+      .map((entry) => ({ ...entry, distance: Math.hypot(entry.x - this.player.x, entry.y - this.player.y) }))
+      .filter((entry) => entry.distance <= radius)
+      .sort((a, b) => a.distance - b.distance)
+      .map((entry) => ({ ...entry, itemCount: entry.items.length }));
+    return structuredClone({ ok: true as const, radius, count: list.length, containers: list });
+  }
+
+  async doors(radius = 5, query: DoorsQuery = {}): Promise<DoorsReply> {
+    this.record("doors", { radius, ...query });
+    // the building query lists the whole building, whatever the distance: that is its point
+    const byDef = query.buildingDefId !== undefined && query.buildingDefId !== null;
+    const scoped = byDef
+      ? this.doorList.filter((entry) => entry.buildingDefId === query.buildingDefId)
+      : query.buildingId === undefined || query.buildingId === null
+        ? this.doorList
+        : this.doorList.filter((entry) => entry.buildingId === query.buildingId);
+    const buildingScoped = byDef || (query.buildingId !== undefined && query.buildingId !== null);
+    const list = scoped
+      .map((entry) => ({ ...entry, distance: Math.hypot(entry.x - this.player.x, entry.y - this.player.y) }))
+      .filter((entry) => (buildingScoped ? true : entry.distance <= radius));
+    return structuredClone({ ok: true as const, radius, count: list.length, doors: list, buildingId: query.buildingId ?? null, buildingDefId: query.buildingDefId ?? null });
+  }
+
+  async buildings(radius = 60): Promise<BuildingsReply> {
+    this.record("buildings", radius);
+    const list = this.buildingList
+      .map((entry) => ({ ...entry, distance: Math.max(0, Math.hypot(entry.centerX - this.player.x, entry.centerY - this.player.y) - 4), distanceToCenter: Math.hypot(entry.centerX - this.player.x, entry.centerY - this.player.y) }))
+      .filter((entry) => entry.distance <= radius);
+    return structuredClone({ ok: true as const, radius, count: list.length, buildings: list });
+  }
+
+  async tvs(radius = 12): Promise<TvsReply> {
+    this.record("tvs", radius);
+    const list = this.tvList.map((entry) => ({ ...entry, distance: Math.hypot(entry.x - this.player.x, entry.y - this.player.y) })).filter((entry) => entry.distance <= radius);
+    return structuredClone({ ok: true as const, radius, count: list.length, tvs: list });
+  }
+
+  async climbWindow(objectKey: string): Promise<QueuedReply> {
+    this.record("climbWindow", objectKey);
+    const target = this.doorList.find((entry) => entry.objectKey === objectKey);
+    if (!target) this.http("/action/climb_window", "object_not_found", 404);
+    if (target.type !== "window") this.http("/action/climb_window", "not_a_window");
+    if (target.barricaded) this.http("/action/climb_window", "window_barricaded");
+    if (target.locked) this.http("/action/climb_window", "window_locked");
+    const climb = () => {
+      const destination = this.windowDestinations.get(objectKey);
+      this.player.isOutside = false;
+      if (destination) {
+        this.player.x = destination.x;
+        this.player.y = destination.y;
+        this.player.buildingId = destination.buildingId;
+        this.player.buildingDefId = destination.buildingDefId ?? this.player.buildingDefId ?? null;
+      }
+    };
+    if (this.invisibleClimbMs !== null) {
+      // B42 online: the climb is an animation, never an entry of the action queue; the position changes a moment later
+      setTimeout(() => { climb(); this.bump(); }, this.invisibleClimbMs);
+      return { ok: true, accepted: true, wasOpen: true, deferredClimb: false };
+    }
+    if (this.deferredClimbMs !== null) {
+      // B42 online: the open is confirmed by the server first; the bridge queues the climb only afterwards
+      this.queue("ISOpenCloseWindow", () => undefined);
+      setTimeout(() => this.queue("ISClimbThroughWindow", climb), this.deferredClimbMs);
+      return { ok: true, accepted: true, deferredClimb: true };
+    }
+    this.queue("ISClimbThroughWindow", climb);
+    return { ok: true, accepted: true };
+  }
+
+  async tv(args: TvRequest): Promise<QueuedReply> {
+    this.record("tv", args);
+    const target = this.tvList.find((entry) => entry.objectKey === args.objectKey);
+    if (!target) this.http("/action/tv", "object_not_found", 404);
+    if (args.power !== false && !target.powered) this.http("/action/tv", "no_power");
+    const wanted = args.channel === undefined ? null : target.channels.find((entry) => String(entry.frequency) === String(args.channel) || entry.name.toLowerCase().includes(String(args.channel).toLowerCase()));
+    if (args.channel !== undefined && !wanted) this.http("/action/tv", "channel_not_found", 404);
+    this.queue("ISRadioAction", () => {
+      if (args.power !== undefined) target.on = args.power;
+      if (wanted) {
+        target.frequency = wanted.frequency;
+        target.channelName = wanted.name;
+      }
+      if (args.volume !== undefined) target.volume = args.volume;
+    });
+    return { ok: true, accepted: true };
+  }
+
+  async chatRecent(since = 0) {
+    const messages = this.chatLog.filter((message) => message.seq > since);
+    return { ok: true as const, lastSeq: this.chatLog.at(-1)?.seq ?? 0, count: messages.length, messages };
+  }
+
+  say(author: string, text: string, channel = "all") {
+    this.chatLog.push({ seq: this.chatLog.length + 1, time: new Date().toISOString(), channel, author, text, serverAlert: false });
+    this.bump();
+  }
+
+  async walkTo(request: WalkRequest): Promise<WalkReply> {
+    this.record("walkTo", request);
+    const clearance = request.minZombieClearance ?? 4;
+    const target = { x: request.x, y: request.y, z: request.z ?? this.player.z };
+    if (this.moveTimer) clearTimeout(this.moveTimer);
+    const moveId = ++this.moveCounter;
+    const closest = Math.min(Infinity, ...this.player.nearestZombies.map((zombie) => zombie.distance));
+    if (this.player.nearestZombies.some((zombie) => zombie.floor === this.player.z && zombie.distance < clearance)) {
+      this.move = { status: "aborted_zombie", moveId, target, minZombieClearance: clearance, closestZombieSeen: closest, reason: "zombie within clearance" };
+      this.bump();
+      return { ok: true, ...this.move };
+    }
+    this.move = { status: "moving", moveId, target, minZombieClearance: clearance, distanceRemaining: Math.hypot(target.x - this.player.x, target.y - this.player.y) };
+    this.moveTimer = setTimeout(() => {
+      this.player.x = target.x;
+      this.player.y = target.y;
+      this.move = { ...this.move, status: "arrived", reason: "reached target", distanceRemaining: 0 };
+      this.bump();
+    }, this.walkMs);
+    this.bump();
+    return { ok: true, ...this.move };
+  }
+
+  async stop() {
+    this.record("stop");
+    this.pending = [];
+    if (this.moveTimer) clearTimeout(this.moveTimer);
+    this.move = { status: "idle", reason: "stopped by request" };
+    this.bump();
+    return { ok: true as const, activeMove: this.move };
+  }
+
+  async eat(args: { itemId?: number } = {}): Promise<QueuedReply> {
+    this.record("eat", args);
+    const food = this.inventoryItems.find((entry) => (args.itemId === undefined ? entry.food && !entry.food.rotten : entry.id === args.itemId));
+    if (!food) this.http("/action/eat", args.itemId === undefined ? "no_safe_food" : "item_not_found");
+    this.queue("ISEatFoodAction", () => {
+      this.inventoryItems = this.inventoryItems.filter((entry) => entry.id !== food.id);
+      this.player.hunger = Math.max(0, this.player.hunger + (food.food?.hungerChange ?? -0.2));
+    });
+    return { ok: true, accepted: true };
+  }
+
+  async drink(args: { itemId?: number } = {}): Promise<QueuedReply> {
+    this.record("drink", args);
+    const water = this.inventoryItems.find((entry) => (args.itemId === undefined ? entry.fluid?.cleanWater : entry.id === args.itemId));
+    if (!water) this.http("/action/drink", "no_water");
+    this.queue("ISDrinkFluidAction", () => {
+      this.player.thirst = 0;
+    });
+    return { ok: true, accepted: true };
+  }
+
+  async bandage(): Promise<QueuedReply> {
+    this.record("bandage");
+    if (!this.player.injuries.some((entry) => entry.bleeding)) this.http("/action/bandage", "no_wounds");
+    const bandage = this.inventoryItems.find((entry) => entry.medical?.canBandage);
+    if (!bandage) this.http("/action/bandage", "missing_supplies");
+    this.queue("ISApplyBandage", () => {
+      this.inventoryItems = this.inventoryItems.filter((entry) => entry.id !== bandage.id);
+      this.player.injuries = this.player.injuries.map((entry) => ({ ...entry, bleeding: false, bandaged: true }));
+    });
+    return { ok: true, accepted: true };
+  }
+
+  async sitRest(): Promise<QueuedReply> {
+    return { ok: true, accepted: true };
+  }
+
+  async transferItem(args: { itemId: number; from: string; to: string }): Promise<QueuedReply> {
+    this.record("transferItem", args);
+    const locate = (key: string) => (key === "inventory" || key.startsWith("inv:") ? { items: this.inventoryItems, container: null } : { items: this.find(key)?.items, container: this.find(key) });
+    const from = locate(args.from);
+    const to = locate(args.to);
+    if (!from.items) this.http("/action/transfer_item", "container_not_found", 404);
+    if (!to.items) this.http("/action/transfer_item", "container_not_found", 404);
+    const moving = from.items.find((entry) => entry.id === args.itemId);
+    if (!moving) this.http("/action/transfer_item", "item_not_found", 404);
+    if (this.lockedVehicles.has(args.to) || this.lockedVehicles.has(args.from)) this.http("/action/transfer_item", "vehicle_locked");
+    if (this.lockedContainers.has(args.to) || this.lockedContainers.has(args.from)) this.http("/action/transfer_item", "not_allowed");
+    if (to.container) {
+      const used = to.container.items.reduce((sum, entry) => sum + entry.weight, 0);
+      if (used + moving.weight > to.container.capacity) this.http("/action/transfer_item", "no_room");
+    }
+    this.queue("ISInventoryTransferAction", () => {
+      const source = locate(args.from).items!;
+      const index = source.findIndex((entry) => entry.id === args.itemId);
+      if (index < 0) return;
+      const [moved] = source.splice(index, 1);
+      const destination = locate(args.to);
+      moved!.container = args.to;
+      destination.items!.push(moved!);
+      if (destination.container) destination.container.itemCount = destination.container.items.length;
+      const src = this.find(args.from);
+      if (src) src.itemCount = src.items.length;
+    });
+    return { ok: true, accepted: true };
+  }
+
+  async doorToggle(args: DoorToggleArgs): Promise<QueuedReply> {
+    this.record("doorToggle", args);
+    const target = this.doorList.find((entry) => entry.objectKey === args.objectKey);
+    if (!target) this.http("/action/door_toggle", "object_not_found", 404);
+    if (args.op === "curtain_toggle" && !target.hasCurtain) this.http("/action/door_toggle", "no_curtain");
+    if (args.preferSide === "inside" && target.insideSquare) {
+      // the bridge walks onto the interior tile first; the fake moves the character there
+      this.player.x = target.insideSquare.x + 0.5;
+      this.player.y = target.insideSquare.y + 0.5;
+      this.player.isOutside = false;
+    }
+    // the game drops a lock silently when the character stands on an exterior square (ISLockDoor.isValid)
+    if (args.op === "lock" && this.player.isOutside) {
+      return { ok: true, accepted: true, note: "the game refused the lock from an exterior square" };
+    }
+    this.queue("ISOpenCloseDoor", () => {
+      if (args.op === "close") target.open = false;
+      else if (args.op === "open") target.open = true;
+      else if (args.op === "lock") target.locked = true;
+      else if (args.op === "unlock") target.locked = false;
+      else if (args.op === "curtain_toggle") target.curtainOpen = !target.curtainOpen;
+    });
+    return { ok: true, accepted: true };
+  }
+
+  async sneak(enabled: boolean): Promise<QueuedReply & { sneaking?: boolean; wasSneaking?: boolean }> {
+    this.record("sneak", enabled);
+    const was = this.player.sneaking === true;
+    this.player.sneaking = enabled;
+    this.bump();
+    return { ok: true, accepted: true, sneaking: enabled, wasSneaking: was };
+  }
+
+  async equipBag(itemId: number): Promise<QueuedReply & { slot?: string; movedOut?: number; alreadyWorn?: boolean }> {
+    this.record("equipBag", itemId);
+    const bag = this.inventoryItems.find((entry) => entry.id === itemId);
+    if (!bag) this.http("/action/equip_bag", "item_not_found", 404);
+    if (!bag.bag) this.http("/action/equip_bag", "not_a_bag");
+    const slot = bag.bag.canBeEquipped ?? "BACK";
+    const previous = this.inventoryItems.find((entry) => entry.equipped && entry.bag !== undefined);
+    if (previous === bag) return { ok: true, accepted: true, alreadyWorn: true, slot };
+    if (previous) previous.equipped = false;
+    bag.equipped = true;
+    this.player.backBag = { name: bag.name, fullType: bag.fullType, capacity: bag.bag.capacity, weightReduction: bag.bag.weightReduction ?? 0 };
+    this.bump();
+    return { ok: true, accepted: true, slot, movedOut: 0 };
+  }
+
+  async readBook(itemId: number): Promise<QueuedReply> {
+    this.record("readBook", itemId);
+    this.queue("ISReadABook", () => undefined, 20);
+    return { ok: true, accepted: true };
+  }
+
+  async chat(channel: "all" | "say" | "shout", text: string): Promise<QueuedReply> {
+    this.record("chat", { channel, text });
+    this.sentChat.push({ channel, text });
+    return { ok: true };
+  }
+
+  async emote(name: string): Promise<QueuedReply> {
+    this.record("emote", name);
+    return { ok: true };
+  }
+
+  async uiWindows(): Promise<UiWindowsReply> {
+    this.record("uiWindows");
+    const windows = this.survivalGuideVisible ? [{ className: "SurvivalGuide", title: "Survival Guide", x: 160, y: 60, width: 1060, height: 655, dismissKey: "survival_guide" }] : [];
+    return { ok: true, windows, survivalGuideVisible: this.survivalGuideVisible, showSurvivalGuideOption: this.showSurvivalGuideOption, dismissable: ["survival_guide"] };
+  }
+
+  async uiDismiss(target: "survival_guide", options: { persist?: boolean } = {}): Promise<UiDismissReply> {
+    this.record("uiDismiss", { target, ...options });
+    if (this.uiDismissMissing) this.http("/ui/dismiss", "not_found", 404);
+    const wasVisible = this.survivalGuideVisible;
+    const optionWas = this.showSurvivalGuideOption;
+    this.survivalGuideVisible = false;
+    this.showSurvivalGuideOption = false;
+    return { ok: true, target, wasVisible, dismissed: wasVisible, optionWas, optionNow: false, persisted: options.persist === true };
+  }
+
+  async safeLogout(): Promise<QueuedReply> {
+    this.record("safeLogout");
+    // the real game takes seconds to tear the session down: it keeps reporting IngameState with a living player meanwhile
+    if (this.logoutTeardownMs > 0) setTimeout(() => { this.gameState = "MainScreenState"; this.bump(); }, this.logoutTeardownMs);
+    else this.gameState = "MainScreenState";
+    this.bump();
+    return { ok: true };
+  }
+
+  // ---- bridge 0.5.0: beds, sleep, weapons, melee, single-player worlds -------------------------------------------------
+
+  /** Sleepable furniture the scans report (`/nearby/beds`). */
+  bedList: BedEntry[] = [];
+  /** Kills the character has made, what `/state.zombieKills` answers. */
+  zombieKills = 0;
+  /** Every attack the character asked for, in order. */
+  attacks: Array<{ targetId?: number; mode?: string }> = [];
+  /** `saveName`s passed to `/debug/new_singleplayer`. */
+  newWorlds: string[] = [];
+  /** How often `/debug/click_to_start` was accepted. */
+  clicks = 0;
+  /** Sleep takes this long to put the character under. */
+  sleepMs = 30;
+  /** Fatigue the character is left with after falling asleep (the real game drains it during the night). */
+  sleepFatigueAfter = 0.1;
+  /** Runs after every accepted attack, so a test can change the world mid-fight (a third zombie arriving). */
+  onAttack: (() => void) | null = null;
+
+  /** A bed at `x,y` in the current building. */
+  addBed(objectKey: string, bedType: string, x: number, y: number, extra: Partial<BedEntry> = {}) {
+    this.bedList.push({ objectKey, name: bedType, x, y, z: this.player.z, bedType, inside: true, buildingDefId: this.player.buildingDefId ?? null, distance: Math.hypot(x - this.player.x, y - this.player.y), ...extra });
+  }
+
+  async beds(radius = 16, buildingDefId: string | null = null): Promise<BedsReply> {
+    this.record("beds", { radius, buildingDefId });
+    const list = this.bedList
+      .filter((bed) => (buildingDefId ? bed.buildingDefId === buildingDefId : true))
+      .map((bed) => ({ ...bed, distance: Math.hypot(bed.x - this.player.x, bed.y - this.player.y) }))
+      .filter((bed) => bed.distance <= radius);
+    return structuredClone({ ok: true as const, radius, count: list.length, beds: list });
+  }
+
+  async sleep(objectKey: string): Promise<SleepReply> {
+    this.record("sleep", objectKey);
+    const bed = this.bedList.find((entry) => entry.objectKey === objectKey);
+    if (!bed) this.http("/action/sleep", "object_not_found", 404);
+    if (this.player.isAsleep) return { ok: true, accepted: true, objectKey, alreadyAsleep: true };
+    if (this.player.nearestZombies.some((zombie) => zombie.floor === this.player.z && zombie.distance <= 3)) this.http("/action/sleep", "not_safe");
+    setTimeout(() => {
+      this.player.isAsleep = true;
+      // the game spends the night sleeping: the fatigue moodle drains while the character is under
+      this.player.fatigue = this.sleepFatigueAfter;
+      this.bump();
+    }, this.sleepMs);
+    return { ok: true, accepted: true, objectKey, bedType: bed.bedType, distance: bed.distance };
+  }
+
+  async equipWeapon(itemId: number): Promise<EquipWeaponReply> {
+    this.record("equipWeapon", itemId);
+    const item = this.inventoryItems.find((entry) => entry.id === itemId);
+    if (!item) this.http("/action/equip_weapon", "item_not_found", 404);
+    if (!item.weapon) this.http("/action/equip_weapon", "not_a_weapon");
+    this.player.equippedWeapon = { id: item.id, name: item.name, fullType: item.fullType, maxDamage: item.weapon.maxDamage ?? 0, maxRange: item.weapon.maxRange ?? 1, condition: item.weapon.condition ?? 100, conditionMax: item.weapon.conditionMax ?? 100, twoHanded: item.weapon.twoHanded ?? false, ranged: item.weapon.ranged ?? false };
+    this.bump();
+    return { ok: true, accepted: true, itemId, name: item.name, fullType: item.fullType, twoHanded: item.weapon.twoHanded ?? false, ranged: item.weapon.ranged ?? false };
+  }
+
+  /**
+   * The same observable rules as the real swing: a standing zombie is knocked down by the first hit, a prone one is
+   * finished (stomp) by the next; a kill raises `/state.zombieKills` and `kills` in the reply.
+   */
+  async attack(request: AttackRequest): Promise<AttackReply> {
+    this.record("attack", request);
+    this.attacks.push({ targetId: request.targetId, mode: request.mode });
+    const living = this.player.nearestZombies.filter((zombie) => zombie.floor === this.player.z);
+    const target = request.targetId !== undefined
+      ? living.find((zombie) => zombie.id === request.targetId)
+      : living.find((zombie) => zombie.distance <= 3.2);
+    if (!target) this.http("/action/attack", "no_target");
+    const armed = this.player.equippedWeapon !== undefined && this.player.equippedWeapon !== null && !this.player.equippedWeapon.ranged;
+    const knockedDown = target.knockedDown === true;
+    const mode = armed && !(knockedDown && target.distance < 0.6) ? "melee" : "shove";
+    if (!knockedDown) {
+      target.knockedDown = true;
+      this.bump();
+      this.onAttack?.();
+      return { ok: true, accepted: true, mode, targetId: target.id!, targetAlive: true, targetKnockedDown: true, distance: target.distance, zombieKills: this.zombieKills, kills: 0 };
+    }
+    this.player.nearestZombies = this.player.nearestZombies.filter((zombie) => zombie !== target);
+    this.player.zombieCount = this.player.nearestZombies.length;
+    this.zombieKills += 1;
+    this.player.zombieKills = this.zombieKills;
+    this.bump();
+    this.onAttack?.();
+    return { ok: true, accepted: true, mode: "stomp", targetId: target.id!, targetAlive: false, targetKnockedDown: true, distance: target.distance, zombieKills: this.zombieKills, kills: 1 };
+  }
+
+  async newSingleplayer(request: NewSingleplayerRequest): Promise<NewSingleplayerReply> {
+    this.record("newSingleplayer", request);
+    this.newWorlds.push(request.saveName);
+    this.gameState = "GameLoadingState";
+    this.bump();
+    return { ok: true, started: true, saveName: request.saveName, preset: request.preset ?? "Apocalypse", spawnRegion: request.spawnRegion ?? null };
+  }
+
+  async clickToStart(): Promise<ClickToStartReply> {
+    this.record("clickToStart");
+    if (this.gameState !== "GameLoadingState") this.http("/debug/click_to_start", "not_loading");
+    this.clicks += 1;
+    this.gameState = "IngameState";
+    this.bump();
+    return { ok: true, clicked: true, loadingDone: true, waitingForClick: true };
+  }
+}

@@ -1,0 +1,325 @@
+# pz-agent runtime
+
+A standalone TypeScript daemon (Bun) that drives the local Project Zomboid client through the Java Bridge
+(`docs/bridge-api.md`). Three layers share one process:
+
+```
+                owner / viewer ── HTTP + Bearer ──► control server :18899  (also serves the console at GET /)
+                                                     │ policy · directive · pause · logout · live stream
+ PZ client ◄── Java Bridge :18799                    ▼
+              ▲        ┌───────────────┐  events (merged, single-flight)   ┌─────────────────┐
+              │        │  L0 / L1      │ ────────────────────────────────► │  L2 brain       │
+              └────────│  local engine │ ◄──── tools (Guarded Intent) ──── │  pi session     │
+             /state …  │  250-500 ms   │                                   │  (any OpenAI-   │
+                       └───────────────┘                                   │   compatible    │
+                                                                           │   endpoint)     │
+                                                                           └─────────────────┘
+```
+
+* **L0 reflexes** (no LLM): zombie inside the warning distance, curfew window, hunger/thirst/bleeding, the desperate
+  red line (`safe_logout`).
+* **L1 skills** (no LLM): `shelter_and_lock`, `scavenge_nearby`, `scavenge_neighborhood`, `unload_to_base`,
+  `maintain_needs`, `read_book`, `watch_tv`, plus the zero-cost side scan for the wishlist and treasure table.
+* **L2 brain** (LLM): an `@earendil-works/pi-coding-agent` session with a byte-constant system prompt and only the
+  thirteen game tools. It is woken only by merged events and never touches the game except through L1.
+
+## Layout
+
+```
+runtime/
+  src/
+    config.ts          .env + env loading                    bridge-client.ts   typed HTTP client + BridgeError
+    llm.ts             endpoint, key, model, limits          l2-model.ts        the endpoint as a pi provider
+    policy.ts          policy schema, locks, change stamps   bridge-types.ts    reply shapes + BridgeApi interface
+    items.ts           item classes, wishlist/treasure match world.ts           geometry, wall-aware threats, compact state
+    guard.ts           Guarded Intent ticket check           opportunistic.ts   side scan (wishlist / treasure)
+    l1-engine.ts       tick loop, L0 reflexes, task runner   events.ts          event queue + merge
+    skills/            shelter · scavenge · neighborhood · unload · needs · read · tv · context (walk/transfer/wait helpers)
+    l2-brain.ts        event loop, safe-point compaction     l2-tools.ts        the 13 game tools (typebox)
+    pi-session.ts      createAgentSession wrapper            prompt.ts          SYSTEM_PROMPT (constant; re-exported by l2-brain.ts)
+    chat.ts            typing delay + outbox                 alerts.ts          owner alert log (+ push listeners)
+    feed.ts            action / public-chat / owner feed     explored.ts        explored-buildings ledger
+    briefs.ts          plain-Chinese task briefs             safehouse.ts       "set safehouse here" storage scan
+    view.ts            character view, radar model, strategy view for the console
+    shift.ts           per-shift report numbers              broadcast.ts       what /overlay and /standby are shown
+    obs-controller.ts  OBS WebSocket v5 scene switcher
+    control-server.ts  control HTTP + console page + live stream   daemon.ts / main.ts   wiring + entry
+    token-cost.ts      rolling 24 h spend ledger
+  public/              index.html · app.js · styles.css   (the console; zero build, served by control-server.ts)
+                       overlay.html/.js/.css · standby.html/.js/.css · live.js/.css   (stream pages for OBS browser sources)
+  test/                bun test (fake bridge in fake-bridge.ts, DOM-driven page tests with happy-dom)
+  scripts/             llm-probe.ts (live endpoint probe), seed-policy.ts (write data/policy.json)
+scripts/               bridge-client.ps1 (dot-source HTTP helpers), generate-obs-scene.ps1 (OBS scene collection draft),
+                       obs-probe.ts (talk to a running OBS), pz-shot.ps1 (grab the client window)
+bridge/                the Java agent: src/, build.ps1, launch.ps1, env.ps1
+```
+
+## Configuration (`runtime/.env`, git-ignored)
+
+Copy `runtime/.env.example` to `runtime/.env`. Only three keys are required.
+
+| key | default | meaning |
+|---|---|---|
+| `PZ_LLM_BASE_URL` | – (required) | OpenAI-compatible base URL, e.g. `https://api.deepseek.com/v1` |
+| `PZ_LLM_API_KEY` | – (required) | key of that endpoint |
+| `PZ_LLM_MODEL` | – (required) | model id sent in the request body |
+| `PZ_LLM_CONTEXT_WINDOW` / `PZ_LLM_MAX_OUTPUT_TOKENS` | `128000` / `8192` | the model's real limits; a too-small window makes compaction fire too late |
+| `PZ_LLM_VISION` | `false` | the endpoint accepts images |
+| `PZ_LLM_THINKING_FORMAT` | `deepseek` | `deepseek` (`reasoning_content`), `openai` (`reasoning`) or `none` |
+| `PZ_LLM_REASONING_REPLAY` | `true` | the endpoint rejects an assistant turn without its reasoning content |
+| `PZ_LLM_SESSION_HEADER` | `X-PZ-Session` | header carrying the stable install id (some endpoints use it for prompt-cache affinity) |
+| `PZ_PRICE_INPUT_PER_M` … `PZ_PRICE_CACHE_WRITE_PER_M` | `0` | USD per 1M tokens, as the provider bills them |
+| `PZ_CURRENCY_RATE` / `PZ_CURRENCY_SYMBOL` | `1` / `$` | display currency of the 24 h figure: `local = usd * rate` |
+| `PZ_BRIDGE_URL` | `http://127.0.0.1:18799` | Java Bridge |
+| `PZ_CONTROL_HOST` / `PZ_CONTROL_PORT` | `0.0.0.0` / `18899` | control surface |
+| `PZ_CONTROL_TOKEN` | – (required) | Bearer token of the control surface |
+| `PZ_DATA_DIR` | `runtime/data` | `policy.json`, the generation ledger, `logs/runtime.jsonl`, pi session state |
+| `PZ_THINKING_LEVEL` | `low` | pi thinking level of the L2 session |
+| `PZ_COMPACT_SOFT_RATIO` | `0.6` | context share at which a compaction is *requested* |
+| `PZ_COMPACT_KEEP_RECENT_TOKENS` | `4000` | recent conversation kept verbatim by a compaction |
+| `PZ_HEARTBEAT_MS` | `600000` | idle heartbeat event |
+| `PZ_TICK_MS` | `350` | L0/L1 tick |
+| `PZ_RESPAWN_DELAY_MS` | `300000` | death → next generation countdown |
+| `OBS_WS_URL` | – (off) | e.g. `ws://127.0.0.1:4455`; unset = scene control does nothing |
+| `OBS_WS_PASSWORD` | – | obs-websocket password (leave unset when OBS has authentication off) |
+| `OBS_SCENE_AI` / `OBS_SCENE_HUMAN` / `OBS_SCENE_STANDBY` | `PZ-AI-Live` / `PZ-Human-Live` / `PZ-Standby` | scene names to switch to |
+
+Every request carries the install's stable session id (`data/session-id.txt`) in `PZ_LLM_SESSION_HEADER`, so the
+endpoint's prompt cache stays attached across restarts.
+
+## Run
+
+```powershell
+cd runtime
+bun install --linker=hoisted --backend=copyfile      # Windows: avoids <SYMLINKD> errors
+bun test                                             # unit tests (no network, no game)
+bun run typecheck                                    # tsc --noEmit over src, test, scripts
+bun run start                                        # = bun run src/main.ts; Ctrl-C or POST /control/shutdown stops it
+bun run scripts/llm-probe.ts                         # live endpoint probe: timing + token/cache fields + compaction
+bun run scripts/seed-policy.ts patch.json            # write data/policy.json ("safehouse":"here" = current /state)
+```
+
+Start order for a live session: bridge running → client in-game → seed/edit policy → daemon. The daemon reads
+`policy.json` at start; edits afterwards (file or API) apply immediately. A policy whose safehouse belongs to another
+character makes L0 try to walk there — L1 refuses targets farther than 150 tiles (the loaded-map limit) and escalates.
+
+## Policy (`data/policy.json`, hot-reloaded)
+
+| field | meaning |
+|---|---|
+| `safehouse` | `{name, x, y, z, radius, buildingId?}`; "at home" = inside `buildingId`, else within `radius` tiles |
+| `curfew` | `{enabled, startHour, endHour}`, game hours, may wrap midnight; forced by L0 while `enabled` |
+| `focus` | `scavenge` (default) \| `organize` \| `rest`; anything but `scavenge` makes Guarded Intent refuse both scavenging skills |
+| `scavengeRadius` | max tiles from the safehouse for autonomous scavenging (default 80) |
+| `tvSchedule` | `{enabled (default true), untilDay (9), volume (0.15), channel ("Life and Living")}` |
+| `noSmashGlass` | default true; the bridge has no smash action at all, this records the owner's rule |
+| `locks` | booleans per strategy item (`focus`, `scavengeRadius`, `wishlist`, `curfew`, `tvSchedule`, `noSmashGlass`): a locked item can only be changed by the owner |
+| `changeMeta` | per item `{updatedBy:"user"\|"assistant", updatedAt, reason, verb?}` |
+| `scavengeIgnore[]` | regexes of items the scavenger leaves (rubbish, paperwork) |
+| `minZombieClearance` | warning distance (same-floor zombies) for L0, Guarded Intent and walk guards |
+| `needs` | stat levels (0..1) for soft/urgent eating and drinking |
+| `storageMap` | `routes[]` `{id,label,accepts[ItemClass],containerTypes[],containerKeys?[]}`, `fallback`, `vehicleKeepBlacklist`, `carryKeepPatterns`, `dryFoodPattern` |
+| `wishlist[]` | `{id, match(regex), maxCount, mode:"auto_grab"\|"ask_l2", addedBy, label?}` |
+| `treasureFilter[]` | `{id,label,match}`; defaults include sledgehammer, generator magazine, fire axe, crowbar, big bag, suture needle, car key, gas can |
+| `hardSafety` | `banMicrowave`, `stoveMustBeOff`, `forbiddenApplianceTypes`, `autoLogout{enabled, bodyHealthBelow, bleedingPartsAtLeast, bleedingBodyHealthBelow, threatRadius}` |
+
+Updates merge object fields, replace arrays and `null`s, are validated as a whole (a bad patch changes nothing), bump
+`version`, are persisted atomically and reach L2 as a `[POLICY_UPDATE]` event at the end of its next batch. An owner
+edit applies to every item and is stamped `updatedBy:"user"`; the assistant may only touch the six strategy items —
+a patch that touches a locked one is refused as a whole with `field_locked`.
+
+## L0 / L1 behaviour
+
+* **Tick** (350 ms): `/health` + `/state`, chat poll every second, then reflexes in this order:
+  1. *desperate* (badly hurt and a zombie hunting the character within `threatRadius`, or the way home failed twice
+     under threat) → `safe_logout`;
+  2. *curfew* or *zombie inside the clearance* while not locked in the safehouse → `shelter_and_lock` (priority 100:
+     pre-empts and aborts anything else; retreat walks use clearance 0); failures back off exponentially in the
+     cooldown ledger and are escalated once;
+  3. threat while at the locked safehouse → a running non-escape task is aborted;
+  4. needs (priority 60): carried food/water/bandages first, then safe food, clean water and bandages from the base;
+  5. first-days TV (`watch_tv`, priority 30);
+  6. ambient side scan while idle.
+* **Wall-aware threats**: `/state.nearestZombies` carries `sameBuilding / sameRoom / visible` (bridge
+  `LosUtil.lineClear`). A zombie outside the character's building with no line of sight and not hunting the character
+  is *walled off*: it does not trigger the zombie reflex, Guarded Intent or the shelter walk, and the bridge's own walk
+  guard skips it (`walk_to` `ignoreWalledZombies`, default on). Bridges that do not send the flags are treated as
+  "unknown = threat".
+* **Guarded Intent** (`guard.ts`): every L2 order (`start_scavenge`, `start_neighborhood_scavenge`, `start_unload`,
+  `go_shelter`, `maintain_needs`, `read_book`) is checked against a fresh `/state`: curfew, zombie within clearance, no
+  safehouse, focus, radius, distance from home, another task running. A refusal comes back as data with the live scene
+  (`liveState`) and how stale the caller's view was (`staleBy`).
+* **Skills**
+  * `shelter_and_lock`: walk home, close every open exterior door/window, draw curtains, then close and lock the doors
+    from the inside (curtains are skipped as soon as a zombie is inside the clearance). Three passes in the order
+    **close → curtains → close+lock**; a curtain walk can push the character into the yard, so the re-entry check after
+    every opening matters, and locks come last. "At home but an opening is left" (escalate) and "still outside"
+    (failed) are different results; each pass gets its own attempt budget per opening.
+  * `scavenge_nearby`: containers within `scavengeRadius` (pinned base boxes, vehicles and appliances excluded),
+    zombie/curfew re-check before each box, takes loot (not clothing, not rubbish, not `ask_l2` wishes), stops at 75 %
+    carry weight, walks home and (default) runs `unload_to_base`.
+  * `scavenge_neighborhood`: one run visits up to `maxBuildings` (default 4) houses — nearest residential loaded house
+    within `scavengeRadius` that the ledger has not ruled out (`cleared`, `locked_all`, `skipped_danger` for 30 min);
+    zombie recon (≥ 2 inside, ≥ 3 around, ≥ 4 total → `skipped_danger`), entry only through an unlocked door or an
+    unlocked, unbarricaded, unsmashed window (`climb_window`; no glass is ever smashed), containers and floor piles
+    inside the footprint on the entry floor, 75 % load → home → unload → next house; a house searched to the end is
+    `cleared`, a partial one stays `unvisited`. The ledger is `data/explored-buildings.json`.
+  * `unload_to_base`: routes items by class through `storageMap` (pinned keys first, then type order), overflows into
+    the fallback box, skips full/locked/forbidden boxes, keeps equipped/favourite/bags on the character; leftovers
+    escalate to L2. The source may be a vehicle container (`vehicle:<id>:<part>`); a locked car ends the task as
+    `escalate` / `vehicle_locked`.
+  * `watch_tv`: `tvSchedule.enabled` and game day ≤ `untilDay`, inside 05:50–06:35, 11:50–12:35 or 17:50–18:35 with at
+    least 9 minutes left, nothing at priority ≥ 30 running and no zombie in the clearance: walk home if needed, pick the
+    nearest TV inside the safehouse, refuse an unpowered one (`no_power`), switch on, tune "Life and Living" at volume
+    0.15, wait for the slot to end, switch off. One viewing per slot and day.
+* **Side scan** (`opportunistic.ts`): runs over container listings the skills already fetched. `auto_grab` takes wished
+  items up to `maxCount` and 75 % load (only outside the safehouse, never while threatened); `ask_l2`, a full load and
+  treasure hits raise `[OPPORTUNITY]` / `[SPOT]` once per item.
+
+## L2 brain
+
+* System prompt: `src/prompt.ts` — role, runtime model, full autonomy while the owner is away (decide on the spot,
+  never wait for an answer, brief the owner in one or two plain-Chinese lines; only irreversible red lines are "save the
+  character first, notify after"), safety red lines (never smash glass), player-voice few-shot (silent in the public
+  chat by default). No clock, coordinates or policy values: pi's effective prompt is byte-identical across sessions and
+  days (tested; the daemon logs its sha256 at start).
+* Tools (coding tools disabled, `tools` allow-list = these): `get_world_snapshot`, `start_scavenge`,
+  `start_neighborhood_scavenge`, `start_unload`, `go_shelter`, `maintain_needs`, `read_book`, `say_chat` (human typing
+  delay), `play_emote`, `update_wishlist`, `update_strategy`, `safe_logout`, `push_alert`.
+* `update_strategy {reason, focus?, scavengeRadius?, wishlistAdd?, wishlistRemoveIds?, tvEnabled?, curfew?,
+  noSmashGlass?}`: edits the unlocked strategy items; any locked target refuses the whole call with
+  `{ok:false,error:"field_locked",fields:[…]}`, a bad value answers `invalid` with the issues, success stamps
+  `changeMeta` and writes one feed line.
+* Events: `[CHAT] [TASK_DONE] [TASK_ESCALATION] [OPPORTUNITY] [SPOT] [L0] [POLICY_UPDATE] [DIRECTIVE] [HEARTBEAT]`,
+  coalesced for 800 ms, merged into one user message (`[EVENTS stateSeq=N]`, policy updates last, heartbeats dropped
+  when anything real is waiting), fed to `session.prompt()` — single flight, no re-entry. While AI control is paused,
+  events wait.
+* **Safe-point generation change**: pi auto-compaction is off. Crossing `PZ_COMPACT_SOFT_RATIO` or `POST
+  /control/compact_when_safe` only sets a flag; `session.compact()` runs when the character is at home, idle (no task,
+  no walk/action), no zombie inside the clearance and AI control is active. A failed compaction keeps the flag and
+  retries after 30 s.
+
+## Control surface (`0.0.0.0:18899`, `Authorization: Bearer <PZ_CONTROL_TOKEN>`)
+
+| route | effect |
+|---|---|
+| `GET /`, `/app.js`, `/styles.css` | the console page (no token needed to load it; the page asks for the token itself) |
+| `GET /overlay`, `GET /standby` (+ `overlay.*`, `standby.*`, `live.*`) | stream pages for OBS browser sources; the files carry no secret, the data they read needs `?token=` (or the console's saved token) |
+| `POST /control/obs/scene` | `{"scene":"ai"\|"human"\|"standby"\|<configured name>}` manual scene change (200 / 400 unknown scene / 409 OBS off, not connected or refused for privacy / 502 OBS refused) |
+| `GET /control/status[?ack=1]` | character, L1 task/guard/ledger state, L2 context use / runs / decisions / compactions, unread alerts, policy, `view`, `radar`, `strategy`, `feed`, `neighborhood`, `broadcast`, `obs` |
+| `GET /control/events` | live event stream (`text/event-stream`), auth by header **or** `?token=` (this route only): `hello`, `status`, `policy`, `feed_snapshot`, then `status` every 2 s plus `policy` / `feed` / `alert` as they happen |
+| `POST /control/policy` | body = partial policy (or `{"replace":true,"policy":{…}}`); an owner edit: any item, locked or not; 200 `{version, changedKeys}`, 400 `{issues[]}` |
+| `POST /control/policy/lock` | `{"field":"scavengeRadius","locked":true}` or `{"locks":{…}}`; fields: `focus scavengeRadius wishlist curfew tvSchedule noSmashGlass` |
+| `POST /control/set_safehouse_here` | the building the character stands in becomes the safehouse (radius default 8, `buildingId` kept) and the storage type containing furniture within `radius+2` on that floor is pinned to the first storage route that takes it |
+| `GET /control/buildings[?radius=]` | houses around the safehouse merged with the explored-buildings ledger: `status` `unvisited \| cleared \| skipped_danger \| locked_all`, note, zombies inside/around, entrance counts |
+| `POST /control/directive` | `{"text": "..."}` → `[DIRECTIVE]` event and a `user` feed line |
+| `POST /control/compact_when_safe` | `{"reason"?}` → raises the flag only |
+| `POST /control/pause` / `resume` | pause aborts the running task, stops every action and L2 runs; the keyboard is free for the owner |
+| `POST /control/safe_logout` | `{"reason"?}` → the game's own exit path, waits for `MainScreenState` |
+| `POST /control/shutdown` | clean shutdown |
+
+### The console (`public/`, served at `GET /`)
+
+Zero-build single page (`index.html` + `app.js` ES module + `styles.css`), no token in the source: the token box stores
+it in `localStorage`, every request carries `Authorization: Bearer`, the live stream `?token=`, and a 401 fades back to
+the token box. Header: name, state pill (`代管中 / 已暂停（手动接管） / 已安全退服`), `游戏第 X 天 HH:MM`, named area, and
+the safehouse / pause-resume / safe-logout buttons. Desktop two columns (feed + radar | status + strategy); phones ≤ 740
+px reorder to status, feed, strategy, radar with a fixed bottom emergency bar; light/dark follow the system. Status
+card: health, satiety and hydration, load bar (amber only past the 75 % line), injuries, current action. Radar: inline
+SVG, north up, safehouse at the centre, dashed scavenge circle, zombies (hunters ringed), houses (to do / cleared).
+Strategy: every item applies on change, each with its own `未锁，助手可改 / 已锁，仅你可改` toggle and the assistant's
+own note when it changed the item. The page text contains none of the engine's internal names (tested).
+
+## Stream pages and OBS scene control
+
+Two zero-build pages for OBS browser sources on a 16:9 canvas, a shift report behind them and an OBS WebSocket v5
+client that cuts between three scenes. Everything is read from `GET /control/status` and the `status` events of
+`GET /control/events` (field `broadcast`), so the pages follow the game within a second of a state change.
+
+### `/overlay` (transparent, over the game picture)
+
+Two small cards, each in a gap of the game's own 16:9 HUD:
+
+* **Top right capsule** (above the mood icons): `AI 自主代管` / `本人接管中` pill + the whole character name, then
+  `游戏第 X 天 HH:MM`, a thin divider and the short area name. Fixed `25rem` box, `max-width: 36%` of the picture, bottom
+  edge at 8.5 % of the height; both states draw the identical box. An area name is not said twice (`客厅安全屋` plus room
+  `客厅` shows `客厅安全屋`).
+* **Bottom right card**: vitals in one line (`生命 饱食 水分 耐力 负重`, one colour; only a load of 85 % or more is amber
+  and marked `(接近上限)`), then the goal (`周边搜刮 80 米`) and the zombie sentence, the step strip of the running action
+  (idle says `暂时空闲，正在观察周边`), and the newest decision of this session with its real clock time.
+* **Owner took over** (`paused`): only the capsule (now `本人接管中`) and one thin line of the five vitals remain.
+* **No chat on the overlay** — the game's own chat box is the only one.
+* Zombie sentence from one set of numbers: `近距无威胁（已加载区 73 只）` / `室内 0 只，最近屋外 11 米（周边 73 只）` /
+  `室内 2 只，最近 5 米（周边 73 只）` / `最近僵尸 11 米（周边 73 只）`. Walled-off zombies do not count as near.
+* `html { font-size: clamp(12px, 1.15vw, 15px) }`, everything else in `rem`, so a 1440p or 4K browser source does not
+  inflate the cards. Without `?preview=1` the page is fully transparent; `?preview=1` adds a dim backdrop and dashed
+  outlines of the game's own HUD zones to check the clearance by eye.
+* When the standby screen should be up, the overlay hides everything.
+* The 24 h model spend sits in the capsule's second line, printed with `PZ_CURRENCY_SYMBOL` and `PZ_CURRENCY_RATE`.
+
+### `/standby` (opaque 16:9 report)
+
+One big title — `已安全退服，暂停挂机` after a safe logout, `休息中，等待上线` otherwise (menu, loading, bridge gone), or the
+death countdown to the next generation — next to the character name, `现实 HH:MM` and `游戏第 X 天 HH:MM`. Cards:
+`本班次存活`, `搜空民宅`, `入库物资`, `基地食物储备` (`够吃 X 天`) and the 24 h model spend (input/output/cache read/cache
+write). Left: `本班次重点物资`, one row per item with a class tag and `名称 ×数量`. Right: `退服前行动摘要 (现实时间，最新
+在前)`, three to five lines, newest first, the first being why the character left. Below, the four evolution blocks of the
+cross-generation ledger: `历代纪录（跑通打法）`, `本代死因与瓶颈`, `条件调整`, `下一代的课题`.
+
+### Shift report (`src/shift.ts`)
+
+A shift starts when the character becomes playable and ends at the safe logout (or a drop longer than 3 minutes); a
+shorter dropout continues the same shift.
+
+* alive time: real time between start and end (frozen at the logout), plus game days elapsed;
+* houses emptied: ledger entries that became `cleared` after the shift began;
+* stored items: every item that left the pack or a car into a base box (`unload_to_base`; base box → base box is not new
+  stock). Treasure/wishlist hits are the highlight. Identical items stack (`×N`); the card and the list read one number;
+* base food: while the character stands in the safehouse the boxes within `radius + 4` are read; edible food is summed in
+  calories (a full hunger bar counts as 2000 kcal) and divided by 2000 kcal a day — an estimate, shown as `够吃 X 天`;
+* last decision: the newest feed line tagged `decision`;
+* leaving: `engine.safeLogout(reason)` records why (`desperate`, owner, assistant) in plain words.
+
+The report is kept in memory; a restart starts empty.
+
+### OBS scene control (`src/obs-controller.ts`)
+
+Bun's own `WebSocket` plus `node:crypto`, no packages. Protocol: subprotocol `obswebsocket.json`; Hello → Identify
+(`rpcVersion 1`, scene events subscribed; with a password `authentication = b64(sha256(b64(sha256(password + salt)) +
+challenge))`) → Identified → `GetCurrentProgramScene` → `SetCurrentProgramScene`; `CurrentProgramSceneChanged` keeps the
+known scene right when somebody clicks in OBS. Connection loss: exponential backoff (1 s doubling to 30 s), the wanted
+scene applied as soon as OBS is identified again. A refused request (scene missing) is not repeated for 5 s. OBS off,
+unconfigured, a wrong password, a bad URL: one log line, never an exception into the tick, never a wait.
+
+**Hard privacy rule** (`sceneKindFor`): a game scene (`paused ? OBS_SCENE_HUMAN : OBS_SCENE_AI`) is chosen only when the
+last health answer arrived (`bridgeReachable`), `inGame === true`, `gameState === "IngameState"` and no safe logout is
+under way; anything else is `OBS_SCENE_STANDBY`. The engine reports changes at once, so the cut happens before the menu
+can appear; a 2 s timer re-evaluates as a backstop. The same scene is never requested twice in a row, and a hand switch
+to a game scene while the rule says standby is undone. `POST /control/obs/scene` refuses a game scene while the rule
+says standby (`409 privacy_blocked`).
+
+### Using it
+
+1. In OBS 28+ enable Tools → WebSocket Server Settings (port 4455, password optional). Put
+   `OBS_WS_URL=ws://127.0.0.1:4455` (and `OBS_WS_PASSWORD`) into `runtime/.env`; restart the daemon.
+   `GET /control/status` → `obs.connected: true`.
+2. `scripts\generate-obs-scene.ps1` writes `runtime/data/obs-scene-collection.json` (git-ignored, holds the token in the
+   browser source addresses): scenes `PZ-AI-Live`, `PZ-Human-Live` (game capture + `/overlay`) and `PZ-Standby`
+   (`/standby`). Import it with Scene Collection → Import and re-pick the Project Zomboid window in `PZ-Game` once. Use
+   `-BaseUrl http://<runtime host>:18899` when OBS runs on another machine.
+3. Or add browser sources by hand: `http://<host>:18899/overlay?token=<PZ_CONTROL_TOKEN>` over the game capture and
+   `http://<host>:18899/standby?token=…` full screen in the standby scene, size 1920×1080.
+4. Test the cut without playing: `POST /control/obs/scene` with `{"scene":"standby"}`.
+
+## Known limits
+
+* TV: the character is walked next to the set but not placed in front of it; whether the viewing grants its in-game
+  benefit when the set is not "facing" the character (`IsoTelevision.isFacing`) is unverified.
+* `scavenge_neighborhood` stays on the floor it entered; upper floors, basements and `IsoThumpable` windows are not
+  handled. A house with more than 16 exterior openings lists only the first 16.
+* The bridge exposes no appliance state: the "no microwave / stove off" rule is enforced as a destination ban and in the
+  prompt, not as a burner watcher.
+* One character at a time, one local client. Multiplayer is supported by the bridge but the generation cycle (death →
+  new world) only runs in single player.
+* `/control/events` holds its clients in memory: a browser source that reconnects a lot is fine, a page left open for
+  weeks is not tested.

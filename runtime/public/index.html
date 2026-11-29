@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>替身队友控制台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="gate" class="gate" hidden>
+    <form id="gate-form" class="gate-box" autocomplete="off">
+      <h1>替身队友</h1>
+      <p>请输入访问令牌</p>
+      <input id="token-input" type="password" placeholder="访问令牌" autocomplete="current-password" required>
+      <button class="primary" type="submit">进入</button>
+      <p id="gate-error" class="error" role="alert"></p>
+    </form>
+  </div>
+
+  <div id="app" class="app" hidden>
+    <header class="topbar">
+      <div class="who">
+        <span id="char-name" class="name">角色</span>
+        <span id="run-pill" class="pill">连接中</span>
+      </div>
+      <div class="when">
+        <span id="clock" class="clock">未在游戏对局中</span>
+        <span id="region" class="region">未知</span>
+      </div>
+      <span class="spacer"></span>
+      <div class="actions">
+        <button id="btn-safehouse" type="button">把当前位置设为安全屋</button>
+        <button id="btn-pause" type="button">暂停代管</button>
+        <button id="btn-logout" type="button" class="danger">安全退服</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <div class="col col-left">
+        <section id="card-feed" class="card feed-card">
+          <div class="card-head">
+            <h2>行动与插话</h2>
+            <div class="segmented" id="feed-filter" role="group" aria-label="筛选">
+              <button type="button" data-filter="all" aria-pressed="true">全部</button>
+              <button type="button" data-filter="actions" aria-pressed="false">行动记录</button>
+              <button type="button" data-filter="pub" aria-pressed="false">游戏公屏</button>
+            </div>
+          </div>
+          <div id="feed-list" class="feed-list" aria-live="polite"></div>
+          <div class="quick" id="quick">
+            <button type="button" data-say="立刻回安全屋，锁好门窗">立刻回安全屋</button>
+            <button type="button" data-say="把门口车上的货卸进基地仓库，车上的工具包别动">卸下门口车上的货</button>
+            <button type="button" data-say="盘点一下基地里的食物和水，结果记在行动记录里">盘点基地食物</button>
+            <button type="button" data-say="回屋休息，有书就读书">回屋休息读书</button>
+          </div>
+          <form id="say-form" class="say" autocomplete="off">
+            <input id="say-input" type="text" placeholder="随时插话改计划或追问" maxlength="400">
+            <button class="primary" type="submit">发送</button>
+          </form>
+        </section>
+
+        <section id="card-radar" class="card">
+          <div class="card-head">
+            <h2>周边雷达</h2>
+            <span id="threat" class="threat-readout">最近威胁 无</span>
+          </div>
+          <div class="radar-wrap">
+            <svg id="radar" viewBox="0 0 360 360" role="img" aria-label="周边雷达"></svg>
+            <div class="legend" id="legend"></div>
+          </div>
+        </section>
+      </div>
+
+      <div class="col col-right">
+        <section id="card-status" class="card">
+          <div class="card-head"><h2>角色状态</h2></div>
+          <div class="stat-grid">
+            <div class="stat">
+              <span class="label">生命</span>
+              <div class="bar" id="bar-health"><i style="width:0%"></i></div>
+              <span class="value" id="val-health">-</span>
+            </div>
+            <div class="stat">
+              <span class="label">饱食</span>
+              <div class="bar" id="bar-satiety"><i style="width:0%"></i></div>
+              <span class="value" id="val-satiety">-</span>
+            </div>
+            <div class="stat">
+              <span class="label">水分</span>
+              <div class="bar" id="bar-hydration"><i style="width:0%"></i></div>
+              <span class="value" id="val-hydration">-</span>
+            </div>
+            <div class="stat has-mark" id="stat-weight">
+              <span class="label">负重</span>
+              <div class="bar" id="bar-weight"><i style="width:0%"></i><b class="mark" style="left:75%"></b><b class="mark-label" id="mark-label" style="left:75%" hidden>回巢线</b></div>
+              <span class="value" id="val-weight">-</span>
+            </div>
+          </div>
+          <div class="facts">
+            <div class="row"><span class="label">伤情</span><div id="injuries" class="muted">无</div></div>
+            <div class="row"><span class="label">当前动作</span><div id="action">空闲</div></div>
+          </div>
+        </section>
+
+        <section id="card-strategy" class="card">
+          <div class="card-head"><h2>当前策略</h2></div>
+          <div class="strategy" id="strategy">
+
+            <div class="s-item" data-field="focus">
+              <div class="s-head">
+                <div><div class="s-title">当前重心</div></div>
+                <button type="button" class="lock-toggle" data-lock="focus">未锁，助手可改</button>
+              </div>
+              <div class="s-body">
+                <div class="segmented" id="focus-seg" role="group" aria-label="当前重心">
+                  <button type="button" data-focus="scavenge" aria-pressed="false">出门搜刮</button>
+                  <button type="button" data-focus="organize" aria-pressed="false">基地整理</button>
+                  <button type="button" data-focus="rest" aria-pressed="false">在家休息</button>
+                </div>
+              </div>
+              <div class="s-note" data-note="focus" hidden></div>
+            </div>
+
+            <div class="s-item" data-field="scavengeRadius">
+              <div class="s-head">
+                <div>
+                  <div class="s-title">搜刮半径</div>
+                  <div class="s-sub" id="radius-sub">以安全屋为圆心 - 格</div>
+                </div>
+                <button type="button" class="lock-toggle" data-lock="scavengeRadius">未锁，助手可改</button>
+              </div>
+              <div class="s-body">
+                <input type="range" id="radius-range" min="10" max="200" step="5" value="80" aria-label="搜刮半径">
+                <label><input type="number" id="radius-number" min="5" max="500" step="5" value="80"> 格</label>
+              </div>
+              <div class="s-note" data-note="scavengeRadius" hidden></div>
+            </div>
+
+            <div class="s-item" data-field="wishlist">
+              <div class="s-head">
+                <div><div class="s-title">心愿单</div></div>
+                <button type="button" class="lock-toggle" data-lock="wishlist">未锁，助手可改</button>
+              </div>
+              <div class="s-body">
+                <ul class="wish-list" id="wish-list"></ul>
+                <form class="wish-add" id="wish-form" autocomplete="off">
+                  <input type="text" id="wish-text" placeholder="想要的东西，例如 绷带" maxlength="60">
+                  <input type="number" id="wish-count" min="1" max="99" value="3" aria-label="数量">
+                  <button type="submit">添加</button>
+                </form>
+              </div>
+              <div class="s-note" data-note="wishlist" hidden></div>
+            </div>
+
+            <div class="s-item" data-field="curfew">
+              <div class="s-head">
+                <div><div class="s-title">宵禁</div></div>
+                <button type="button" class="lock-toggle" data-lock="curfew">已锁，仅你可改</button>
+              </div>
+              <div class="s-body">
+                <label><input type="checkbox" id="curfew-on"> 启用</label>
+                <label>从 <select id="curfew-start"></select> 点</label>
+                <label>到 <select id="curfew-end"></select> 点</label>
+                <span class="s-sub">回屋锁门</span>
+              </div>
+              <div class="s-note" data-note="curfew" hidden></div>
+            </div>
+
+            <div class="s-item" data-field="tvSchedule">
+              <div class="s-head">
+                <div><div class="s-title" id="tv-title">游戏第 1–9 天，按播出时间看《生活与居住》</div></div>
+                <button type="button" class="lock-toggle" data-lock="tvSchedule">未锁，助手可改</button>
+              </div>
+              <div class="s-body">
+                <label><input type="checkbox" id="tv-on"> 启用</label>
+              </div>
+              <div class="s-note" data-note="tvSchedule" hidden></div>
+            </div>
+
+            <div class="s-item" data-field="noSmashGlass">
+              <div class="s-head">
+                <div><div class="s-title">遇锁门窗禁止砸玻璃</div></div>
+                <button type="button" class="lock-toggle" data-lock="noSmashGlass">已锁，仅你可改</button>
+              </div>
+              <div class="s-body">
+                <label><input type="checkbox" id="glass-on"> 启用</label>
+              </div>
+              <div class="s-note" data-note="noSmashGlass" hidden></div>
+            </div>
+
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <nav class="emergency-bar" aria-label="应急操作">
+      <button id="btn-pause-m" type="button">暂停代管</button>
+      <button id="btn-logout-m" type="button" class="danger">安全退服</button>
+    </nav>
+  </div>
+
+  <div id="toast" class="toast" role="status"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

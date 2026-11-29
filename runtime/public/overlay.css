@@ -1,0 +1,369 @@
+/* /overlay: transparent, laid over a 16:9 game picture in an OBS browser source.
+   Two small cards only, both in the gaps of the game's own HUD (at 1920x1080 exactly the approved v2 prototype):
+   - top right: a 290 px capsule (name, generation, game time and region) below the top edge, clear of the bag bar
+     and of the mood icons (y 85-360);
+   - bottom right: the card (24 h model spend, vitals, goal and threat, step arrows, decision), x 1120..1880, 40 px off
+     the bottom, clear of the 1/2/3 belt bar and of the version number in the corner.
+   The game's own chat box (bottom left) is not drawn again.
+   Below 1920 px everything scales with the frame (rem follows the width); above it the type stops at 15 px, so a 1440p or
+   4K browser source does not blow the cards up.
+   Open it with ?preview=1 to see it on a dim backdrop with the game's HUD zones outlined. */
+html {
+  font-size: clamp(7px, 0.78125vw, 15px);
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+body {
+  font-size: 1rem;
+}
+
+body.preview {
+  background:
+    linear-gradient(180deg, rgba(120, 150, 170, 0.5) 0%, rgba(70, 90, 80, 0.62) 55%, rgba(35, 45, 35, 0.8) 100%),
+    repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.05) 0 2px, transparent 2px 64px);
+}
+
+#overlay-root {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* ---- the game's HUD zones, preview only ---- */
+.guides {
+  display: none;
+}
+
+body.preview .guides {
+  display: block;
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+.guide {
+  position: absolute;
+  border: 1px dashed rgba(255, 255, 255, 0.45);
+  border-radius: 0.3rem;
+  background: rgba(255, 255, 255, 0.07);
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 0.7rem;
+  line-height: 1.2;
+  padding: 0.15rem 0.3rem;
+  overflow: hidden;
+}
+
+.guide::after {
+  content: attr(data-label);
+}
+
+.g-left { left: 0.5%; top: 22%; width: 3.6%; height: 40%; }
+.g-top { left: 33%; top: 0.8%; width: 34%; height: 6.5%; }
+.g-moodle { left: 96%; top: 7.9%; width: 3.4%; height: 25.4%; }
+.g-chat { left: 5.2%; top: 63%; width: 27%; height: 29%; }
+.g-belt { left: 33%; top: 91.5%; width: 25%; height: 7%; }
+.g-version { left: 87%; top: 96.8%; width: 12%; height: 3%; }
+
+/* ---- top right: the capsule. Same box in both states; only its text and colour change ---- */
+/* 200 px in from the right edge at 1920 (x 1430..1720): the game draws its own speed strip (`|| > >> >>>`) at
+   x 1750..1910, y 6..40 in single player, and the mood icons start at y 85. Left of it the top bar (x 634..1287) is
+   untouched, so the capsule never covers a single pixel of the vanilla HUD in either mode. */
+.topbar {
+  position: absolute;
+  top: 0.5333rem;
+  right: 10.4167%;
+  width: 19.3333rem;
+  display: grid;
+  gap: 0.1333rem;
+  padding: 0.4rem 0.8rem 0.4rem;
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  border-radius: 0.6667rem;
+}
+
+.topbar .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.0533rem 0.5rem; /* wrapped (a long name) the capsule still ends above the mood icons */
+  min-width: 0;
+}
+
+/* the whole name, never cut */
+.topbar .name {
+  min-width: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.topbar .capsule {
+  flex: none;
+  padding: 0.0667rem 0.6rem;
+  border-radius: 999px;
+  background: var(--ai);
+  color: var(--ai-ink);
+  font-size: 0.9rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+body[data-who="human"] .topbar .capsule {
+  background: var(--warn);
+  color: var(--warn-ink);
+}
+
+.topbar .meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.1rem 1em;
+  font-size: 0.9rem;
+  color: var(--ink-dim);
+}
+
+.topbar .clock {
+  white-space: nowrap;
+}
+
+.topbar .region {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+body[data-mode="hidden"] .topbar {
+  display: none;
+}
+
+/* ---- bottom right: the cards ---- */
+.panel {
+  position: absolute;
+  display: none;
+  right: 2.0833%;
+  bottom: 3.7037%;
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  border-radius: 0.6667rem;
+  overflow: hidden;
+}
+
+body[data-mode="ai"] .panel.ai {
+  display: block;
+  width: 50.6667rem;
+}
+
+body[data-mode="human"] .panel.human {
+  display: flex;
+  align-items: center;
+  padding: 0.3333rem 0.8rem;
+  border-radius: 0.6rem;
+}
+
+/* the 24 h spend: yuan on the left, the four token figures on the right, a 3 px share bar under it */
+.cost {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+  padding: 0.3333rem 0.8rem;
+  background: rgba(90, 174, 255, 0.13);
+  border-bottom: 1px solid var(--edge);
+  white-space: nowrap;
+}
+
+.cost[hidden] {
+  display: none;
+}
+
+.cost .money {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4667rem;
+}
+
+.cost .money small {
+  font-size: 0.8rem;
+  color: var(--ink-dim);
+}
+
+.cost .money b {
+  font-size: 1.25rem;
+  color: var(--ink);
+  font-weight: 800;
+}
+
+.cost .tok {
+  display: flex;
+  gap: 0.7333rem;
+  font-size: 0.88rem;
+  color: var(--ink-dim);
+}
+
+.cost .tok b {
+  margin-left: 0.2rem;
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.cost .tok .cr b {
+  color: var(--cache);
+}
+
+.cbar {
+  display: flex;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.cbar[hidden] {
+  display: none;
+}
+
+.cbar i {
+  display: block;
+  height: 100%;
+}
+
+.cbar .c-in { background: #9aa7a1; }
+.cbar .c-out { background: #ffb347; }
+.cbar .c-cr { background: var(--cache); }
+
+.body {
+  display: grid;
+  gap: 0.2667rem;
+  padding: 0.4rem 0.8rem 0.4667rem;
+}
+
+/* vitals: one line, one colour; only a critical value changes colour and says so */
+.vitals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.1333rem 0.9333rem;
+  font-size: 0.95rem;
+  white-space: nowrap;
+}
+
+.vital span {
+  margin-right: 0.3333rem;
+  color: var(--ink-dim);
+}
+
+.vital b {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.vital em {
+  margin-left: 0.2rem;
+  font-style: normal;
+  font-size: 0.8rem;
+}
+
+.vital.warn b,
+.vital.warn em {
+  color: var(--warn);
+}
+
+/* goal on the left, threat on the right */
+.facts {
+  display: flex;
+  justify-content: space-between;
+  gap: 1.0667rem;
+  font-size: 0.95rem;
+  line-height: 1.3;
+}
+
+.facts .goal {
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.facts .threat {
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
+.facts .threat.alert {
+  color: var(--warn);
+  font-weight: 700;
+}
+
+/* the step arrows: done / current / to do */
+.steps {
+  display: flex;
+  align-items: center;
+  gap: 0.2667rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.85rem;
+}
+
+.steps li {
+  padding: 0 0.5333rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--edge);
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
+.steps li.arr {
+  border: 0;
+  padding: 0 0.0667rem;
+}
+
+.steps li.done {
+  background: rgba(79, 209, 165, 0.18);
+  color: var(--ink);
+}
+
+.steps li.current {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+
+.steps li.steps-idle {
+  border: 0;
+  padding-left: 0;
+}
+
+/* the newest reason or this life's question, at most two lines */
+.decision {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.3;
+}
+
+.decision.muted {
+  color: var(--ink-dim);
+}
+
+/* this life's question, when it has not decided anything yet: one line, tail cut, so the card never grows */
+.decision.subject {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.decision .chip {
+  margin-right: 0.4rem;
+  padding: 0 0.4rem;
+  border-radius: 0.3333rem;
+  background: rgba(255, 255, 255, 0.16);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
