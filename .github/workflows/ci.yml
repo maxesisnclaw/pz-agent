@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  runtime:
+    name: Runtime typecheck & tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: runtime
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bunx tsc --noEmit
+
+      - name: Test
+        run: bun test
+
+  bridge:
+    name: Bridge compile (Java 21)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Project Zomboid B42 server jar
+        id: pz-jar-cache
+        uses: actions/cache@v4
+        with:
+          path: .pz-deps/projectzomboid.jar
+          key: pz-b42-dedicated-jar-v1
+
+      - name: Fetch projectzomboid.jar via anonymous steamcmd
+        if: steps.pz-jar-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lib32gcc-s1 lib32stdc++6 curl tar
+          mkdir -p /tmp/steamcmd /tmp/pz-server .pz-deps
+          curl -fsSL https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz | tar -xz -C /tmp/steamcmd
+          /tmp/steamcmd/steamcmd.sh \
+            +force_install_dir /tmp/pz-server \
+            +login anonymous \
+            +app_update 380870 -beta unstable validate \
+            +quit
+          cp /tmp/pz-server/java/projectzomboid.jar .pz-deps/projectzomboid.jar
+          rm -rf /tmp/pz-server /tmp/steamcmd
+
+      - name: Compile bridge jar
+        run: |
+          set -euo pipefail
+          mkdir -p bridge/build/classes
+          find bridge/src -name '*.java' | sort > bridge/build/sources.txt
+          javac --release 21 -encoding UTF-8 -Xlint:all -Werror \
+            -cp .pz-deps/projectzomboid.jar \
+            -d bridge/build/classes \
+            @bridge/build/sources.txt
+          cat > bridge/build/MANIFEST.MF << 'EOF'
+          Premain-Class: pzagent.Agent
+          Can-Redefine-Classes: false
+          Can-Retransform-Classes: false
+          EOF
+          jar cfm bridge/build/pz-agent-bridge.jar bridge/build/MANIFEST.MF -C bridge/build/classes .
+          ls -lh bridge/build/pz-agent-bridge.jar
+
+      - name: Upload bridge jar artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pz-agent-bridge
+          path: bridge/build/pz-agent-bridge.jar
+          if-no-files-found: error

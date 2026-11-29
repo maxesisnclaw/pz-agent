@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.5.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build bridge & publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Verify runtime before release
+        working-directory: runtime
+        run: |
+          bun install --frozen-lockfile
+          bunx tsc --noEmit
+          bun test
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Project Zomboid B42 server jar
+        id: pz-jar-cache
+        uses: actions/cache@v4
+        with:
+          path: .pz-deps/projectzomboid.jar
+          key: pz-b42-dedicated-jar-v1
+
+      - name: Fetch projectzomboid.jar via anonymous steamcmd
+        if: steps.pz-jar-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lib32gcc-s1 lib32stdc++6 curl tar
+          mkdir -p /tmp/steamcmd /tmp/pz-server .pz-deps
+          curl -fsSL https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz | tar -xz -C /tmp/steamcmd
+          /tmp/steamcmd/steamcmd.sh \
+            +force_install_dir /tmp/pz-server \
+            +login anonymous \
+            +app_update 380870 -beta unstable validate \
+            +quit
+          cp /tmp/pz-server/java/projectzomboid.jar .pz-deps/projectzomboid.jar
+          rm -rf /tmp/pz-server /tmp/steamcmd
+
+      - name: Compile bridge jar
+        run: |
+          set -euo pipefail
+          mkdir -p bridge/build/classes dist
+          find bridge/src -name '*.java' | sort > bridge/build/sources.txt
+          javac --release 21 -encoding UTF-8 -Xlint:all -Werror \
+            -cp .pz-deps/projectzomboid.jar \
+            -d bridge/build/classes \
+            @bridge/build/sources.txt
+          cat > bridge/build/MANIFEST.MF << 'EOF'
+          Premain-Class: pzagent.Agent
+          Can-Redefine-Classes: false
+          Can-Retransform-Classes: false
+          EOF
+          jar cfm dist/pz-agent-bridge.jar bridge/build/MANIFEST.MF -C bridge/build/classes .
+          (cd dist && sha256sum pz-agent-bridge.jar > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/pz-agent-bridge.jar dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG_NAME" dist/pz-agent-bridge.jar dist/SHA256SUMS.txt \
+              --title "$TAG_NAME" \
+              --generate-notes
+          fi
