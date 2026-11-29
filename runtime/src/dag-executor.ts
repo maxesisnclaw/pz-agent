@@ -758,8 +758,10 @@ export class DagExecutor {
       return walked.ok;
     }
     const buildings = (await this.bridge.buildings(30).catch(() => null))?.buildings ?? [];
-    const wall = buildings.filter((building) => building.distance > 2.5).sort((a, b) => a.distance - b.distance)[0];
-    if (!wall) return false;
+    // the nearest wall decides: standing at it already is the point (soak r3 walked back and forth between two houses when the
+    // nearest one was skipped for being too close)
+    const wall = buildings.sort((a, b) => a.distance - b.distance)[0];
+    if (!wall || wall.distance <= 2.5) return false;
     const toCenter = Math.hypot(wall.centerX - state.x, wall.centerY - state.y) || 1;
     const step = Math.min(wall.distance - 1.5, 6);
     this.log("plan_dmn_action", { action: "cautious_drift", toWall: Math.round(wall.distance) });

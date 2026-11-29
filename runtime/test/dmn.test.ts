@@ -158,6 +158,17 @@ describe("dmn: what the body does when the plan ends well", () => {
     expect(walk.x).toBeGreaterThan(HOME.x + 2);
   });
 
+  test("cautious_drift outdoors already at a wall: it stays there, it does not walk on to a farther house and back", async () => {
+    const { bridge, exec } = rig();
+    bridge.player.isOutside = true;
+    const house = (centerX: number) => ({ buildingId: 1, defId: 1, residential: true, loaded: true, playerInside: false, roomTypes: {}, minX: centerX - 4, maxX: centerX + 4, minY: HOME.y - 4, maxY: HOME.y + 4, centerX, centerY: HOME.y, distance: 0, distanceToCenter: 0, zombiesInside: 0, zombiesAround6: 0 }) as unknown as BuildingEntry;
+    bridge.buildingList = [house(HOME.x + 6), house(HOME.x - 30)];
+    exec.load(quick("cautious_drift"));
+    await until(() => inDmn(exec, "戒备移动"), 2_000, "the drift to start");
+    const walks = bridge.called("walkTo").length;
+    await sleep(250);
+    expect(bridge.called("walkTo")).toHaveLength(walks);
+  });
   test("sit_rest sits down; stand_still does nothing at all", async () => {
     const sit = rig();
     sit.exec.load(quick("sit_rest"));
