@@ -24,6 +24,7 @@ import type {
   EquipWeaponReply,
   NewSingleplayerReply,
   NewSingleplayerRequest,
+  RipClothingReply,
   SleepReply,
   UiDismissReply,
   UiWindowsReply,
@@ -139,6 +140,9 @@ export class BridgeClient implements BridgeApi {
   }
   bandage() {
     return this.request<QueuedReply>("POST", "/action/bandage", {});
+  }
+  ripClothing(args: { itemId?: number } = {}) {
+    return this.request<RipClothingReply>("POST", "/action/rip_clothing", args);
   }
   sitRest(sit: boolean) {
     return this.request<QueuedReply>("POST", "/action/sit_rest", { sit });

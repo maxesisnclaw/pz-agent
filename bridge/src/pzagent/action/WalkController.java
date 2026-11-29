@@ -9,6 +9,8 @@ import pzagent.world.Squares;
 import pzagent.world.Zombies;
 import se.krka.kahlua.vm.KahluaTable;
 import zombie.characters.IsoPlayer;
+import zombie.iso.IsoGridSquare;
+import zombie.iso.IsoWorld;
 
 import java.util.Map;
 
@@ -201,7 +203,7 @@ public final class WalkController {
     }
 
     private Map<String, Object> snapshotOf(IsoPlayer player, Move move, String status, String reason) {
-        return Json.obj(
+        Map<String, Object> snapshot = Json.obj(
                 "status", status,
                 "reason", reason,
                 "moveId", move.id,
@@ -213,5 +215,26 @@ public final class WalkController {
                 "elapsedMs", System.currentTimeMillis() - move.startedMs,
                 "distanceRemaining", Round.two(remaining(player, move)),
                 "closestZombieSeen", Double.isInfinite(move.closestZombie) ? null : Round.two(move.closestZombie));
+        if (ABORTED_STUCK.equals(status) || FAILED.equals(status)) {
+            snapshot.put("diagnosis", diagnose(player, move));
+        }
+        return snapshot;
+    }
+
+    /**
+     * Why a walk ended short or stuck, from facts the game states: the pack beyond what the body can carry slows the
+     * walk to a crawl, a target tile that is itself furniture/a wall can only be approached, and a walk that never left the
+     * start tile has an obstacle (closed door, fence, furniture corner) right in front of it.
+     */
+    private static Map<String, Object> diagnose(IsoPlayer player, Move move) {
+        double max = player.getMaxWeight();
+        double ratio = max > 0 ? player.getInventoryWeight() / max : 0;
+        IsoGridSquare target = IsoWorld.instance.currentCell.getGridSquare((int) Math.floor(move.x), (int) Math.floor(move.y), (int) Math.floor(move.z));
+        return Json.obj(
+                "weightRatio", Round.two(ratio),
+                "overweight", ratio > 1.0,
+                "targetTileLoaded", target != null,
+                "targetTileFree", target != null && target.isFree(false),
+                "playerTile", Json.obj("x", (int) Math.floor(player.getX()), "y", (int) Math.floor(player.getY())));
     }
 }

@@ -35,6 +35,10 @@ export interface RuntimeConfig {
   thinkingLevel: "off" | "minimal" | "low" | "medium" | "high";
   /** Fraction of the context window after which a compaction is *requested* (it still waits for a safe point). */
   compactSoftRatio: number;
+  /** Absolute context size (tokens) at which a background compaction starts; the trigger is `min(window * ratio, this)`. 0 = ratio only. */
+  compactSoftTokens: number;
+  /** Recent turns a compaction keeps verbatim. */
+  compactKeepRecentTurns: number;
   /** Tokens of recent conversation kept verbatim by a compaction. */
   compactKeepRecentTokens: number;
   heartbeatMs: number;
@@ -88,6 +92,8 @@ export function loadConfig(envOverrides: Record<string, string | undefined> = {}
     dataDir: read("PZ_DATA_DIR") ? resolve(read("PZ_DATA_DIR")!) : join(RUNTIME_ROOT, "data"),
     thinkingLevel: (read("PZ_THINKING_LEVEL") as RuntimeConfig["thinkingLevel"] | undefined) ?? "low",
     compactSoftRatio: numberOr(read("PZ_COMPACT_SOFT_RATIO"), 0.6),
+    compactSoftTokens: numberOr(read("PZ_COMPACT_SOFT_TOKENS"), 240_000),
+    compactKeepRecentTurns: Math.max(1, Math.round(numberOr(read("PZ_COMPACT_KEEP_RECENT_TURNS"), 4))),
     compactKeepRecentTokens: numberOr(read("PZ_COMPACT_KEEP_RECENT_TOKENS"), 4000),
     heartbeatMs: numberOr(read("PZ_HEARTBEAT_MS"), 10 * 60_000),
     tickMs: numberOr(read("PZ_TICK_MS"), 350),

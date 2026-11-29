@@ -313,7 +313,7 @@ describe("plan executor: why a step was refused", () => {
     await until(() => wakes.length > 0, 2_000, "the thinking layer to be woken");
     const note = wakes[0]!.note;
     expect(note).toContain("遇到“被挡住”");
-    expect(note).toContain("身上没有能用的绷带");
+    expect(note).toContain("身上没有能撕的棉质衣物或床单");
     expect(note).not.toContain("missing_supplies");
   });
 

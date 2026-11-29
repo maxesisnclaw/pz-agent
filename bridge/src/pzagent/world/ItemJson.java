@@ -1,5 +1,6 @@
 package pzagent.world;
 
+import pzagent.action.RipClothingAction;
 import pzagent.json.Json;
 import zombie.entity.components.fluids.FluidContainer;
 import zombie.inventory.InventoryItem;
@@ -35,6 +36,10 @@ public final class ItemJson {
         putIfPresent(json, "bag", bag(item));
         putIfPresent(json, "weapon", weapon(item));
         putIfPresent(json, "clothing", clothing(item));
+        String rip = RipClothingAction.recipeNameFor(item);
+        if (rip != null) {
+            json.put("rippable", rip);
+        }
         return json;
     }
 

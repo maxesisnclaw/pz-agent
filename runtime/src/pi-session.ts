@@ -4,6 +4,7 @@ import type { BrainSession, SessionNote, TokenUsage } from "./l2-brain";
 import { createLlmModel } from "./l2-model";
 import type { LlmConfig } from "./llm";
 import { RUNTIME_ROOT } from "./config";
+import { runBackgroundCompaction } from "./compaction-bg";
 import { GAME_TOOL_NAMES } from "./l2-tools";
 import { SYSTEM_PROMPT } from "./prompt";
 
@@ -65,6 +66,9 @@ export async function createPiBrainSession(options: PiSessionOptions): Promise<B
     async compact(instructions) {
       const result = await session.compact(instructions);
       return { tokensBefore: result.tokensBefore, summaryChars: result.summary.length };
+    },
+    async beginBackgroundCompaction(request) {
+      return runBackgroundCompaction(session, options.keepRecentTokens, request);
     },
     contextUsage() {
       const usage = session.getContextUsage();

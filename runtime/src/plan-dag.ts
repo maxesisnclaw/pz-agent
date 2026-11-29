@@ -67,6 +67,7 @@ export type DagAction =
   | { type: "store_loot"; containerKey?: string }
   | { type: "equip_weapon"; itemId?: number }
   | { type: "wear_clothing"; itemId?: number }
+  | { type: "rip_clothing"; itemId?: number }
   | { type: "maintain_needs"; eat?: boolean; drink?: boolean; bandage?: boolean }
   | { type: "sleep"; bedKey?: string }
   | { type: "watch_tv"; tvKey?: string }
@@ -84,6 +85,7 @@ export const DAG_ACTION_TYPES: readonly DagActionType[] = [
   "store_loot",
   "equip_weapon",
   "wear_clothing",
+  "rip_clothing",
   "maintain_needs",
   "sleep",
   "watch_tv",
@@ -246,6 +248,8 @@ export function actionLabel(action: DagAction): string {
       return "拿武器";
     case "wear_clothing":
       return "穿上衣物";
+    case "rip_clothing":
+      return "撕布条";
     case "maintain_needs":
       return action.bandage && !action.eat && !action.drink ? "包扎伤口" : action.eat ? "吃点东西" : action.drink ? "喝点水" : "处理吃喝伤势";
     case "sleep":
@@ -392,6 +396,12 @@ export function parseAction(raw: unknown, step: number): ActionParse {
     }
     case "wear_clothing": {
       const action: DagAction = { type: "wear_clothing" };
+      const itemId = num("itemId");
+      if (itemId !== null) action.itemId = Math.round(itemId);
+      return { action, issues, notes };
+    }
+    case "rip_clothing": {
+      const action: DagAction = { type: "rip_clothing" };
       const itemId = num("itemId");
       if (itemId !== null) action.itemId = Math.round(itemId);
       return { action, issues, notes };
@@ -582,7 +592,7 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
       const problem = keyIssue("容器", action.containerKey, known.containers ?? []);
       if (problem) issues.push(`第 ${step} 步：${problem}`);
     }
-    const itemId = action.type === "equip_weapon" || action.type === "wear_clothing" ? action.itemId : action.type === "loot_nearby" ? action.take?.[0] : undefined;
+    const itemId = action.type === "equip_weapon" || action.type === "wear_clothing" || action.type === "rip_clothing" ? action.itemId : action.type === "loot_nearby" ? action.take?.[0] : undefined;
     if (itemId !== undefined && known.items && known.items.length > 0) {
       const problem = keyIssue("物品", String(itemId), known.items);
       if (problem) issues.push(`第 ${step} 步：${problem}`);

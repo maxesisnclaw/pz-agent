@@ -23,10 +23,34 @@ export interface TokenUsage {
 export interface BrainSession {
   prompt(text: string): Promise<void>;
   compact(instructions: string): Promise<{ tokensBefore?: number; summaryChars?: number }>;
+  /**
+   * Summarise the old part of the conversation while the session keeps running, warm the provider's cache for the shortened
+   * context, and hand back a job whose `commit()` swaps the context in one synchronous step. `null` = not possible here
+   * (nothing worth cutting, or a session without the hooks): the brain then falls back to `compact()` at a safe point.
+   */
+  beginBackgroundCompaction?(request: BackgroundCompactionRequest): Promise<BackgroundCompaction | null>;
   contextUsage(): { tokens: number | null; contextWindow: number } | undefined;
   subscribe(listener: (event: SessionNote) => void): () => void;
   readonly systemPrompt: string;
   dispose(): void;
+}
+
+export interface BackgroundCompactionRequest {
+  instructions: string;
+  /** The newest this-many turns stay verbatim; everything before them is summarised. */
+  keepRecentTurns: number;
+  signal: AbortSignal;
+}
+
+export interface BackgroundCompaction {
+  tokensBefore: number;
+  summaryChars: number;
+  /** The provider was asked to prefill the shortened prefix (`max_tokens: 1`) before the swap. */
+  prewarmed: boolean;
+  prewarmCacheRead?: number;
+  keptTurnsRequested: number;
+  /** Replace the session's context; only between runs. Entries written while the summary was being made stay in. */
+  commit(): { entriesAddedDuringSummary: number; messagesAfter?: number };
 }
 
 export type SessionNote =
@@ -38,17 +62,38 @@ export interface BrainOptions {
   /** Wait this long after the first event so a burst becomes one run. */
   coalesceMs: number;
   heartbeatMs: number;
-  /** Share of the context window at which a compaction is requested (it still waits for a safe point). */
+  /** Share of the context window at which a compaction is requested (a background one starts at once). */
   compactSoftRatio: number;
+  /**
+   * Context size in tokens at which a compaction starts, whatever the window: the trigger is
+   * `min(contextWindow * compactSoftRatio, compactSoftTokens)`. 0 = only the ratio.
+   */
+  compactSoftTokens: number;
+  /** Recent turns a compaction keeps verbatim. */
+  compactKeepRecentTurns: number;
   safePointCheckMs: number;
   /** Wait this long before trying a failed compaction again. */
   compactRetryMs: number;
 }
 
-export const DEFAULT_BRAIN_OPTIONS: BrainOptions = { coalesceMs: 800, heartbeatMs: 10 * 60_000, compactSoftRatio: 0.6, safePointCheckMs: 1_000, compactRetryMs: 30_000 };
+export const DEFAULT_BRAIN_OPTIONS: BrainOptions = {
+  coalesceMs: 800,
+  heartbeatMs: 10 * 60_000,
+  compactSoftRatio: 0.6,
+  compactSoftTokens: 240_000,
+  compactKeepRecentTurns: 4,
+  safePointCheckMs: 1_000,
+  compactRetryMs: 30_000,
+};
+
+/** The context size at which a compaction starts: the smaller of the window's share and the absolute soft limit. */
+export function compactThreshold(contextWindow: number, options: Pick<BrainOptions, "compactSoftRatio" | "compactSoftTokens">): number {
+  const byRatio = contextWindow * options.compactSoftRatio;
+  return options.compactSoftTokens > 0 ? Math.min(byRatio, options.compactSoftTokens) : byRatio;
+}
 
 export const COMPACT_INSTRUCTIONS =
-  "这是游戏替身队友的对话历史。摘要里保留：主人下过的未完成指示、队友的习惯和请求、已发生的重要事件（物资变化、遇险、退服）、当前正在做的事。丢弃：已经完成的工具往返细节和重复的快照数据。";
+  "这是一个《僵尸毁灭工程》单人生存存档里 AI 玩家替身的对话历史（每轮是一次[现场]picture 加一张 submit_plan 计划）。摘要里保留：安全屋和已知的重要地点（坐标、搜空/锁死/有危险的房子）、物资存放位置与库存、已经学到的打法与教训（哪样做受伤、哪样做安全）、当前的目标和还没做完的事、主人下过的指示、角色的伤病和装备状况。丢弃：已经完成的单步细节、重复的现场快照、被拒绝重交的计划。";
 
 /**
  * True when the text is nothing but a JSON object/array (`{"cause": ...}`): an answer meant for a parser, never a line
@@ -110,6 +155,14 @@ export interface CompactionRecord {
   ms: number;
   tokensBefore?: number;
   error?: string;
+  /** `background`: summarised while the game ran, swapped between two runs. `safe_point`: the stop-the-world fallback. */
+  mode?: "background" | "safe_point";
+  /** Background only: how long the summary took to make (the game kept running meanwhile). */
+  summaryMs?: number;
+  prewarmed?: boolean;
+  prewarmCacheRead?: number;
+  /** Background only: entries written while the summary was being made, all still in the context after the swap. */
+  addedDuringSummary?: number;
 }
 
 /** The small surface the control server needs; the daemon swaps the brain behind it on every generation. */
@@ -154,6 +207,9 @@ export class L2Brain {
   private lastError: string | null = null;
   private lastRunAt: string | null = null;
   private idleWaiters: Array<() => void> = [];
+  /** The one background compaction: running (summary being made) or ready (waiting for the next run boundary). */
+  private background: { controller: AbortController; startedAt: number; reason: string; ready: BackgroundCompaction | null; summaryMs: number } | null = null;
+  private backgroundRetryAfter = 0;
 
   constructor(
     private readonly deps: {
@@ -200,6 +256,8 @@ export class L2Brain {
 
   async stop(): Promise<void> {
     this.disposed = true;
+    this.background?.controller.abort();
+    this.background = null;
     this.unsubscribeQueue?.();
     this.unsubscribeSession?.();
     if (this.coalesceTimer) clearTimeout(this.coalesceTimer);
@@ -245,12 +303,16 @@ export class L2Brain {
     try {
       while (!this.disposed && this.deps.events.size > 0) {
         if (this.deps.engine.isPaused) break; // the owner is playing; events wait (heartbeats are stale by then)
+        // a run boundary: a finished background summary is swapped in here, before the next wake-up is built on the old context
+        this.commitBackground();
         const batch = mergeEvents(this.deps.events.drain());
         if (!batch) break;
         await this.runBatch(batch);
+        this.checkCompactionTrigger();
       }
     } finally {
       this.busy = false;
+      this.commitBackground();
       this.afterRun();
       this.releaseIdleWaiters();
     }
@@ -343,8 +405,88 @@ export class L2Brain {
   }
 
   private afterRun(): void {
+    this.checkCompactionTrigger();
+  }
+
+  /**
+   * Past the soft threshold a compaction starts at once and in the background (no waiting for the character to be home:
+   * the game never stops for it). A session that cannot do that falls back to the old flag-and-wait-for-a-safe-point path.
+   */
+  private checkCompactionTrigger(): void {
+    if (this.disposed) return;
     const usage = this.deps.session.contextUsage();
-    if (usage?.tokens != null && usage.tokens / usage.contextWindow >= this.options.compactSoftRatio) this.requestCompactWhenSafe(`context at ${Math.round((usage.tokens / usage.contextWindow) * 100)}%`);
+    if (usage?.tokens == null || usage.contextWindow <= 0) return;
+    const threshold = compactThreshold(usage.contextWindow, this.options);
+    if (usage.tokens < threshold) return;
+    const reason = `context ${usage.tokens} tokens (limit ${Math.round(threshold)})`;
+    if (this.deps.session.beginBackgroundCompaction) this.startBackgroundCompaction(reason);
+    else this.requestCompactWhenSafe(`context at ${Math.round((usage.tokens / usage.contextWindow) * 100)}%`);
+  }
+
+  /** At most one at a time; a failed or nothing-to-cut attempt waits `compactRetryMs` before the next one. */
+  private startBackgroundCompaction(reason: string): void {
+    const begin = this.deps.session.beginBackgroundCompaction;
+    if (!begin || this.background || this.disposed || Date.now() < this.backgroundRetryAfter) return;
+    const job = { controller: new AbortController(), startedAt: Date.now(), reason, ready: null as BackgroundCompaction | null, summaryMs: 0 };
+    this.background = job;
+    this.log("compact_background_started", { reason });
+    void begin
+      .call(this.deps.session, { instructions: COMPACT_INSTRUCTIONS, keepRecentTurns: this.options.compactKeepRecentTurns, signal: job.controller.signal })
+      .then((ready) => {
+        // superseded (the brain stopped, a newer job replaced this one): the summary is stale, drop it
+        if (this.background !== job || this.disposed || job.controller.signal.aborted) return;
+        job.summaryMs = Date.now() - job.startedAt;
+        if (!ready) {
+          this.background = null;
+          this.backgroundRetryAfter = Date.now() + this.options.compactRetryMs;
+          this.log("compact_background_skipped", { reason });
+          return;
+        }
+        job.ready = ready;
+        this.log("compact_background_ready", { summaryMs: job.summaryMs, tokensBefore: ready.tokensBefore, summaryChars: ready.summaryChars, prewarmed: ready.prewarmed, prewarmCacheRead: ready.prewarmCacheRead ?? null });
+        this.commitWhenIdle();
+      })
+      .catch((caught: Error) => {
+        if (this.background !== job) return;
+        this.background = null;
+        this.backgroundRetryAfter = Date.now() + this.options.compactRetryMs;
+        this.lastError = caught.message;
+        this.compactions.push({ at: new Date().toISOString(), reason, ok: false, ms: Date.now() - job.startedAt, error: caught.message, mode: "background" });
+        this.log("compact_background_failed", { reason, error: caught.message });
+      });
+  }
+
+  /** The summary is ready while the brain is between runs: swap at once. Otherwise the next run boundary does it. */
+  private commitWhenIdle(): void {
+    if (this.busy || this.disposed) return;
+    this.commitBackground();
+    this.releaseIdleWaiters();
+    if (this.deps.events.size > 0) this.wake();
+  }
+
+  /** Atomically replace the context with `[summary] + kept turns + every turn written meanwhile`. Only between runs. */
+  private commitBackground(): void {
+    const job = this.background;
+    if (!job?.ready || this.disposed) return;
+    const ready = job.ready;
+    this.background = null;
+    const record: CompactionRecord = { at: new Date().toISOString(), reason: job.reason, ok: false, ms: 0, mode: "background", tokensBefore: ready.tokensBefore, summaryMs: job.summaryMs, prewarmed: ready.prewarmed, prewarmCacheRead: ready.prewarmCacheRead };
+    const started = Date.now();
+    try {
+      const swapped = ready.commit();
+      record.ok = true;
+      record.addedDuringSummary = swapped.entriesAddedDuringSummary;
+      this.backgroundRetryAfter = Date.now() + this.options.compactRetryMs; // the context is short now: no second one right behind it
+      this.decisions.push({ at: record.at, kind: "compact", text: `compacted in the background (${job.reason}); ${swapped.entriesAddedDuringSummary} entries written meanwhile kept` });
+    } catch (caught) {
+      record.error = (caught as Error).message;
+      this.lastError = record.error;
+      this.backgroundRetryAfter = Date.now() + this.options.compactRetryMs;
+    } finally {
+      record.ms = Date.now() - started;
+      this.compactions.push(record);
+      this.log("compaction", { ...record });
+    }
   }
 
   private scheduleSafePointCheck(): void {
@@ -364,8 +506,11 @@ export class L2Brain {
       return;
     }
     this.busy = true;
+    // the stop-the-world compaction replaces the whole context: a summary still being made for the old one is stale now
+    this.background?.controller.abort();
+    this.background = null;
     const started = Date.now();
-    const record: CompactionRecord = { at: new Date().toISOString(), reason: flag.reason, ok: false, ms: 0 };
+    const record: CompactionRecord = { at: new Date().toISOString(), reason: flag.reason, ok: false, ms: 0, mode: "safe_point" };
     try {
       const result = await this.deps.session.compact(COMPACT_INSTRUCTIONS);
       record.ok = true;
@@ -431,6 +576,7 @@ export class L2Brain {
       pendingEvents: this.deps.events.size,
       contextUsage: usage ? { tokens: usage.tokens, contextWindow: usage.contextWindow, percent: usage.tokens == null ? null : Math.round((usage.tokens / usage.contextWindow) * 10_000) / 100 } : null,
       needRestCompact: this.needRestCompact,
+      backgroundCompaction: this.background ? { state: this.background.ready ? "ready" : "summarising", reason: this.background.reason, sinceMs: Date.now() - this.background.startedAt } : null,
       compactions: this.compactions.slice(-5),
       lastRunAt: this.lastRunAt,
       lastError: this.lastError,

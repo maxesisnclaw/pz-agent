@@ -11,6 +11,7 @@ import { DagExecutor, type PlanWake } from "./dag-executor";
 import { AbortedError, CooldownLedger, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import { describeOpportunity, describeSpot, OpportunisticScanner } from "./opportunistic";
 import { compilePlan, EVENT_LABELS, type CompiledPlan, type PlanView, type WhileThinkingAction } from "./plan-dag";
+import { plainWords } from "./plain";
 import { activeCurfew, type CurfewWindow, type Policy, type PolicyStore } from "./policy";
 import { safehouseFromState, scanStorage } from "./safehouse";
 import { ShiftTracker } from "./shift";
@@ -363,6 +364,9 @@ export class L1Engine {
     }
     this.dag.load(compiled.plan);
     this.feed.push("assistant", `按图做事：${compiled.plan.title}`, { tag: "task" });
+    // the model's run ends at submit_plan (no closing sentence any more): its one-line reason is the decision the
+    // overlay and the owner's feed show
+    if (compiled.plan.reason) this.feed.push("assistant", plainWords(compiled.plan.reason), { tag: "decision" });
     this.log("plan_accepted", { title: compiled.plan.title, nodes: compiled.plan.nodes.length });
     return { ok: true, plan: this.dag.planView!, notes: compiled.notes };
   }

@@ -113,7 +113,8 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     const where = state.isOutside ? "室外" : state.roomName ? `室内（${state.roomName}）` : "室内";
     const home = inSafehouse(state, options.safehouse ?? null) ? "，自家安全屋" : "";
     lines.push(`现场：第 ${gameDayOf(state)} 天 ${String(Math.floor(state.timeOfDay)).padStart(2, "0")}:${String(Math.round((state.timeOfDay % 1) * 60)).padStart(2, "0")}，${where}${home}，坐标 ${round(state.x)},${round(state.y)}，楼层 ${state.z}`);
-    const weight = `${round(state.inventoryWeight, 1)}/${round(state.maxWeight, 1)} 公斤（${percent(weightRatio(state))}）`;
+    const heavy = weightRatio(state) >= 0.85 ? (weightRatio(state) > 1 ? "，已超载：走得极慢还容易卡住，先放下东西" : "，接近上限：别再往身上拿，先放进箱子") : "";
+    const weight = `${round(state.inventoryWeight, 1)}/${round(state.maxWeight, 1)} 公斤（${percent(weightRatio(state))}${heavy}）`;
     const flags = [state.running ? "在跑" : null, state.sneaking ? "蹲着" : null, state.sitting ? "坐着" : null, state.isAsleep ? "睡着" : null].filter(Boolean);
     lines.push(`体征：生命 ${percent(state.health)}／体况 ${state.bodyHealth}／饱食 ${percent(1 - state.hunger)}／水分 ${percent(1 - state.thirst)}／耐力 ${percent(state.endurance)}／疲劳 ${percent(state.fatigue)}／负重 ${weight}${flags.length ? `／${flags.join("、")}` : ""}`);
     const bleeding = bleedingParts(state);
@@ -141,8 +142,22 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     // to say which carried things can actually be applied (found live 2026-11-29: seven bandage plans in a row, each
     // with cloth or a towel, every one refused with missing_supplies).
     const bandages = items.filter((item) => isUsableBandage(item));
+    // 撕布料候选: carried, not-worn cotton garments and sheets the game turns into Ripped Sheets (a clean dressing)
+    const rippable = items.filter((item) => item.rippable !== undefined && !item.equipped && !item.favorite);
+    const ripText = rippable.length > 0 ? `撕布料候选：${rippable.slice(0, 4).map((item) => `${item.name}（编号 ${item.id}${item.rippable === "RipSheets" ? "，床单一撕约 10 条" : ""}）`).join("、")}` : null;
     if (bandages.length > 0) lines.push(`敷料：随身 ${bandages.map((item) => `${item.name}（编号 ${item.id}）`).join("、")}`);
-    else if (bleeding.length > 0 || wounds.length > 0) lines.push("敷料：随身没有；布、毛巾、窗帘、衣服都不是敷料，撕布条这里做不到，只能去翻柜子找绷带或布条");
+    else if (bleeding.length > 0 || wounds.length > 0) {
+      lines.push(
+        rippable.length > 0
+          ? "敷料：随身没有绷带；身上有能撕的布，直接 maintain_needs{bandage:true}（流血缺敷料时会先自己撕布再包），或先交一步 rip_clothing 撕碎布条再包扎"
+          : "敷料：随身没有绷带，也没有能撕的布；穿在身上的衣服撕不了（要先脱），去柜子里翻绷带、布条、床单或备用衣物",
+      );
+    }
+    if (ripText) lines.push(ripText);
+    const bitten = (state.injuries ?? []).filter((injury) => injury.bitten);
+    if (bitten.length > 0) {
+      lines.push(`致命：${bitten.map((injury) => injury.part).join("、")} 被咬了（这个难度下被咬必死）。别坐在屋里干等：拿武器出门，打怪、探图、搜刮，拼到最后一口气，把地图和打法经验留给下一代`);
+    }
 
     lines.push(`僵尸：附近 ${zombies.length} 只（已加载区共 ${state.zombieCount} 只）`);
     for (const zombie of reachable.slice(0, 4)) {

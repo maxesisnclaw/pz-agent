@@ -241,6 +241,7 @@ player's floor, `timeoutMs` 1000‒120000, `arrivalRadius` 0.2‒3.0 (0.5.1, see
 | `idle` | nothing happened yet / stopped by request / no active character |
 
 Reply and `/state.activeMove`: `{status, reason, moveId, target{x,y,z}, minZombieClearance, arrivalRadius, run, ignoreWalledZombies, elapsedMs, distanceRemaining, closestZombieSeen}`.
+A walk that ends `aborted_stuck` or `failed` also carries `diagnosis{weightRatio, overweight, targetTileLoaded, targetTileFree, playerTile}` (0.5.2): the pack against the body's limit, whether the target tile exists/is free of furniture, and where the character stands. The 2026-11-29 soak showed `aborted_stuck` and "ended 3-10 tiles short" mostly against a closed-in route (a target in a sealed room, furniture, a fence corner) rather than a defect in the supervisor; the diagnosis lets the runtime say which.
 `run:true` sets `IsoPlayer.setRunning(true)` every tick; whether the engine honours it for pathing was not verified.
 
 **`arrivalRadius` (0.5.1)** — the 1.6-tile default is a container/door tolerance, not a fighting distance: `Base.BareHands`
@@ -271,7 +272,31 @@ Errors: `409 not_a_fluid_container`, `409 unsafe_drink` (`empty|tainted|poisonou
 Treats every unbandaged wound (scratch, cut, deep wound, bite, burn, bleeding; bleeding first) with carried clean
 bandages (`isCanBandage()` and not `*Dirty*`, strongest first): `ISApplyBandage:new(player, player, bandage, bodyPart, true)`.
 `untreatedForLackOfBandages` lists wounds that did not get a bandage. Errors: `409 no_wounds`,
-`409 missing_supplies` — tearing clothes into rags is a B42 crafting recipe and is **not** automated.
+`409 missing_supplies` — there is nothing to dress with; tear cloth into rags first with `POST /action/rip_clothing` (0.5.2).
+
+### `POST /action/rip_clothing` (0.5.2)
+`{"itemId":123}` — optional. Tears a **carried, not-worn** cotton garment or sheet into `Base.RippedSheets` (a clean rag:
+`CanBandage`, `BandagePower 2`, which `/action/bandage` then uses). No `itemId` = the carried candidate least worth keeping
+(a sheet first, then a spare garment for a body slot that is already filled, then the one with the most covered parts; favourites
+are never picked on their own). Reply `{accepted, itemId, itemName, recipe, expectedOutput{fullType, count, ...}, queued[]}`.
+
+How the game does it (B42.22.2, read from the game's own scripts/Lua/bytecode, nothing patched): there is no "rip" timed action any
+more, it is the craft recipe `RipClothing` (`media/scripts/generated/recipes/recipes.txt`: `timedAction = RipClothing`, `time = 40`,
+input `tags[base:ripclothingcotton]` with flags `AllowDestroyedItem;IsNotWorn`, output `Base.RippedSheets`, `OnCreate =
+RecipeCodeOnCreate.ripClothing`) and its sibling `RipSheets` (`tags[base:sheet]` → ten `Base.RippedSheets`). The inventory context
+menu starts a recipe through `ISInventoryPaneContextMenu.OnNewCraft(item, recipe, playerNum, all, eatPercentage)`: a `HandcraftLogic`
+is built, `setRecipeFromContextClick(recipe, item)` fixes the input, items in a bag are pulled into the main inventory, and
+`ISEntityUI.HandcraftStart` queues an `ISHandcraftAction` (duration `recipe.time * 5`). The bridge asks the same
+`HandcraftLogic.canPerformCurrentRecipe()` first and then calls that exact Lua function; it confirms an `ISHandcraftAction` actually
+entered the queue (`accepted`). `RecipeCodeOnCreate.ripClothing` decides the count (covered body parts, holes, patches, the
+Tailoring level, a random bonus) and how much comes out dirty (`RippedSheetsDirty`, which a bandage will not use) from the
+garment's dirtiness and blood — so `expectedOutput.count` is `null` for a garment and the facts that decide it are reported
+instead (`coveredParts`, `holes`, `patches`, `dirtiness`). Observe the result in `/inventory`.
+
+Denim and leather (`RipDenimClothing`, needs scissors or a knife, yields `DenimStrips`/`LeatherStrips`) are not offered.
+`/inventory` items carry `rippable: "RipClothing" | "RipSheets"` when they qualify. Errors: `404 item_not_found`,
+`409 not_rippable` (worn, or neither cotton clothing nor a sheet), `409 no_rippable_cloth` (nothing carried qualifies),
+`409 cannot_rip` (the game's own check says no right now), `500 recipe_missing`.
 
 ### `POST /action/sit_rest`
 `{"sit":true}` / `{"sit":false}` — same calls as the vanilla key binding: `reportEvent("EventSitOnGround")` /

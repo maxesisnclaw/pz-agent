@@ -76,7 +76,9 @@ Copy `runtime/.env.example` to `runtime/.env`. Only three keys are required.
 | `PZ_CONTROL_TOKEN` | – (required) | Bearer token of the control surface |
 | `PZ_DATA_DIR` | `runtime/data` | `policy.json`, the generation ledger, `logs/runtime.jsonl`, pi session state |
 | `PZ_THINKING_LEVEL` | `low` | pi thinking level of the L2 session |
-| `PZ_COMPACT_SOFT_RATIO` | `0.6` | context share at which a compaction is *requested* |
+| `PZ_COMPACT_SOFT_RATIO` | `0.6` | context share at which a compaction starts (the model's real `PZ_LLM_CONTEXT_WINDOW` is never shrunk) |
+| `PZ_COMPACT_SOFT_TOKENS` | `240000` | absolute context size at which a compaction starts: the trigger is `min(window * ratio, this)`; `0` = ratio only |
+| `PZ_COMPACT_KEEP_RECENT_TURNS` | `4` | newest turns a compaction keeps verbatim (the token floor below may keep more) |
 | `PZ_COMPACT_KEEP_RECENT_TOKENS` | `4000` | recent conversation kept verbatim by a compaction |
 | `PZ_HEARTBEAT_MS` | `600000` | idle heartbeat event |
 | `PZ_TICK_MS` | `350` | L0/L1 tick |
@@ -197,10 +199,31 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
   coalesced for 800 ms, merged into one user message (`[EVENTS stateSeq=N]`, policy updates last, heartbeats dropped
   when anything real is waiting), fed to `session.prompt()` — single flight, no re-entry. While AI control is paused,
   events wait.
-* **Safe-point generation change**: pi auto-compaction is off. Crossing `PZ_COMPACT_SOFT_RATIO` or `POST
-  /control/compact_when_safe` only sets a flag; `session.compact()` runs when the character is at home, idle (no task,
-  no walk/action), no zombie inside the clearance and AI control is active. A failed compaction keeps the flag and
-  retries after 30 s.
+* **Background compaction** (pi auto-compaction is off). Past `min(window * PZ_COMPACT_SOFT_RATIO, PZ_COMPACT_SOFT_TOKENS)` the brain does
+  not stop and does not wait for the character to get home: (1) the cut is locked at once (the newest `PZ_COMPACT_KEEP_RECENT_TURNS`
+  turns stay verbatim; pi's `prepareCompaction` decides the exact entry), and the old part is handed to pi's own summary generator in
+  the background — **at most one job at a time**, dropped if the brain stops or a stop-the-world compaction replaces the context;
+  (2) while it is written the brain keeps answering on the old context and the old prefix cache, new turns append as usual; (3) when the
+  summary exists, one request with the context the next run will start from (system prompt + tools, the summary, the kept turns and
+  everything written meanwhile) is sent with `max_tokens: 1` and thrown away, so the provider has prefilled/cached the new prefix before
+  the swap; (4) at the next run boundary (never mid-run) `sessionManager.appendCompaction(...)` + pi's finalized-context refresh replace
+  the context in one synchronous step. The compaction entry sits at the end of the branch and points at the cut, which is exactly pi's
+  projection `[summary] + everything from the cut on`: turns written during the summary are kept, never lost. `GET /control/status`
+  shows `l2.backgroundCompaction` while it runs and `l2.compactions[]` with `mode: "background"`, `summaryMs`, `prewarmed`,
+  `addedDuringSummary`. A session that cannot do it (a pi without the hooks, nothing worth cutting) falls back to the older
+  **safe-point** path: `POST /control/compact_when_safe` or the same threshold only raises a flag, and `session.compact()` runs when the
+  character is at home, idle, no zombie inside the clearance and AI control is active; a failed attempt retries after 30 s.
+* **One model call per run.** `submit_plan` returns `terminate: true` when the plan was accepted, so pi ends the run after the tool batch
+  instead of feeding the result back for a closing sentence (measured live 2026-11-29: every run was `llmCalls=2`, doubling latency and
+  cache reads). A refused plan keeps the run going so the model can fix it. The plan's one-line `reason` is the feed's decision line.
+* **Plan steps added in 0.5.2.** `rip_clothing{itemId?}` tears a carried, not-worn cotton garment or sheet into `Base.RippedSheets`
+  (bridge `POST /action/rip_clothing`); `maintain_needs{bandage}` with nothing to dress with does it by itself and then bandages, so a
+  character without bandages no longer bleeds out beside a wardrobe. `fight_nearest` waits for a zombie that is already coming (facing it,
+  at most ~1.8 s) instead of walking into its reach, shoves first when the zombie is closer than a weapon arc (< 0.8), stomps a knocked-down
+  one at once (walk to 0.45, no pause), equips a weapon only while nothing is within 2.5 tiles (and verifies `/state.equippedWeapon`), and
+  ends with `zombie_2plus` when a second standing zombie comes within 2.2 tiles so the plan's own branch (a kite) takes over.
+  `loot_nearby` stops at 85 % of the carry limit and never takes an item that would exceed the limit. A walk that ended `aborted_stuck` is
+  retried twice before the thinking layer is told (not when the pack is over the limit), and the note carries the bridge's `diagnosis`.
 
 ## Control surface (`0.0.0.0:18899`, `Authorization: Bearer <PZ_CONTROL_TOKEN>`)
 

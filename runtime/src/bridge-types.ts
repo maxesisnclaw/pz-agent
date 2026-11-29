@@ -13,6 +13,8 @@ export interface ActiveMove {
   elapsedMs?: number;
   distanceRemaining?: number;
   closestZombieSeen?: number;
+  /** Why a walk ended stuck or short (bridge 0.5.2): the pack against the body's limit, and whether the target tile itself is free. */
+  diagnosis?: { weightRatio?: number; overweight?: boolean; targetTileLoaded?: boolean; targetTileFree?: boolean; playerTile?: { x: number; y: number } };
   ignoreWalledZombies?: boolean;
 }
 
@@ -209,6 +211,16 @@ export interface GameItem {
   weapon?: { maxDamage?: number; minDamage?: number; maxRange?: number; condition?: number; conditionMax?: number; twoHanded?: boolean; ranged?: boolean };
   /** A piece of clothing (bridge 0.5.1): the body slot `wear_item` puts it in. */
   clothing?: { bodyLocation?: string | null };
+  /** The craft recipe that tears this carried, not-worn item into rags (`RipClothing` / `RipSheets`), bridge 0.5.2. */
+  rippable?: "RipClothing" | "RipSheets";
+}
+
+/** `POST /action/rip_clothing` (bridge 0.5.2): what the game was asked to tear, and what should come out. */
+export interface RipClothingReply extends QueuedReply {
+  itemId: number;
+  itemName: string;
+  recipe: "RipClothing" | "RipSheets" | string;
+  expectedOutput: { fullType: string; count: number | null; note?: string; coveredParts?: number; holes?: number; patches?: number; dirtiness?: number };
 }
 
 /** The backpack in the game's own back slot (bridge 0.4.0 `/state.backBag`). */
@@ -607,6 +619,8 @@ export interface BridgeApi {
   eat(args?: { itemId?: number; percent?: number }): Promise<QueuedReply>;
   drink(args?: { itemId?: number; percent?: number }): Promise<QueuedReply>;
   bandage(): Promise<QueuedReply>;
+  /** Tears a carried, not-worn garment or sheet into `Base.RippedSheets` (`/action/rip_clothing`, bridge 0.5.2); no `itemId` = the least useful one. */
+  ripClothing(args?: { itemId?: number }): Promise<RipClothingReply>;
   sitRest(sit: boolean): Promise<QueuedReply>;
   transferItem(args: { itemId: number; from: string; to: string }): Promise<QueuedReply>;
   doorToggle(args: DoorToggleArgs): Promise<QueuedReply>;

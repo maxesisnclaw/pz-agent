@@ -56,7 +56,8 @@ const ACTION_GRAMMAR = [
   "store_loot{containerKey?} 把身上不用的东西放进箱子；",
   "equip_weapon{itemId?} 拿武器（不填=身上最好的近战）；",
   "wear_clothing{itemId?} 穿衣物或背包（不填=身上第一件能穿的）；",
-  "maintain_needs{eat?,drink?,bandage?} 吃喝包扎，不填=按体征判断；",
+  "rip_clothing{itemId?} 把身上没穿着的棉质衣物/床单撕成碎布条（Ripped Sheets，能直接当绷带用；不填=自动挑最不要紧的那件；穿在身上的撕不了）；",
+  "maintain_needs{eat?,drink?,bandage?} 吃喝包扎，不填=按体征判断；流血而身上没绷带时它会自己先撕一件多余的布料再包。",
   "sleep{bedKey?} 上床睡觉；watch_tv{tvKey?} 开电视；wait{seconds?,sit?} 原地等，sit=坐下。",
 ].join("\n");
 
@@ -86,7 +87,7 @@ export const SUBMIT_PLAN_PARAMETERS = Type.Object({
         {
           type: Type.String({
             description:
-              "动作类型：move_to / flee / door / climb_window / fight_nearest / loot_nearby / store_loot / equip_weapon / wear_clothing / maintain_needs / sleep / watch_tv / wait",
+              "动作类型：move_to / flee / door / climb_window / fight_nearest / loot_nearby / store_loot / equip_weapon / wear_clothing / rip_clothing / maintain_needs / sleep / watch_tv / wait",
           }),
           x: Type.Optional(numberish),
           y: Type.Optional(numberish),
@@ -152,7 +153,12 @@ export function createGameTools(deps: ToolDeps): ToolDefinition[] {
       description: SUBMIT_PLAN_DESCRIPTION,
       parameters: SUBMIT_PLAN_PARAMETERS,
       async execute(_id, params) {
-        return text(await engine.submitPlan(params));
+        const result = await engine.submitPlan(params);
+        // An accepted plan is the whole answer of this run: the body is already walking it. Letting pi feed the tool
+        // result back for a closing model call only buys one sentence of chatter, doubles the run's latency and cache
+        // reads (measured live 2026-11-29: llmCalls=2 on every run). `terminate` ends the run after this batch; a
+        // refused plan keeps the run going so the model can fix it.
+        return { ...text(result), terminate: result.ok === true };
       },
     }),
     defineTool({

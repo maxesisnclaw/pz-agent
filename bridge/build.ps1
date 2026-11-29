@@ -9,7 +9,7 @@ $sources = (Get-ChildItem (Join-Path $BridgeRoot 'src') -Recurse -Filter *.java)
 $sourceList = Join-Path $BridgeRoot 'build\sources.txt'
 $sources | Set-Content -Encoding ascii $sourceList
 # cmd keeps javac's stderr out of PowerShell's error stream; the English locale avoids mojibake on a GBK console.
-cmd /c "`"$JdkBin\javac.exe`" -J-Duser.language=en --release 21 -encoding UTF-8 -Xlint:all -cp `"$GameJar`" -d `"$classes`" @`"$sourceList`" 2>&1"
+cmd /c "`"$JdkBin\javac.exe`" -J-Duser.language=en --release 21 -encoding UTF-8 -Xlint:all -Werror -cp `"$GameJar`" -d `"$classes`" @`"$sourceList`" 2>&1"
 if ($LASTEXITCODE) { throw 'javac failed' }
 
 $manifest = Join-Path $BridgeRoot 'build\MANIFEST.MF'

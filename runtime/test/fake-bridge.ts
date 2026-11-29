@@ -25,6 +25,7 @@ import type {
   PlayerState,
   QueuedAction,
   QueuedReply,
+  RipClothingReply,
   SleepReply,
   TvEntry,
   TvRequest,
@@ -99,6 +100,9 @@ export class FakeBridge implements BridgeApi {
   uiDismissMissing = false;
   /** number = the climb never shows in currentActions and lands this many ms after the request. */
   invisibleClimbMs: number | null = null;
+  /** The next this-many walks end `aborted_stuck` at once (a doorway animation, a hit-stun), with the diagnosis below. */
+  stuckWalks = 0;
+  walkDiagnosis: ActiveMove["diagnosis"] | null = null;
   private pending: Array<{ action: QueuedAction; apply: () => void; due: number }> = [];
   private moveCounter = 0;
   /** Zombies whose distance follows from their tile (set by {@link setZombies}), recomputed when the character moves. */
@@ -364,6 +368,12 @@ export class FakeBridge implements BridgeApi {
     if (this.moveTimer) clearTimeout(this.moveTimer);
     const moveId = ++this.moveCounter;
     const closest = Math.min(Infinity, ...this.player.nearestZombies.map((zombie) => zombie.distance));
+    if (this.stuckWalks > 0) {
+      this.stuckWalks -= 1;
+      this.move = { status: "aborted_stuck", moveId, target, reason: "moved less than 0.15 tiles in 2500ms", ...(this.walkDiagnosis ? { diagnosis: this.walkDiagnosis } : {}) };
+      this.bump();
+      return { ok: true, ...this.move };
+    }
     if (this.player.nearestZombies.some((zombie) => zombie.floor === this.player.z && zombie.distance < clearance)) {
       this.move = { status: "aborted_zombie", moveId, target, minZombieClearance: clearance, closestZombieSeen: closest, reason: "zombie within clearance" };
       this.bump();
@@ -371,8 +381,14 @@ export class FakeBridge implements BridgeApi {
     }
     this.move = { status: "moving", moveId, target, minZombieClearance: clearance, distanceRemaining: Math.hypot(target.x - this.player.x, target.y - this.player.y) };
     this.moveTimer = setTimeout(() => {
-      this.player.x = target.x;
-      this.player.y = target.y;
+      // a walk asked to stop short (`arrivalRadius`, bridge 0.5.1) ends that far from the target on the line it came along
+      const dx = target.x - this.player.x;
+      const dy = target.y - this.player.y;
+      const gap = Math.hypot(dx, dy);
+      const stopShort = request.arrivalRadius !== undefined && gap > request.arrivalRadius ? request.arrivalRadius : 0;
+      const ratio = gap > 0 ? (gap - stopShort) / gap : 1;
+      this.player.x += dx * ratio;
+      this.player.y += dy * ratio;
       this.refreshZombieDistances();
       this.move = { ...this.move, status: "arrived", reason: "reached target", distanceRemaining: 0 };
       this.bump();
@@ -421,6 +437,21 @@ export class FakeBridge implements BridgeApi {
       this.player.injuries = this.player.injuries.map((entry) => ({ ...entry, bleeding: false, bandaged: true }));
     });
     return { ok: true, accepted: true };
+  }
+
+  async ripClothing(args: { itemId?: number } = {}): Promise<RipClothingReply> {
+    this.record("ripClothing", args);
+    const target = args.itemId !== undefined ? this.inventoryItems.find((entry) => entry.id === args.itemId) : this.inventoryItems.find((entry) => entry.rippable && !entry.equipped);
+    if (args.itemId !== undefined && !target) this.http("/action/rip_clothing", "item_not_found");
+    if (!target) this.http("/action/rip_clothing", "no_rippable_cloth");
+    if (!target.rippable || target.equipped) this.http("/action/rip_clothing", "not_rippable");
+    const sheets = target.rippable === "RipSheets";
+    this.queue("ISHandcraftAction", () => {
+      this.inventoryItems = this.inventoryItems.filter((entry) => entry.id !== target.id);
+      const base = 9000 + this.inventoryItems.length;
+      for (let n = 0; n < (sheets ? 10 : 2); n++) this.inventoryItems.push(item(base + n, "RippedSheets", "Ripped Sheets", "Household", 0.1, { medical: { canBandage: true, bandagePower: 2 } }));
+    });
+    return { ok: true, accepted: true, itemId: target.id, itemName: target.name, recipe: target.rippable, expectedOutput: { fullType: "Base.RippedSheets", count: sheets ? 10 : null } };
   }
 
   async sitRest(): Promise<QueuedReply> {
@@ -586,6 +617,10 @@ export class FakeBridge implements BridgeApi {
    * game does exactly that when a wall or shut door stands between the character and the zombie.
    */
   stalledAttackReplies = 0;
+  /** The next this-many attacks land (the hit list holds the target) without knocking it down: a knife on a standing zombie. */
+  landingBlows = 0;
+  /** The next this-many attacks on a prone zombie answer too_far_to_stomp whatever the distance (it keeps shuffling away). */
+  tooFarStomps = 0;
 
   /** A bed at `x,y` in the current building. */
   addBed(objectKey: string, bedType: string, x: number, y: number, extra: Partial<BedEntry> = {}) {
@@ -622,6 +657,8 @@ export class FakeBridge implements BridgeApi {
     if (!item) this.http("/action/equip_weapon", "item_not_found", 404);
     if (!item.weapon) this.http("/action/equip_weapon", "not_a_weapon");
     this.player.equippedWeapon = { id: item.id, name: item.name, fullType: item.fullType, maxDamage: item.weapon.maxDamage ?? 0, maxRange: item.weapon.maxRange ?? 1, condition: item.weapon.condition ?? 100, conditionMax: item.weapon.conditionMax ?? 100, twoHanded: item.weapon.twoHanded ?? false, ranged: item.weapon.ranged ?? false };
+    // the game's melee reach follows the weapon in the hands (`getMaxRange() * getRangeMod()`)
+    this.player.meleeReach = item.weapon.maxRange ?? this.player.meleeReach;
     this.bump();
     return { ok: true, accepted: true, itemId, name: item.name, fullType: item.fullType, twoHanded: item.weapon.twoHanded ?? false, ranged: item.weapon.ranged ?? false };
   }
@@ -643,7 +680,10 @@ export class FakeBridge implements BridgeApi {
     const reach = this.player.meleeReach ?? 1.1;
     const knockedDown = target.knockedDown === true;
     if (target.distance > reach) this.http("/action/attack", "target_out_of_reach");
-    if (knockedDown && target.distance >= 0.6) this.http("/action/attack", "too_far_to_stomp");
+    if (knockedDown && (target.distance >= 0.6 || this.tooFarStomps > 0)) {
+      if (this.tooFarStomps > 0) this.tooFarStomps -= 1;
+      this.http("/action/attack", "too_far_to_stomp");
+    }
     if (this.stalledAttackReplies > 0) {
       this.stalledAttackReplies -= 1;
       return {
@@ -657,6 +697,10 @@ export class FakeBridge implements BridgeApi {
         zombieKills: this.zombieKills,
         kills: 0,
       };
+    }
+    if (this.landingBlows > 0 && !knockedDown) {
+      this.landingBlows -= 1;
+      return { ok: true, accepted: true, mode: armed ? "melee" : "shove", targetId: target.id!, targetAlive: true, targetKnockedDown: false, distance: target.distance, hitTarget: true, zombieKills: this.zombieKills, kills: 0 };
     }
     const mode = knockedDown ? "stomp" : armed ? "melee" : "shove";
     if (!knockedDown) {

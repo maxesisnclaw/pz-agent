@@ -13,6 +13,7 @@ import pzagent.action.LogoutAction;
 import pzagent.action.NewGameAction;
 import pzagent.action.PostureAction;
 import pzagent.action.ReadBookAction;
+import pzagent.action.RipClothingAction;
 import pzagent.action.SleepAction;
 import pzagent.action.SocialActions;
 import pzagent.action.SneakAction;
@@ -46,7 +47,7 @@ import java.util.concurrent.Callable;
 
 /** Wires the tick pump, walk supervisor and chat log to the HTTP routes. */
 final class Bridge {
-    static final String VERSION = "0.5.1";
+    static final String VERSION = "0.5.2";
     private static final int CONTAINERS_MAX_RADIUS = 24;
     private static final int BEDS_MAX_RADIUS = 24;
     private static final int BUILDINGS_MAX_RADIUS = 120;
@@ -101,6 +102,7 @@ final class Bridge {
         server.post("/action/eat", request -> onPlayer(player -> ConsumeActions.eat(player, request)));
         server.post("/action/drink", request -> onPlayer(player -> ConsumeActions.drink(player, request)));
         server.post("/action/bandage", request -> onPlayer(BandageAction::run));
+        server.post("/action/rip_clothing", request -> onPlayer(player -> RipClothingAction.run(player, request)));
         server.post("/action/sit_rest", request -> onPlayer(player ->
                 PostureAction.run(player, requireSit(request))));
         server.post("/action/transfer_item", request -> onPlayer(player -> TransferAction.run(player, request)));

@@ -99,7 +99,7 @@ export async function startDaemon(config: RuntimeConfig) {
       policy,
       log,
       feed: engine.feed,
-      options: { compactSoftRatio: config.compactSoftRatio, heartbeatMs: config.heartbeatMs },
+      options: { compactSoftRatio: config.compactSoftRatio, compactSoftTokens: config.compactSoftTokens, compactKeepRecentTurns: config.compactKeepRecentTurns, heartbeatMs: config.heartbeatMs },
       model: config.llm.model,
       onUsage: (model, usage) => tokenCost.record(model, usage),
       situation: () => engine.situationText(),

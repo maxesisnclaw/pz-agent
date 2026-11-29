@@ -71,9 +71,25 @@ interface ActionOutcome {
   note: string;
   /** A `blocked` reason the model should see (`no_food`, `car_locked`, …); free text otherwise. */
   code?: string;
+  /** The step ended with something other than ok/blocked (a fight that found a second zombie closing in). */
+  event?: DagEvent;
 }
 
 const CARRIED = "inventory";
+/** A second zombie this close while the first is still on its feet is a crowd: the plan's `zombie_2plus` branch decides. */
+export const PAIR_RADIUS = 2.2;
+/** Looting stops at this share of the carry limit: past it the character crawls, cannot climb and stops walking straight (12/8 kg live). */
+export const LOOT_WEIGHT_STOP = 0.85;
+/** A swing at a zombie closer than this is a shove first: no room for a weapon arc, and a shove is what interrupts a lunge. */
+const SHOVE_FIRST_RANGE = 0.8;
+/** Equipping takes about a second: only done while the nearest zombie is farther than this. */
+const SAFE_EQUIP_DISTANCE = 2.5;
+/** A zombie that is closing in on its own is waited for at the spot, not walked into: how far out, and for how long. */
+const HOLD_RANGE = 1.6;
+const HOLD_MAX_MS = 1_800;
+const FIGHT_POLL_MS = 80;
+/** Walks in toward a zombie that is out of reach (or a prone one too far to stomp) before a fight step gives up; a landed blow resets it. */
+const MAX_APPROACHES = 6;
 const httpCode = (error: unknown): string | null => (error instanceof BridgeError && error.kind === "http" ? error.code ?? "http_error" : null);
 const notInGame = (error: unknown): boolean => error instanceof BridgeError && error.notInGame;
 
@@ -111,8 +127,33 @@ const CODE_WORDS: Record<string, string> = {
   not_a_window: "那是门不是窗",
   player_dead: "人已经不在了",
   no_safehouse: "还没登记安全屋",
+  no_rippable_cloth: "身上没有能撕的棉质衣物或床单（穿在身上的撕不了，要先脱下来或去柜子里找）",
+  not_rippable: "那件东西撕不了（只有没穿着的棉布衣物和床单能撕成布条）",
+  cannot_rip: "游戏说现在撕不了这件",
+  rip_refused: "游戏没接撕布条的动作",
+  overweight: "背包已经接近负重上限，再拿会走不动",
+  zombie_2plus: "第二只僵尸也贴上来了",
 };
 const codeWord = (code: string): string => CODE_WORDS[code] ?? code;
+const codeWordOf = (outcome: ActionOutcome): string => (outcome.code ? codeWord(outcome.code) : outcome.note);
+
+/**
+ * A walk's end in words the thinking layer can act on. The bridge's own reason stays in the text, followed by what is
+ * known about why: a pack over the body's limit, a target tile that is furniture, a path that just ends short.
+ */
+export function describeMove(move: ActiveMove): string {
+  const base = `走路结果：${move.status}${move.reason ? `（${move.reason}）` : ""}`;
+  const diagnosis = move.diagnosis;
+  const hints: string[] = [];
+  if (diagnosis?.overweight) hints.push(`负重已超上限（${Math.round((diagnosis.weightRatio ?? 1) * 100)}%），人几乎走不动，先把东西放进箱子`);
+  if (move.status === "aborted_stuck" && !diagnosis?.overweight) hints.push("原地没挪动，前面多半是关着的门、家具拐角或围栏；换个落脚点，或先开门/翻窗");
+  if (move.status === "failed" && (move.distanceRemaining ?? 0) >= 1.5) {
+    hints.push(`路走不通，离目标还差 ${Math.round((move.distanceRemaining ?? 0) * 10) / 10} 米，多半被门、家具、围栏或封闭区域挡住；换个目标点，别再走同一条线`);
+  }
+  if ((move.status === "failed" || move.status === "aborted_stuck") && diagnosis?.targetTileFree === false) hints.push("目标那一格本身是家具或障碍，改走到它旁边的空地");
+  if (move.status === "failed" && diagnosis?.targetTileLoaded === false) hints.push("目标那格还没加载，太远了");
+  return hints.length > 0 ? `${base}；${hints.join("；")}` : base;
+}
 
 /** A step that ended with an error still has to say what happened, so the branch table can route it. */
 const outcomeOf = (error: unknown): ActionOutcome => {
@@ -139,6 +180,7 @@ export class DagExecutor {
   /** Bumped by every load/stop: any loop or action holding an older number is stale and must fall silent. */
   private generation = 0;
   private loopPromise: Promise<void> | null = null;
+  private restartAfterLoop = false;
   private nodeAbort: AbortController | null = null;
   private whileAbort: AbortController | null = null;
   private planWaiter: (() => void) | null = null;
@@ -229,16 +271,29 @@ export class DagExecutor {
     this.triggerNote = null;
     this.releasePlanWaiter();
     this.knownLive.clear();
+    this.restartAfterLoop = false;
     if (hadWork) await this.bridge.stop().catch(() => undefined);
     this.log("plan_stopped", { reason, hadWork });
   }
 
   // ---- the loop ---------------------------------------------------------------------------------------------------
 
+  /**
+   * One loop at a time. A plan that is loaded while the loop is still inside a step makes that loop end (its step throws
+   * "superseded"), and `load` cannot start a second one while the first is still unwinding — found on the real machine
+   * 2026-11-29: the new plan was accepted and then nothing ever ran it, the character stood in a zombie's reach until it died.
+   * So a load that finds the loop alive asks for a restart, and the loop's own exit performs it.
+   */
   private startLoop(): void {
-    if (this.loopPromise) return;
+    if (this.loopPromise) {
+      this.restartAfterLoop = true;
+      return;
+    }
+    this.restartAfterLoop = false;
     this.loopPromise = this.loop().finally(() => {
       this.loopPromise = null;
+      if (this.restartAfterLoop && this.planValue) this.startLoop();
+      this.restartAfterLoop = false;
     });
   }
 
@@ -420,7 +475,7 @@ export class DagExecutor {
       this.log("plan_action_failed", { id: node.id, type: node.action.type, code: failed.code, note: failed.note });
       return { event: "blocked", source: "result", note: failed.note };
     }
-    return { event: outcome.ok ? "ok" : "blocked", source: "result", note: outcome.note };
+    return { event: outcome.event ?? (outcome.ok ? "ok" : "blocked"), source: "result", note: outcome.note };
   }
 
   /** Stop the running action now: 0-delay jump, or hand-over to the while-thinking action. */
@@ -439,8 +494,9 @@ export class DagExecutor {
       return null;
     }
     this.assertCurrent(generation, signal);
-    const touching = zombiesWithin(state, TOUCH_RADIUS).filter((zombie) => zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false));
-    if (touching.length >= 2) return { event: "zombie_2plus", signature: null };
+    const reachableNow = (zombie: ZombieSighting): boolean => zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false);
+    const touching = zombiesWithin(state, TOUCH_RADIUS).filter(reachableNow);
+    if (zombiesWithin(state, PAIR_RADIUS).filter(reachableNow).length >= 2) return { event: "zombie_2plus", signature: null };
     if (touching.length === 1) return { event: "zombie_1", signature: null };
     // Bleeding and low endurance are states, not moments: once the thinking layer has been handed one, the same one is
     // not news again until it changes (another part starts bleeding). Found live 2026-11-29: a bleeding character that
@@ -476,7 +532,7 @@ export class DagExecutor {
         await this.flee({ type: "flee", distance: 8, run: true }, signal);
         return;
       case "shove_or_fight":
-        await this.fightNearest({ type: "fight_nearest", maxSwings: 2 }, signal);
+        await this.fightNearest({ type: "fight_nearest", maxSwings: 2 }, signal, false);
         return;
       case "close_nearest_door":
         await this.closeNearestDoor(signal);
@@ -537,6 +593,8 @@ export class DagExecutor {
         return this.equipWeapon(action.itemId, signal);
       case "wear_clothing":
         return this.wearClothing(action.itemId, signal);
+      case "rip_clothing":
+        return this.ripClothing(action.itemId, signal);
       case "maintain_needs":
         return this.maintainNeeds(action, signal);
       case "sleep":
@@ -569,7 +627,24 @@ export class DagExecutor {
     }
   }
 
+  /**
+   * One walk, with the stalls that are not the route's fault handled here instead of costing the thinking layer a round
+   * (found live 2026-11-29: six `aborted_stuck` in nine minutes, each one an eight-second model call). A walk that stood
+   * still is tried again twice — a door that was opening, a hit-stun, a doorway animation — and only then reported, with
+   * what the bridge knows about why.
+   */
   private async walkTo(target: { x: number; y: number; z: number }, options: { run?: boolean; arrivalRadius?: number; timeoutMs?: number }, signal: AbortSignal): Promise<{ ok: boolean; note: string }> {
+    let result = await this.walkOnce(target, options, signal);
+    for (let retry = 0; retry < 2 && result.stuck; retry++) {
+      this.log("plan_walk_stuck_retry", { retry: retry + 1, note: result.note });
+      await this.bridge.stop().catch(() => undefined);
+      await this.clock.sleep(450, signal);
+      result = await this.walkOnce(target, options, signal);
+    }
+    return { ok: result.ok, note: result.note };
+  }
+
+  private async walkOnce(target: { x: number; y: number; z: number }, options: { run?: boolean; arrivalRadius?: number; timeoutMs?: number }, signal: AbortSignal): Promise<{ ok: boolean; note: string; stuck: boolean }> {
     const timeoutMs = options.timeoutMs ?? 45_000;
     const started = await this.bridge.walkTo({
       x: target.x,
@@ -591,14 +666,14 @@ export class DagExecutor {
       }
       if (this.clock.now() >= deadline) {
         await this.bridge.stop().catch(() => undefined);
-        return { ok: false, note: "走路超时" };
+        return { ok: false, note: "走路超时", stuck: false };
       }
       await this.clock.sleep(this.pollMs, signal);
       const state = await this.bridge.state();
       move = state.activeMove;
-      if (moveId !== undefined && move.moveId !== undefined && move.moveId !== moveId) return { ok: false, note: "被另一段路覆盖" };
+      if (moveId !== undefined && move.moveId !== undefined && move.moveId !== moveId) return { ok: false, note: "被另一段路覆盖", stuck: false };
     }
-    return { ok: move.status === "arrived", note: `走路结果：${move.status}${move.reason ? `（${move.reason}）` : ""}` };
+    return { ok: move.status === "arrived", note: describeMove(move), stuck: move.status === "aborted_stuck" && move.diagnosis?.overweight !== true };
   }
 
   private async moveTo(action: Extract<DagAction, { type: "move_to" }>, signal: AbortSignal): Promise<ActionOutcome> {
@@ -673,21 +748,28 @@ export class DagExecutor {
   }
 
   /**
-   * A fight the plan asked for, with the 0.5.1 rules the live run taught: clear the queue first, equip the best melee
-   * weapon, walk inside the game's own reach (`meleeReach`) before swinging, prone targets inside the stomp distance,
-   * and retry a hit-stun refusal instead of giving up.
+   * A fight the plan asked for, run the way a player holds a doorway.
+   *
+   * What the 2026-11-29 live run taught, in order of what happens to a character: (1) a zombie that is already coming
+   * is waited for where the character stands, facing it — walking into it closes the gap faster than a swing can be
+   * timed and the bite lands first; (2) the first press goes in the moment it is inside the game's own reach, and a
+   * zombie closer than a weapon's arc gets a shove (the shove is what interrupts the lunge); (3) a knocked-down zombie is
+   * stomped at once — no sleep, no thinking — because it is on its feet again in about a second; (4) a second zombie
+   * closing in on a standing one ends the step with `zombie_2plus` so the plan's own branch (a kite) takes over instead
+   * of a duel with two; (5) a weapon is only equipped while nothing is within arm's reach, and the equip is verified.
    */
-  private async fightNearest(action: Extract<DagAction, { type: "fight_nearest" }>, signal: AbortSignal): Promise<ActionOutcome> {
+  private async fightNearest(action: Extract<DagAction, { type: "fight_nearest" }>, signal: AbortSignal, bailOnCrowd = true): Promise<ActionOutcome> {
     let state = await this.state(signal);
     if (state.currentActions.length > 0 || state.activeMove.status === "moving") {
       await this.bridge.stop().catch(() => undefined);
       await this.waitIdle(signal, 4_000);
       state = await this.state(signal);
     }
-    if (!usableWeapon(state)) {
+    const closest = (): number => Math.min(Number.POSITIVE_INFINITY, ...state.nearestZombies.filter((zombie) => zombie.floor === state.z && !isWalledOff(zombie)).map((zombie) => zombie.distance));
+    if (!usableWeapon(state) && closest() >= SAFE_EQUIP_DISTANCE) {
       const inventory = await this.bridge.inventory().catch(() => null);
       const best = inventory ? bestMeleeWeapon(inventory.items) : null;
-      if (best) {
+      for (let attempt = 0; best && attempt < 2 && !usableWeapon(state); attempt++) {
         try {
           await this.bridge.equipWeapon(best.item.id);
           await this.waitIdle(signal, 15_000);
@@ -695,8 +777,11 @@ export class DagExecutor {
         } catch (error) {
           if (notInGame(error)) throw new AbortedError();
           this.log("plan_equip_failed", { item: best.item.id, code: httpCode(error) });
+          break;
         }
       }
+      if (best && !usableWeapon(state)) this.log("plan_equip_unverified", { item: best.item.id, equipped: state.equippedWeapon?.name ?? null });
+      else if (best) this.log("plan_equip_verified", { item: best.item.id, name: state.equippedWeapon?.name ?? null });
     }
     const maxSwings = action.maxSwings ?? 6;
     let swings = 0;
@@ -704,6 +789,8 @@ export class DagExecutor {
     let approach = 0;
     let stall = 0;
     let lastDistance = Number.POSITIVE_INFINITY;
+    let holdStartedAt: number | null = null;
+    let holdDistance = Number.POSITIVE_INFINITY;
     const deadline = this.clock.now() + 25_000;
     while (this.clock.now() < deadline && swings < maxSwings) {
       if (signal.aborted) throw new AbortedError();
@@ -714,18 +801,41 @@ export class DagExecutor {
       if (!target) return { ok: kills > 0, note: kills > 0 ? `打倒 ${kills} 只，附近没有别的僵尸了` : "附近没有能打的僵尸", code: kills > 0 ? undefined : "no_target" };
       const reach = swingRange(state);
       const prone = target.knockedDown === true;
+      const armed = usableWeapon(state) !== null;
+      // a second one on its way while the first still stands: the duel is over, the plan's own branch takes it from here
+      if (bailOnCrowd && !(prone && target.distance < STOMP_RANGE)) {
+        const crowd = candidates.filter((zombie) => zombie !== target && zombie.knockedDown !== true && zombie.distance < PAIR_RADIUS && (zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false)));
+        if (crowd.length > 0 && !prone) {
+          return { ok: false, event: "zombie_2plus", note: `${kills > 0 ? `已打倒 ${kills} 只，` : ""}第二只僵尸离我 ${Math.round(crowd[0]!.distance * 10) / 10} 米贴上来了，先拉开别被夹住`, code: "zombie_2plus" };
+        }
+      }
       if (target.distance > reach || (prone && target.distance >= STOMP_RANGE)) {
-        if (approach >= 3) return { ok: false, note: "够不到那只僵尸", code: "out_of_reach" };
+        // 1) a standing zombie that is on its way is waited for, facing it: its own step closes the gap
+        const closing = !prone && target.targetsPlayer === true && target.distance <= reach + HOLD_RANGE;
+        if (closing) {
+          const now = this.clock.now();
+          if (holdStartedAt === null || target.distance < holdDistance - 0.05) {
+            if (holdStartedAt === null) holdStartedAt = now;
+            holdDistance = target.distance;
+          }
+          if (now - holdStartedAt < HOLD_MAX_MS) {
+            await this.clock.sleep(FIGHT_POLL_MS, signal);
+            continue;
+          }
+        }
+        if (approach >= MAX_APPROACHES) return { ok: false, note: "够不到那只僵尸", code: "out_of_reach" };
         approach += 1;
-        const walked = await this.walkTo(
-          { x: target.x, y: target.y, z: state.z },
-          { arrivalRadius: prone ? 0.55 : Math.max(0.3, reach - 0.25), timeoutMs: 6_000 },
-          signal,
-        );
+        // a prone one is stepped up to within the stomp distance (0.45 < 0.6), a standing one to just inside the swing; the
+        // walk is cut the instant the target is inside the strike distance, so the first blow goes in while it is still
+        // arriving (a bare-handed character walked all the way into an unaware zombie and was grabbed before it could swing:
+        // the first press then waited 3.5 s behind the hit-stun, real machine 2026-11-29)
+        const walked = await this.closeIn(target, prone ? 0.45 : Math.max(0.3, reach - 0.25), prone ? STOMP_RANGE - 0.05 : reach - 0.02, prone ? 3_000 : 6_000, signal);
         if (!walked.ok) this.log("plan_fight_approach_short", { note: walked.note });
         continue;
       }
-      const mode = prone ? "stomp" : usableWeapon(state) ? "melee" : "shove";
+      holdStartedAt = null;
+      holdDistance = Number.POSITIVE_INFINITY;
+      const mode = prone ? "stomp" : armed && target.distance >= SHOVE_FIRST_RANGE ? "melee" : "shove";
       let reply = null;
       let refusals = 0;
       for (let attempt = 0; attempt < 3 && !reply; attempt++) {
@@ -744,10 +854,12 @@ export class DagExecutor {
         }
       }
       if (!reply) {
-        if (approach >= 3) return { ok: kills > 0, note: "挥了几次都没打中（可能隔着门或墙）", code: refusals > 0 ? "attack_refused" : "blocked_by_obstacle" };
+        if (approach >= MAX_APPROACHES) return { ok: kills > 0, note: "挥了几次都没打中（可能隔着门或墙）", code: refusals > 0 ? "attack_refused" : "blocked_by_obstacle" };
         continue;
       }
       swings += 1;
+      // a blow that went in is progress: the walks in and out of reach that a knock-down costs do not eat the budget for the next one
+      approach = 0;
       if (reply.kills > 0) {
         kills += reply.kills;
         stall = 0;
@@ -757,12 +869,41 @@ export class DagExecutor {
         continue;
       }
       if (reply.mode === "none") return { ok: kills > 0, note: "这一下什么都没做（没有武器也没有推）", code: "attack_refused" };
-      stall = !reply.targetKnockedDown && Math.abs(reply.distance - lastDistance) < 0.25 ? stall + 1 : 0;
+      // a blow that landed (the game\'s own hit list held the target) is progress even when the target stays on its feet and in
+      // place: a knife does not knock a zombie down. Only swings that hit nothing are "blocked by a door or wall"
+      // (found live 2026-11-29: five knife stabs that all landed were reported as "没打中" and the fight was abandoned).
+      stall = reply.hitTarget !== true && !reply.targetKnockedDown && Math.abs(reply.distance - lastDistance) < 0.25 ? stall + 1 : 0;
       lastDistance = reply.distance;
       if (stall >= 3) return { ok: kills > 0, note: `挥了 ${swings} 次都没打中（可能隔着门或墙）`, code: "blocked_by_obstacle" };
-      await this.clock.sleep(Math.max(60, this.pollMs), signal);
+      // 3) it just went down: the stomp is the very next thing, with no pause for it to get up in
+      if (reply.targetKnockedDown) continue;
+      await this.clock.sleep(FIGHT_POLL_MS, signal);
     }
     return { ok: kills > 0, note: kills > 0 ? `打倒 ${kills} 只僵尸，挥了 ${swings} 次` : `挥了 ${swings} 次，一只也没倒`, code: kills > 0 ? undefined : "no_kill" };
+  }
+
+  /** Walks at a zombie and stops the moment it is inside `strikeDistance` (polling every 80 ms), or when the walk ends. */
+  private async closeIn(target: ZombieSighting, arrivalRadius: number, strikeDistance: number, timeoutMs: number, signal: AbortSignal): Promise<{ ok: boolean; note: string }> {
+    const state0 = await this.state(signal);
+    const started = await this.bridge.walkTo({ x: target.x, y: target.y, z: state0.z, run: false, arrivalRadius, minZombieClearance: 0, timeoutMs, wait: false });
+    const deadline = this.clock.now() + timeoutMs + 1_000;
+    let move: ActiveMove = started;
+    while (move.status === "moving" && this.clock.now() < deadline) {
+      if (signal.aborted) {
+        await this.bridge.stop().catch(() => undefined);
+        throw new AbortedError();
+      }
+      await this.clock.sleep(FIGHT_POLL_MS, signal);
+      const state = await this.bridge.state();
+      move = state.activeMove;
+      const now = state.nearestZombies.find((zombie) => (target.id !== undefined ? zombie.id === target.id : zombie === state.nearestZombies[0]));
+      if (move.status === "moving" && now && now.floor === state.z && now.distance <= strikeDistance) {
+        await this.bridge.stop().catch(() => undefined);
+        return { ok: true, note: `在 ${Math.round(now.distance * 100) / 100} 米处停下，够得着了` };
+      }
+    }
+    if (move.status === "moving") await this.bridge.stop().catch(() => undefined);
+    return { ok: move.status === "arrived", note: describeMove(move) };
   }
 
   private async lootNearby(action: Extract<DagAction, { type: "loot_nearby" }>, signal: AbortSignal): Promise<ActionOutcome> {
@@ -771,6 +912,11 @@ export class DagExecutor {
       ? containers.find((container) => container.containerKey === action.containerKey)
       : containers.filter((container) => container.items.length > 0).sort((a, b) => a.distance - b.distance)[0];
     if (!target) return { ok: false, note: action.containerKey ? `现场没有 ${action.containerKey} 这个箱子` : "附近没有能翻的箱子", code: "container_not_found" };
+    const loadRatio = (state: PlayerState): number => (state.maxWeight > 0 ? state.inventoryWeight / state.maxWeight : 0);
+    const before = await this.state(signal);
+    if (loadRatio(before) >= LOOT_WEIGHT_STOP) {
+      return { ok: false, note: `负重已经 ${Math.round(loadRatio(before) * 100)}%，不再往身上拿，先回基地把东西放进箱子`, code: "overweight" };
+    }
     const wanted = action.take ?? target.items.filter((item) => !item.food?.rotten).map((item) => item.id);
     const limit = action.maxItems ?? 3;
     let taken = 0;
@@ -778,9 +924,14 @@ export class DagExecutor {
     for (const itemId of wanted.slice(0, limit)) {
       if (signal.aborted) throw new AbortedError();
       const state = await this.state(signal);
-      if (state.maxWeight > 0 && state.inventoryWeight / state.maxWeight >= 0.95) {
-        notes.push("背包快满了");
+      const weight = target.items.find((item) => item.id === itemId)?.weight ?? 0;
+      if (loadRatio(state) >= LOOT_WEIGHT_STOP) {
+        notes.push(`负重到 ${Math.round(loadRatio(state) * 100)}% 了，停手`);
         break;
+      }
+      if (state.maxWeight > 0 && state.inventoryWeight + weight > state.maxWeight) {
+        notes.push(`${itemId} 太重（${weight} 公斤），再拿会超过负重上限`);
+        continue;
       }
       try {
         await this.bridge.transferItem({ itemId, from: target.containerKey, to: CARRIED });
@@ -795,7 +946,8 @@ export class DagExecutor {
       }
     }
     const note = taken > 0 ? `从 ${target.containerKey} 拿了 ${taken} 件${notes.length ? `（${notes.join("；")}）` : ""}` : `一件也没拿到：${notes.join("；") || "箱子是空的"}`;
-    return { ok: taken > 0, note, code: taken > 0 ? undefined : "nothing_taken" };
+    const overweight = taken === 0 && notes.some((entry) => entry.includes("负重") || entry.includes("太重"));
+    return { ok: taken > 0, note, code: taken > 0 ? undefined : overweight ? "overweight" : "nothing_taken" };
   }
 
   private async storeLoot(action: Extract<DagAction, { type: "store_loot" }>, signal: AbortSignal): Promise<ActionOutcome> {
@@ -861,7 +1013,22 @@ export class DagExecutor {
         else notes.push("包扎超时");
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
-        notes.push(`包扎：${httpCode(error) ? codeWord(httpCode(error)!) : (error as Error).message}`);
+        if (httpCode(error) === "missing_supplies") {
+          // no dressing on the character: tear a spare cotton garment or sheet into rags, then dress the wound with them
+          const ripped = await this.ripClothing(undefined, signal);
+          if (!ripped.ok) notes.push(`包扎：${codeWordOf(ripped)}`);
+          else {
+            notes.push(ripped.note);
+            try {
+              await this.bridge.bandage();
+              if (await this.waitIdle(signal)) done += 1;
+              else notes.push("包扎超时");
+            } catch (again) {
+              if (notInGame(again)) throw new AbortedError();
+              notes.push(`包扎：${httpCode(again) ? codeWord(httpCode(again)!) : (again as Error).message}`);
+            }
+          }
+        } else notes.push(`包扎：${httpCode(error) ? codeWord(httpCode(error)!) : (error as Error).message}`);
       }
     }
     if (eat) {
@@ -886,6 +1053,28 @@ export class DagExecutor {
     }
     if (!bandage && !eat && !drink) return { ok: true, note: "暂时不用吃喝包扎" };
     return { ok: done > 0, note: done > 0 ? `处理了 ${done} 件事${notes.length ? `（${notes.join("；")}）` : ""}` : `什么也没做成：${notes.join("；")}`, code: done > 0 ? undefined : "needs_failed" };
+  }
+
+  /**
+   * Tears one carried, not-worn cotton garment or sheet into `Base.RippedSheets` through the game's own craft recipe.
+   * Without an item id the bridge picks the one least worth keeping (a sheet, then a spare for an already-filled slot).
+   */
+  private async ripClothing(itemId: number | undefined, signal: AbortSignal): Promise<ActionOutcome> {
+    let reply;
+    try {
+      reply = await this.bridge.ripClothing(itemId !== undefined ? { itemId } : {});
+    } catch (error) {
+      if (notInGame(error)) throw new AbortedError();
+      const code = httpCode(error);
+      if (code) return { ok: false, note: `撕不了：${codeWord(code)}`, code };
+      throw error;
+    }
+    if (reply.accepted === false) return { ok: false, note: "游戏没接撕布条的动作", code: "rip_refused" };
+    const idle = await this.waitIdle(signal, 30_000);
+    if (!idle) return { ok: false, note: "撕布条一直没做完" };
+    const inventory = await this.bridge.inventory().catch(() => null);
+    const rags = inventory ? inventory.items.filter((entry) => entry.medical?.canBandage === true && !/Dirty/i.test(entry.fullType)).length : null;
+    return { ok: true, note: `把 ${reply.itemName} 撕成了碎布条${rags !== null ? `（身上现有 ${rags} 条能当绷带的布）` : ""}` };
   }
 
   private async sleep(bedKey: string | undefined, signal: AbortSignal): Promise<ActionOutcome> {
@@ -930,8 +1119,9 @@ export class DagExecutor {
    * bandage step to be run by a bleeding character. Those two are the only ones — everything else interrupts.
    */
   private isAddressedBy(action: DagAction, event: DagEvent): boolean {
-    // a fight step is *supposed* to have a zombie on it (or walking at it): those are not news, they are the job
-    if (action.type === "fight_nearest") return event === "zombie_1" || event === "zombie_2plus" || event === "spotted" || event === "zombie_unaware";
+    // a fight step is *supposed* to have a zombie on it (or walking at it): those are not news, they are the job.
+    // A second zombie closing in is: the plan's own `zombie_2plus` branch decides whether to keep swinging.
+    if (action.type === "fight_nearest") return event === "zombie_1" || event === "spotted" || event === "zombie_unaware";
     if (action.type === "maintain_needs" && action.bandage !== false) return event === "bleeding";
     return false;
   }
