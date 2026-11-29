@@ -48,10 +48,22 @@ export interface PlanWake {
   note: string;
 }
 
+export interface PlanTail {
+  plan: CompiledPlan;
+  nodeId: string;
+  nodeLabel: string;
+  note: string;
+}
+
 export interface DagExecutorDeps {
   bridge: BridgeApi;
   /** Woken with everything it needs to re-plan: the step it stopped at, the event, and what the body is doing. */
   onAskL2: (wake: PlanWake) => void;
+  /**
+   * The plan has reached its last step: the thinking layer is asked for the next plan now, while that step is still
+   * being done, and a plan that arrives in time is queued behind it (`queueAfter`) instead of cutting the step short.
+   */
+  onTail?: (tail: PlanTail) => void;
   clock?: Clock;
   log?: LogFn;
   pollMs?: number;
@@ -82,6 +94,12 @@ export const PAIR_RADIUS = 2.2;
 export const LOOT_WEIGHT_STOP = 0.85;
 /** Back-to-back kites while the thinking layer is still answering and something is still after the character. */
 const KITE_ROUNDS = 4;
+/** How long a tail wake stands in for the end-of-plan wake before the end of the plan asks again. */
+const TAIL_WAKE_GRACE_MS = 45_000;
+/** The zombie conditions: a plan's jump on one of them marks those zombies handled. */
+const ZOMBIE_LIVE_EVENTS: ReadonlySet<DagEvent> = new Set<DagEvent>(["zombie_1", "zombie_2plus", "spotted", "zombie_unaware"]);
+/** After a zombie event sent the plan to a later step, another zombie event may not do it again inside this time. */
+const LIVE_JUMP_DWELL_MS = 1_500;
 /** Steps that can run for minutes and are cut at any moment: `hold_and_finish` does not apply to them once a zombie is on the character. */
 const OPEN_ENDED_STEPS: ReadonlySet<string> = new Set(["wait", "sleep", "watch_tv"]);
 /** A swing at a zombie closer than this is a shove first: no room for a weapon arc, and a shove is what interrupts a lunge. */
@@ -92,6 +110,23 @@ const SAFE_EQUIP_DISTANCE = 2.5;
 const HOLD_RANGE = 1.6;
 const HOLD_MAX_MS = 1_800;
 const FIGHT_POLL_MS = 80;
+/** Swings one fight step may make (a plan can ask for fewer); the model rarely asked for more than 6 and was cut mid-kill. */
+export const DEFAULT_MAX_SWINGS = 16;
+/** Extra blows allowed past the budget to finish a zombie that is already on the ground. */
+const FINISH_GRACE_SWINGS = 6;
+const FIGHT_DEADLINE_MS = 40_000;
+/** A weapon whose best blow is under this does not knock a zombie down (butter knife, pocket knife, kitchen knife). */
+export const WEAK_WEAPON_DAMAGE = 0.8;
+/** Shoves in a row that did not drop the zombie before a weak weapon is swung at it. */
+const SHOVES_BEFORE_WEAPON = 4;
+/** How far a shove reaches: bare hands (1.1) less the body offset the swing range already takes off. */
+const SHOVE_REACH = 0.9;
+/** Bare hands, a nearly broken weapon, or a blade too short to knock a zombie back. */
+export function isWeakWeapon(state: Pick<PlayerState, "equippedWeapon">): boolean {
+  const weapon = state.equippedWeapon;
+  if (!weapon || weapon.ranged || (weapon.condition ?? 0) <= 1) return true;
+  return (weapon.maxDamage ?? 0) < WEAK_WEAPON_DAMAGE;
+}
 /** Walks in toward a zombie that is out of reach (or a prone one too far to stomp) before a fight step gives up; a landed blow resets it. */
 const MAX_APPROACHES = 6;
 const httpCode = (error: unknown): string | null => (error instanceof BridgeError && error.kind === "http" ? error.code ?? "http_error" : null);
@@ -191,6 +226,20 @@ export class DagExecutor {
   private lastWakeAt = 0;
   /** Persistent live conditions already handed to the thinking layer, with the signature they had then. */
   private readonly knownLive = new Map<DagEvent, string>();
+  /**
+   * Zombies a zombie event already sent this plan to a later step for. A zombie that is chasing the character is still
+   * "spotted" the instant the next step starts: without this, `spotted → n3` fired again 1 ms into n3 and the plan
+   * skipped itself down to its last step (found live 2026-11-29, soak-052-final). The event fires again only when a
+   * zombie that was not in the handled set shows up, or when none of them is left.
+   */
+  private readonly liveHandled = new Map<DagEvent, Set<number>>();
+  private lastLiveJumpAt = Number.NEGATIVE_INFINITY;
+  /** The next plan, written while the last step of this one was still running: it starts when that step is done. */
+  private queuedPlan: CompiledPlan | null = null;
+  /** When the tail wake went out for the current plan (null: not yet / not for this plan). */
+  private tailAskedAt: number | null = null;
+  /** The plan the tail wake was sent for and whose last step is running right now. */
+  private tailPlan: CompiledPlan | null = null;
 
   constructor(deps: DagExecutorDeps) {
     this.deps = deps;
@@ -251,6 +300,7 @@ export class DagExecutor {
     this.whileThinking = null;
     this.triggerNote = null;
     this.releasePlanWaiter();
+    this.resetPlanScope();
     this.log("plan_loaded", { title: plan.title, nodes: plan.nodes.length, reason: plan.reason });
     this.startLoop();
   }
@@ -275,6 +325,7 @@ export class DagExecutor {
     this.triggerNote = null;
     this.releasePlanWaiter();
     this.knownLive.clear();
+    this.resetPlanScope();
     this.restartAfterLoop = false;
     if (hadWork) await this.bridge.stop().catch(() => undefined);
     this.log("plan_stopped", { reason, hadWork });
@@ -315,11 +366,24 @@ export class DagExecutor {
         this.states[node.id] = "current";
         this.hitEvent = null;
         this.log("plan_node_start", { id: node.id, action: node.action.type });
+        this.announceTail(plan, node);
         const outcome = await this.runNode(node, generation);
         if (generation !== this.generation || this.planValue !== plan) continue; // a new plan took over
         this.states[node.id] = "done";
         this.hitEvent = outcome.event;
         this.log("plan_node_done", { id: node.id, event: outcome.event, note: outcome.note, source: outcome.source });
+        if (this.queuedPlan && this.tailPlan === plan) {
+          const next = this.queuedPlan;
+          this.queuedPlan = null;
+          if (outcome.event === "ok" && plan.nodes[plan.nodes.length - 1] === node) {
+            // the next plan was written while this last step ran: it starts now, with no wait for the thinking layer
+            this.log("plan_queue_started", { from: plan.title, to: next.title });
+            this.load(next);
+            continue;
+          }
+          // the last step ended on something other than ok: the thinking layer has to see that before anything else runs
+          this.log("plan_queue_dropped", { title: next.title, event: outcome.event });
+        }
         const target = node.branches[outcome.event];
         if (isAskTarget(target)) {
           if (outcome.event === "ok" && plan.nodes.every((candidate) => candidate.action.type === "wait")) {
@@ -339,6 +403,40 @@ export class DagExecutor {
       if (error instanceof AbortedError) return;
       this.log("plan_loop_failed", { error: (error as Error).message });
     }
+  }
+
+  private resetPlanScope(): void {
+    this.liveHandled.clear();
+    this.lastLiveJumpAt = Number.NEGATIVE_INFINITY;
+    this.queuedPlan = null;
+    this.tailAskedAt = null;
+    this.tailPlan = null;
+  }
+
+  /**
+   * The last step of a plan has just started: ask for the next plan now (once per plan), so the thinking layer works
+   * while the body does that step instead of after it. Plans that only wait have nothing to follow up.
+   */
+  private announceTail(plan: CompiledPlan, node: DagNode): void {
+    if (!this.deps.onTail || this.tailPlan === plan) return;
+    if (plan.nodes[plan.nodes.length - 1] !== node) return;
+    if (plan.nodes.every((candidate) => candidate.action.type === "wait")) return;
+    this.tailPlan = plan;
+    this.tailAskedAt = this.clock.now();
+    const note = `「${plan.title}」只剩最后一步「${node.label}」正在做`;
+    this.log("plan_tail_wake", { node: node.id, title: plan.title });
+    this.deps.onTail({ plan, nodeId: node.id, nodeLabel: node.label, note });
+  }
+
+  /**
+   * A plan that arrives while the last step of the current one is still running waits for that step instead of cutting
+   * it off. Returns false when there is no such step (the caller loads the plan the normal way).
+   */
+  queueAfter(plan: CompiledPlan): boolean {
+    if (!this.planValue || this.tailPlan !== this.planValue || this.thinking || this.loopPromise === null) return false;
+    this.queuedPlan = plan;
+    this.log("plan_queued", { title: plan.title, nodes: plan.nodes.length, behind: this.planValue.title });
+    return true;
   }
 
   private finishPlan(plan: CompiledPlan, options: { quiet?: boolean } = {}): void {
@@ -382,7 +480,23 @@ export class DagExecutor {
     this.triggerNote = note;
     this.lastWakeAt = this.clock.now();
     this.log("plan_wake_l2", { node: node.id, event, whileThinking, source });
-    this.deps.onAskL2({ plan, nodeId: node.id, nodeLabel: node.label, event, whileThinking, source, note });
+    const wake: PlanWake = { plan, nodeId: node.id, nodeLabel: node.label, event, whileThinking, source, note };
+    const tailAsked = event === "ok" && this.tailPlan === plan && this.tailAskedAt !== null && this.clock.now() - this.tailAskedAt < TAIL_WAKE_GRACE_MS;
+    if (tailAsked) {
+      // The thinking layer was already asked for the next plan while this last step ran: a second wake would run it again
+      // on a finished step. If no plan has come after the grace period, ask again.
+      this.log("plan_wake_l2_skipped", { node: node.id, reason: "tail wake already out" });
+      void this.clock
+        .sleep(TAIL_WAKE_GRACE_MS)
+        .then(() => {
+          if (this.generation !== generation || !this.planWaiter) return;
+          this.log("plan_wake_l2_retry", { node: node.id });
+          this.deps.onAskL2(wake);
+        })
+        .catch(() => undefined);
+    } else {
+      this.deps.onAskL2(wake);
+    }
     if (whileThinking !== "hold_and_finish") {
       const abort = new AbortController();
       this.whileAbort = abort;
@@ -452,7 +566,11 @@ export class DagExecutor {
       while (!finished) {
         this.assertCurrent(generation, signal);
         const live = await this.detectLiveEvent(generation, signal);
-        if (live && !this.isAddressedBy(node.action, live.event, node.branches[live.event])) {
+        const liveTarget = live ? node.branches[live.event] : undefined;
+        // A zombie event that sent the plan to a later step a moment ago does not send it on again at once: the zombies
+        // behind it are the same ones and the step it jumped to has had no time to do anything.
+        const chained = !!live && ZOMBIE_LIVE_EVENTS.has(live.event) && !!liveTarget && !isAskTarget(liveTarget) && this.clock.now() - this.lastLiveJumpAt < LIVE_JUMP_DWELL_MS;
+        if (live && !chained && !this.isAddressedBy(node.action, live.event, node.branches[live.event])) {
           const target = node.branches[live.event];
           let whileAction = askTargetAction(target);
           // `hold_and_finish` is for the last second of a bandage or a door. A step that can run for minutes (a 200 s sit,
@@ -468,6 +586,11 @@ export class DagExecutor {
             if (!held) held = { event: live.event, signature: live.signature, target };
           } else {
             this.rememberLive(live);
+            if (ZOMBIE_LIVE_EVENTS.has(live.event) && !isAskTarget(target)) {
+              // the plan is about to jump to a later step on these zombies: they are handled, and not news again
+              this.liveHandled.set(live.event, new Set(live.zombieIds ?? []));
+              this.lastLiveJumpAt = this.clock.now();
+            }
             await this.interrupt(abort);
             return { event: live.event, source: "live", note: `执行中遇到“${EVENT_LABELS[live.event]}”，停在原地等新安排`, ...(whileOverride ? { whileOverride } : {}) };
           }
@@ -514,7 +637,7 @@ export class DagExecutor {
   }
 
   /** The first live condition that holds, most urgent first; `null` when nothing is wrong. */
-  private async detectLiveEvent(generation: number, signal: AbortSignal): Promise<{ event: DagEvent; signature: string | null } | null> {
+  private async detectLiveEvent(generation: number, signal: AbortSignal): Promise<{ event: DagEvent; signature: string | null; zombieIds?: number[] } | null> {
     let state: PlayerState;
     try {
       state = await this.bridge.state();
@@ -525,17 +648,32 @@ export class DagExecutor {
     this.assertCurrent(generation, signal);
     const reachableNow = (zombie: ZombieSighting): boolean => zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false);
     const touching = zombiesWithin(state, TOUCH_RADIUS).filter(reachableNow);
-    if (zombiesWithin(state, PAIR_RADIUS).filter(reachableNow).length >= 2) return { event: "zombie_2plus", signature: null };
-    if (touching.length === 1) return { event: "zombie_1", signature: null };
+    const pair = zombiesWithin(state, PAIR_RADIUS).filter(reachableNow);
+    const seen = zombiesWithin(state, SIGHT_RADIUS);
+    const chasing = seen.filter((zombie) => zombie.targetsPlayer);
+    // a zombie event whose zombies are all gone may fire again when zombies come back
+    const sets: Array<[DagEvent, ZombieSighting[]]> = [["zombie_2plus", pair], ["zombie_1", touching], ["spotted", chasing], ["zombie_unaware", seen]];
+    for (const [event, group] of sets) if (group.length === 0) this.liveHandled.delete(event);
+    const fresh = (event: DagEvent, group: ZombieSighting[]): boolean => {
+      const handled = this.liveHandled.get(event);
+      if (!handled) return true;
+      // no id to tell them apart (an older bridge): never suppressed
+      return group.some((zombie) => zombie.id === undefined || !handled.has(zombie.id));
+    };
+    const idsOf = (group: ZombieSighting[]): number[] => group.flatMap((zombie) => (zombie.id === undefined ? [] : [zombie.id]));
+    if (pair.length >= 2 && fresh("zombie_2plus", pair)) return { event: "zombie_2plus", signature: null, zombieIds: idsOf(pair) };
+    if (touching.length === 1 && fresh("zombie_1", touching)) return { event: "zombie_1", signature: null, zombieIds: idsOf(touching) };
     // Bleeding and low endurance are states, not moments: once the thinking layer has been handed one, the same one is
     // not news again until it changes (another part starts bleeding). Found live 2026-11-29: a bleeding character that
     // sat down was interrupted on every step, so each wait plan was cut at once and the model re-planned the same sit,
     // 100+ times at one paid run every 7 seconds.
     const bleeding = bleedingParts(state).map((injury) => injury.part).sort().join("|");
     if (bleeding && this.knownLive.get("bleeding") !== bleeding) return { event: "bleeding", signature: bleeding };
-    const seen = zombiesWithin(state, SIGHT_RADIUS);
-    if (seen.some((zombie) => zombie.targetsPlayer)) return { event: "spotted", signature: null };
-    if (seen.length > 0) return { event: "zombie_unaware", signature: null };
+    if (chasing.length > 0) {
+      if (fresh("spotted", chasing)) return { event: "spotted", signature: null, zombieIds: idsOf(chasing) };
+    } else if (seen.length > 0 && fresh("zombie_unaware", seen)) {
+      return { event: "zombie_unaware", signature: null, zombieIds: idsOf(seen) };
+    }
     const low = (state.endurance ?? 1) < LOW_ENDURANCE;
     if (low && this.knownLive.get("low_endurance") !== "low") return { event: "low_endurance", signature: "low" };
     // a condition that has gone (bandaged, rested) may fire again the next time it comes back
@@ -812,25 +950,35 @@ export class DagExecutor {
       if (best && !usableWeapon(state)) this.log("plan_equip_unverified", { item: best.item.id, equipped: state.equippedWeapon?.name ?? null });
       else if (best) this.log("plan_equip_verified", { item: best.item.id, name: state.equippedWeapon?.name ?? null });
     }
-    const maxSwings = action.maxSwings ?? 6;
+    const maxSwings = action.maxSwings ?? DEFAULT_MAX_SWINGS;
     let swings = 0;
+    // the blow before this one put the target on the ground (or stomped it): finishing it is not cut by the swing budget
+    let finishing = false;
+    // shoves in a row that did not knock the target down
+    let shoveRun = 0;
     let kills = 0;
     let approach = 0;
     let stall = 0;
     let lastDistance = Number.POSITIVE_INFINITY;
     let holdStartedAt: number | null = null;
     let holdDistance = Number.POSITIVE_INFINITY;
-    const deadline = this.clock.now() + 25_000;
-    while (this.clock.now() < deadline && swings < maxSwings) {
+    const deadline = this.clock.now() + FIGHT_DEADLINE_MS;
+    while (this.clock.now() < deadline) {
+      // the budget ends the fight, except in the middle of finishing a zombie that is already down (a stomp is a second
+      // away from the kill; stopping there hands it back to its feet and the thinking layer a wait)
+      if (swings >= maxSwings && !(finishing && swings < maxSwings + FINISH_GRACE_SWINGS)) break;
       if (signal.aborted) throw new AbortedError();
       state = await this.state(signal);
       // everything close enough to walk to and swing at; a zombie behind a wall or a shut door is not a fight
       const candidates = state.nearestZombies.filter((zombie) => zombie.floor === state.z && zombie.distance <= 6 && !isWalledOff(zombie));
       const target = action.targetId !== undefined ? candidates.find((zombie) => zombie.id === action.targetId) ?? candidates[0] : candidates[0];
       if (!target) return { ok: kills > 0, note: kills > 0 ? `打倒 ${kills} 只，附近没有别的僵尸了` : "附近没有能打的僵尸", code: kills > 0 ? undefined : "no_target" };
-      const reach = swingRange(state);
       const prone = target.knockedDown === true;
+      // a weak weapon is not swung: the shove goes in instead, and the shove is as short as bare hands (reach 0.9)
+      const shoving = !prone && isWeakWeapon(state) && shoveRun < SHOVES_BEFORE_WEAPON;
+      const reach = shoving ? Math.min(swingRange(state), SHOVE_REACH) : swingRange(state);
       const armed = usableWeapon(state) !== null;
+      if (swings >= maxSwings && candidates.some((zombie) => zombie !== target && zombie.knockedDown !== true && zombie.distance < PAIR_RADIUS && (zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false)))) break;
       // a second one on its way while the first still stands: the duel is over, the plan's own branch takes it from here
       if (bailOnCrowd && !(prone && target.distance < STOMP_RANGE)) {
         const crowd = candidates.filter((zombie) => zombie !== target && zombie.knockedDown !== true && zombie.distance < PAIR_RADIUS && (zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false)));
@@ -864,7 +1012,11 @@ export class DagExecutor {
       }
       holdStartedAt = null;
       holdDistance = Number.POSITIVE_INFINITY;
-      const mode = prone ? "stomp" : armed && target.distance >= SHOVE_FIRST_RANGE ? "melee" : "shove";
+      // A short blade (a butter knife, a pocket knife) or bare hands do not knock a zombie back: eight stabs later it is
+      // still coming and bites. The shove is what puts it on the floor, and the stomp that follows is what kills it. Only
+      // after several shoves that did not take it down is the weapon tried.
+      const weak = isWeakWeapon(state);
+      const mode = prone ? "stomp" : armed && (weak ? shoveRun >= SHOVES_BEFORE_WEAPON : target.distance >= SHOVE_FIRST_RANGE) ? "melee" : "shove";
       let reply = null;
       let refusals = 0;
       for (let attempt = 0; attempt < 3 && !reply; attempt++) {
@@ -887,6 +1039,8 @@ export class DagExecutor {
         continue;
       }
       swings += 1;
+      finishing = false;
+      shoveRun = reply.mode === "shove" && reply.kills === 0 && !reply.targetKnockedDown ? shoveRun + 1 : 0;
       // a blow that went in is progress: the walks in and out of reach that a knock-down costs do not eat the budget for the next one
       approach = 0;
       if (reply.kills > 0) {
@@ -905,6 +1059,7 @@ export class DagExecutor {
       lastDistance = reply.distance;
       if (stall >= 3) return { ok: kills > 0, note: `挥了 ${swings} 次都没打中（可能隔着门或墙）`, code: "blocked_by_obstacle" };
       // 3) it just went down: the stomp is the very next thing, with no pause for it to get up in
+      if (reply.targetKnockedDown || reply.mode === "stomp") finishing = true;
       if (reply.targetKnockedDown) continue;
       await this.clock.sleep(FIGHT_POLL_MS, signal);
     }

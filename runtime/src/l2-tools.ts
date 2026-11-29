@@ -51,7 +51,7 @@ const ACTION_GRAMMAR = [
   "flee{distance?,run?} 背向附近僵尸拉开距离，默认 6 米、跑；",
   "door{key,op,preferSide?} op 只能是 open/close/lock/unlock/curtain_close/curtain_open；preferSide 用 inside 表示从屋里这侧操作；",
   "climb_window{key} 翻一扇可翻的窗；",
-  "fight_nearest{maxSwings?,targetId?} 打最近的僵尸，默认最多 6 下；",
+  "fight_nearest{maxSwings?,targetId?} 打最近的僵尸，默认最多 16 下（正在踩倒地的那只时不会被次数打断）；",
   "loot_nearby{containerKey?,take?,maxItems?} 翻箱子或地上那堆，take 是物品编号数组；",
   "store_loot{containerKey?} 把身上不用的东西放进箱子；",
   "equip_weapon{itemId?} 拿武器（不填=身上最好的近战）；",

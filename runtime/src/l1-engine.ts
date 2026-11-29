@@ -7,10 +7,10 @@ import { ExploredBuildings } from "./explored";
 import { FeedLog } from "./feed";
 import type { TelemetrySample } from "./generations";
 import { evaluateIntent, type GuardVerdict, type Intent, type RejectReason } from "./guard";
-import { DagExecutor, type PlanWake } from "./dag-executor";
+import { DagExecutor, type PlanTail, type PlanWake } from "./dag-executor";
 import { AbortedError, CooldownLedger, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import { describeOpportunity, describeSpot, OpportunisticScanner } from "./opportunistic";
-import { compilePlan, EVENT_LABELS, type CompiledPlan, type PlanView, type WhileThinkingAction } from "./plan-dag";
+import { compilePlan, EVENT_LABELS, planView, type CompiledPlan, type PlanView, type WhileThinkingAction } from "./plan-dag";
 import { plainWords } from "./plain";
 import { activeCurfew, type CurfewWindow, type Policy, type PolicyStore } from "./policy";
 import { safehouseFromState, scanStorage } from "./safehouse";
@@ -202,6 +202,7 @@ export class L1Engine {
       log: this.log,
       pollMs: this.options.planPollMs,
       onAskL2: (wake) => this.onPlanWake(wake),
+      onTail: (tail) => this.onPlanTail(tail),
       onKill: (kind) => this.shift.recordKill(kind),
       onNote: (text) => this.feed.push("assistant", text, { tag: "task" }),
     });
@@ -362,12 +363,15 @@ export class L1Engine {
       this.log("plan_rejected", { error: compiled.error, issues: compiled.issues });
       return compiled;
     }
-    this.dag.load(compiled.plan);
-    this.feed.push("assistant", `按图做事：${compiled.plan.title}`, { tag: "task" });
+    // written while the last step of the running plan is still being done: it starts when that step is, the step is not cut
+    const queued = this.dag.queueAfter(compiled.plan);
+    if (!queued) this.dag.load(compiled.plan);
+    this.feed.push("assistant", queued ? `接下来按图做事：${compiled.plan.title}` : `按图做事：${compiled.plan.title}`, { tag: "task" });
     // the model's run ends at submit_plan (no closing sentence any more): its one-line reason is the decision the
     // overlay and the owner's feed show
     if (compiled.plan.reason) this.feed.push("assistant", plainWords(compiled.plan.reason), { tag: "decision" });
-    this.log("plan_accepted", { title: compiled.plan.title, nodes: compiled.plan.nodes.length });
+    this.log("plan_accepted", { title: compiled.plan.title, nodes: compiled.plan.nodes.length, queued });
+    if (queued) return { ok: true, plan: planView(compiled.plan, {}), notes: [...compiled.notes, "这张图排在当前最后一步做完之后，现在那一步没有被打断"] };
     return { ok: true, plan: this.dag.planView!, notes: compiled.notes };
   }
 
@@ -384,6 +388,12 @@ export class L1Engine {
     const shown = wake.note.includes(label) ? wake.note : `${wake.note}（${label}）`;
     const text = `${shown}；${whileLabel}，你重新安排一下`;
     this.pushEvent("PLAN", text, `plan:${wake.nodeId}:${wake.event}`);
+  }
+
+  /** The running plan is on its last step: the thinking layer is asked for the next plan now, not after that step. */
+  private onPlanTail(tail: PlanTail): void {
+    const text = `${tail.note}；趁这一步在做，把接下来的图交上来，它会接在这一步后面（不会打断这一步），你重新安排一下`;
+    this.pushEvent("PLAN", text, `plan:tail:${tail.nodeId}`);
   }
 
   /** A fresh, read-only picture for the `get_world_snapshot` tool. */
@@ -791,6 +801,12 @@ export class L1Engine {
       bodyHealth: round(state.bodyHealth, 2),
       zombies: zombiesWithin(state, 4).length,
       task: this.task?.kind ?? null,
+      nearest: (() => {
+        const distances = zombiesWithin(state, 30).map((zombie) => zombie.distance);
+        return distances.length > 0 ? round(Math.min(...distances), 1) : null;
+      })(),
+      bleeding: bleedingParts(state).length,
+      step: this.dag.currentPlan?.nodes.find((node) => node.id === this.dag.currentNodeIdValue)?.label ?? null,
     });
     if (this.telemetry.length > TELEMETRY_LIMIT) this.telemetry.splice(0, this.telemetry.length - TELEMETRY_LIMIT);
   }
@@ -837,9 +853,14 @@ export class L1Engine {
     this.setOnline(false, "character died");
     const shift = this.shift.summary();
     const last = this.telemetry.at(-1);
+    // `health` is the game's own 0-1 reading that stays at 1 until the very end; the character's real hit points are
+    // `bodyHealth` (0-100). Reporting `health` as a percentage had the autopsy read "生命 1%" for a healthy character
+    // and blame a bleed-out that never happened (soak-052-final, generation 3).
+    const hp = last ? `身体 ${Math.round(last.bodyHealth)}%` : "身体状况未知";
+    const bleedNote = last && (last.bleeding ?? 0) > 0 ? `，流血 ${last.bleeding} 处` : "";
     const cause = last && last.zombies > 0
-      ? `倒下时 ${last.zombies} 只僵尸在 4 格内，生命 ${last.health}%`
-      : `倒下时 4 格内没有僵尸，生命 ${last ? `${last.health}%` : "未知"}`;
+      ? `倒下时 ${last.zombies} 只僵尸在 4 格内（最近 ${last.nearest ?? "?"} 米），${hp}${bleedNote}`
+      : `倒下时 4 格内没有僵尸${last?.nearest != null ? `（最近 ${last.nearest} 米）` : ""}，${hp}${bleedNote}`;
     const actions = this.feed
       .recent(40)
       .filter((item) => item.tag === "task" || item.tag === "decision")

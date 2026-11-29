@@ -700,9 +700,10 @@ export class FakeBridge implements BridgeApi {
     }
     if (this.landingBlows > 0 && !knockedDown) {
       this.landingBlows -= 1;
-      return { ok: true, accepted: true, mode: armed ? "melee" : "shove", targetId: target.id!, targetAlive: true, targetKnockedDown: false, distance: target.distance, hitTarget: true, zombieKills: this.zombieKills, kills: 0 };
+      return { ok: true, accepted: true, mode: request.mode === "shove" || !armed ? "shove" : "melee", targetId: target.id!, targetAlive: true, targetKnockedDown: false, distance: target.distance, hitTarget: true, zombieKills: this.zombieKills, kills: 0 };
     }
-    const mode = knockedDown ? "stomp" : armed ? "melee" : "shove";
+    // the game does what was asked: a shove is a shove even with a weapon in the hands
+    const mode = knockedDown ? "stomp" : request.mode === "shove" || !armed ? "shove" : "melee";
     if (!knockedDown) {
       target.knockedDown = true;
       this.bump();

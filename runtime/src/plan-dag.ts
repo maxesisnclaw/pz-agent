@@ -350,7 +350,7 @@ export function parseAction(raw: unknown, step: number): ActionParse {
       const action: DagAction = { type: "fight_nearest" };
       const maxSwings = num("maxSwings");
       if (maxSwings !== null) {
-        if (maxSwings < 1 || maxSwings > 12) return { action: null, issues: [`${at}的 maxSwings 要在 1 到 12 之间`], notes };
+        if (maxSwings < 1 || maxSwings > 20) return { action: null, issues: [`${at}的 maxSwings 要在 1 到 20 之间`], notes };
         action.maxSwings = Math.round(maxSwings);
       }
       const targetId = num("targetId");

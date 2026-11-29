@@ -39,20 +39,50 @@ function stableSessionId(dataDir: string): string {
   return id;
 }
 
-/** The death report as the autopsy reads it: numbers, the last minute of telemetry, the recent actions. */
+/**
+ * The death report as the autopsy reads it: numbers, then what the last seconds really looked like.
+ *
+ * The autopsy used to get `health` printed with a percent sign (the game's own 0-1 reading, 1 for a healthy character),
+ * a minute rounded to the nearest whole one and a uniform sample of the telemetry, and wrote "早就掉到 1% 却没包扎" for a
+ * character that died 40 seconds after a full-health start (soak-052-final). It now gets the real hit points
+ * (`bodyHealth`, 0-100), the seconds between the samples, the distance of the nearest zombie in each, and a computed
+ * summary of how the window began and ended, so the cause it writes is the one the numbers show.
+ */
 export function deathFactsText(death: DeathSnapshot): string {
-  const minutes = Math.round(death.aliveMs / 60_000);
-  const telemetry = death.telemetry
-    .filter((_, index, all) => index % Math.max(1, Math.floor(all.length / 12)) === 0)
-    .map((sample) => `${new Date(sample.at).toISOString().slice(11, 19)} (${sample.x},${sample.y},${sample.z}) 生命 ${sample.health}% 周围僵尸 ${sample.zombies} 正在 ${sample.task ?? "空闲"}`);
+  const alive = Math.round(death.aliveMs / 1000);
+  const aliveText = alive >= 60 ? `${Math.floor(alive / 60)} 分 ${alive % 60} 秒` : `${alive} 秒`;
+  const samples = death.telemetry;
+  const last = samples.at(-1);
+  const sec = (sample: { at: number }): string => (last ? `T-${((last.at - sample.at) / 1000).toFixed(1)}s` : "T-?");
+  const row = (sample: DeathSnapshot["telemetry"][number]): string =>
+    `${sec(sample)} 身体 ${Math.round(sample.bodyHealth)}% 流血 ${sample.bleeding ?? "?"} 处 最近僵尸 ${sample.nearest ?? "无"} 米 4 格内 ${sample.zombies} 只 动作 ${sample.step ?? sample.task ?? "空闲"}`;
+  const summary: string[] = [];
+  if (last && samples.length > 1) {
+    const first = samples[0]!;
+    const windowSec = Math.round((last.at - first.at) / 1000);
+    const maxBleeding = Math.max(...samples.map((sample) => sample.bleeding ?? 0));
+    const firstClose = samples.find((sample) => sample.zombies > 0);
+    const lowest = Math.min(...samples.map((sample) => sample.bodyHealth));
+    summary.push(`窗口：死前最后 ${windowSec} 秒（遥测只覆盖这一段，再往前发生了什么这里看不到）`);
+    summary.push(`身体血量（0-100，100=满血）：窗口开始 ${Math.round(first.bodyHealth)}% → 倒下时 ${Math.round(last.bodyHealth)}%（窗口内最低 ${Math.round(lowest)}%）`);
+    summary.push(`流血：窗口开始 ${first.bleeding ?? "?"} 处，倒下时 ${last.bleeding ?? "?"} 处，窗口内最多 ${maxBleeding} 处`);
+    summary.push(`最近的僵尸：窗口开始 ${first.nearest ?? "无"} 米 → 倒下时 ${last.nearest ?? "无"} 米；${firstClose ? `4 格内第一次出现在倒下前 ${((last.at - firstClose.at) / 1000).toFixed(1)} 秒` : "窗口里 4 格内一直没有僵尸"}`);
+  }
+  const tail = samples.slice(-10).map(row);
+  const spread = samples.filter((_, index, all) => index % Math.max(1, Math.floor(all.length / 12)) === 0).map(row);
   return [
     `代：第 ${death.generation} 代`,
-    `存活：${minutes} 分钟，${death.gameDays} 个游戏日`,
+    `存活：${aliveText}，${death.gameDays} 个游戏日`,
     `击杀：${death.zombieKills}，搜空栋数：${death.clearedHouses}，入库：${death.storedItems} 件`,
     `死因（引擎记录的事实）：${death.cause}`,
+    "写死因时只引用下面数字能证明的事实：窗口之外的过程写“看不到”，不要编出遥测里没有的血量变化或没做过的动作。",
     "",
-    "死前遥测（采样）：",
-    ...(telemetry.length > 0 ? telemetry : ["（没有遥测）"]),
+    ...(summary.length > 0 ? ["遥测摘要：", ...summary, ""] : []),
+    "最后 10 条遥测（旧→新，T-秒 = 距倒下还有多少秒）：",
+    ...(tail.length > 0 ? tail : ["（没有遥测）"]),
+    "",
+    "整个窗口的抽样（约每 6 秒一条）：",
+    ...(spread.length > 0 ? spread : ["（没有遥测）"]),
     "",
     "最近的动作：",
     ...(death.actions.length > 0 ? death.actions.map((line) => `- ${line}`) : ["（没有记录）"]),

@@ -433,6 +433,12 @@ export interface TelemetrySample {
   bodyHealth: number;
   zombies: number;
   task: string | null;
+  /** Distance to the closest zombie on the character's floor (tiles); null when none is in sight. */
+  nearest?: number | null;
+  /** Parts that are bleeding right now. */
+  bleeding?: number;
+  /** The plan step that was running (its label). */
+  step?: string | null;
 }
 
 /** What a dead generation left behind, frozen at the moment of death. */
