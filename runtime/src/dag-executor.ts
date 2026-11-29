@@ -80,6 +80,10 @@ const CARRIED = "inventory";
 export const PAIR_RADIUS = 2.2;
 /** Looting stops at this share of the carry limit: past it the character crawls, cannot climb and stops walking straight (12/8 kg live). */
 export const LOOT_WEIGHT_STOP = 0.85;
+/** Back-to-back kites while the thinking layer is still answering and something is still after the character. */
+const KITE_ROUNDS = 4;
+/** Steps that can run for minutes and are cut at any moment: `hold_and_finish` does not apply to them once a zombie is on the character. */
+const OPEN_ENDED_STEPS: ReadonlySet<string> = new Set(["wait", "sleep", "watch_tv"]);
 /** A swing at a zombie closer than this is a shove first: no room for a weapon arc, and a shove is what interrupts a lunge. */
 const SHOVE_FIRST_RANGE = 0.8;
 /** Equipping takes about a second: only done while the nearest zombie is farther than this. */
@@ -326,7 +330,7 @@ export class DagExecutor {
             this.finishPlan(plan, { quiet: true });
             continue;
           }
-          await this.suspend(node, outcome.event, askTargetAction(target) ?? plan.defaultWhileThinking, outcome.source, outcome.note);
+          await this.suspend(node, outcome.event, outcome.whileOverride ?? askTargetAction(target) ?? plan.defaultWhileThinking, outcome.source, outcome.note);
           continue;
         }
         this.jumpTo(plan, target);
@@ -384,6 +388,12 @@ export class DagExecutor {
       this.whileAbort = abort;
       try {
         await this.runWhileThinking(whileThinking, abort.signal);
+        // A kite is one walk of 4-8 tiles, then the body used to stand until the thinking layer answered (4-9 s a round
+        // in soak-052-final) with the zombies still on its heels. Keep backing off while something is still after it.
+        for (let round = 1; round < KITE_ROUNDS && (whileThinking === "kite_away" || whileThinking === "kite_sprint"); round++) {
+          if (abort.signal.aborted || generation !== this.generation || !(await this.stillHunted())) break;
+          await this.runWhileThinking(whileThinking, abort.signal);
+        }
       } catch {
         // the while action failing changes nothing: the thinking layer is already on its way
       } finally {
@@ -418,10 +428,11 @@ export class DagExecutor {
 
   // ---- one step ---------------------------------------------------------------------------------------------------
 
-  private async runNode(node: DagNode, generation: number): Promise<{ event: DagEvent; source: "result" | "live"; note: string }> {
+  private async runNode(node: DagNode, generation: number): Promise<{ event: DagEvent; source: "result" | "live"; note: string; whileOverride?: WhileThinkingAction }> {
     const abort = new AbortController();
     this.nodeAbort = abort;
     const signal = abort.signal;
+    let whileOverride: WhileThinkingAction | null = null;
     let finished = false;
     let outcome: ActionOutcome = { ok: false, note: "not started" };
     let failure: unknown = null;
@@ -441,16 +452,24 @@ export class DagExecutor {
       while (!finished) {
         this.assertCurrent(generation, signal);
         const live = await this.detectLiveEvent(generation, signal);
-        if (live && !this.isAddressedBy(node.action, live.event)) {
+        if (live && !this.isAddressedBy(node.action, live.event, node.branches[live.event])) {
           const target = node.branches[live.event];
-          const whileAction = askTargetAction(target);
+          let whileAction = askTargetAction(target);
+          // `hold_and_finish` is for the last second of a bandage or a door. A step that can run for minutes (a 200 s sit,
+          // a sleep, a TV programme) is never "nearly done": found live 2026-11-29 (soak-052-final), a plan that sat for 200 s
+          // with spotted / zombie_1 both on hold_and_finish kept sitting for 65 s while the zombies came in and killed the
+          // character. A zombie that has reached the character, or fresh bleeding, ends such a step like any other.
+          if (whileAction === "hold_and_finish" && OPEN_ENDED_STEPS.has(node.action.type) && (live.event === "zombie_1" || live.event === "zombie_2plus" || live.event === "bleeding")) {
+            whileAction = live.event === "zombie_1" ? "shove_or_fight" : live.event === "zombie_2plus" ? "kite_away" : "stand_still";
+            whileOverride = whileAction;
+          }
           if (whileAction === "hold_and_finish") {
             // the author wants this step finished first; the thinking layer is woken once it is
             if (!held) held = { event: live.event, signature: live.signature, target };
           } else {
             this.rememberLive(live);
             await this.interrupt(abort);
-            return { event: live.event, source: "live", note: `执行中遇到“${EVENT_LABELS[live.event]}”，停在原地等新安排` };
+            return { event: live.event, source: "live", note: `执行中遇到“${EVENT_LABELS[live.event]}”，停在原地等新安排`, ...(whileOverride ? { whileOverride } : {}) };
           }
         }
         await Promise.race([actionPromise, this.clock.sleep(this.pollMs).catch(() => undefined)]);
@@ -482,6 +501,16 @@ export class DagExecutor {
   private async interrupt(abort: AbortController): Promise<void> {
     abort.abort();
     await this.bridge.stop().catch(() => undefined);
+  }
+
+  /** A zombie in sight that is coming for the character (the kite in the thinking gap goes on while this holds). */
+  private async stillHunted(): Promise<boolean> {
+    try {
+      const state = await this.bridge.state();
+      return zombiesWithin(state, SIGHT_RADIUS).some((zombie) => zombie.targetsPlayer);
+    } catch {
+      return false;
+    }
   }
 
   /** The first live condition that holds, most urgent first; `null` when nothing is wrong. */
@@ -1115,10 +1144,18 @@ export class DagExecutor {
   }
 
   /**
-   * An event the step itself is dealing with is not news: a fight step is *supposed* to have a zombie on it, and a
-   * bandage step to be run by a bleeding character. Those two are the only ones — everything else interrupts.
+   * An event the step itself is dealing with is not news: a fight step is *supposed* to have a zombie on it, a bandage
+   * step to be run by a bleeding character, and a run / door / window step is the answer to the zombies themselves.
    */
-  private isAddressedBy(action: DagAction, event: DagEvent): boolean {
+  private isAddressedBy(action: DagAction, event: DagEvent, target?: string): boolean {
+    // A step that IS the answer to a zombie (run, shut the door, climb out) is not cut by that zombie. Found live
+    // 2026-11-29 (soak-052-final): a `flee` step was ended 1-8 ms after it started by the very `spotted` / `zombie_2plus` it
+    // was written for, and a door step in a "get inside and shut it" plan was cut the same way, so those plans ran nothing
+    // while the thinking layer needed 4-9 s per round and the character died in the gap.
+    // Only when the plan left the event on the default hand-over; a branch that jumps to a later step is the author's call.
+    if ((action.type === "flee" || action.type === "door" || action.type === "climb_window") && (target === undefined || isAskTarget(target))) {
+      return event === "zombie_1" || event === "zombie_2plus" || event === "spotted" || event === "zombie_unaware" || event === "bleeding";
+    }
     // a fight step is *supposed* to have a zombie on it (or walking at it): those are not news, they are the job.
     // A second zombie closing in is: the plan's own `zombie_2plus` branch decides whether to keep swinging.
     if (action.type === "fight_nearest") return event === "zombie_1" || event === "spotted" || event === "zombie_unaware";

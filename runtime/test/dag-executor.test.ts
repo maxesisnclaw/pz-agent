@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+﻿import { describe, expect, test } from "bun:test";
 import { DagExecutor, type PlanWake } from "../src/dag-executor";
 import { EventQueue } from "../src/events";
 import { L1Engine } from "../src/l1-engine";
@@ -370,5 +370,113 @@ describe("plan executor: a lasting condition is woken for once", () => {
     exec.load(plan({ title: "坐着等", nodes: [{ id: "n1", action: { type: "wait", seconds: 0.3, sit: true } }] }));
     await until(() => wakes.length === 2, 2_000, "the new bleeding part");
     expect(wakes[1]!.note).toContain("身上在流血");
+  });
+});
+describe("plan executor: a step that is the answer to a zombie is not cut by that zombie (soak-052-final)", () => {
+  const hunters = (...distances: number[]) =>
+    distances.map((distance, index) => ({ id: index + 1, distance, x: HOME.x + distance, y: HOME.y, targetsPlayer: true, meleeReachable: true }));
+
+  test("a flee step runs its walk although two zombies are on the character; no wake, no hand-over", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.setZombies(hunters(1.5, 1.9));
+    exec.load(plan({ nodes: [{ id: "n1", label: "跑开", action: { type: "flee", distance: 6 } }] }));
+    await until(() => bridge.called("walkTo").length > 0, 1_500, "the flee walk");
+    await until(() => settled(exec), 3_000, "the flee to finish");
+    expect(wakes.filter((wake) => wake.source === "live")).toHaveLength(0);
+    expect(wakes[0]).toMatchObject({ event: "ok", source: "result", nodeId: "n1" });
+  });
+
+  test("a door step shut with a zombie spotted is finished, not handed over", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.doorList = [frontDoor({ insideSquare: { x: HOME.x + 1, y: HOME.y, z: 0 } })];
+    bridge.setZombies(hunters(5));
+    exec.load(plan({ nodes: [{ id: "n1", label: "关门", action: { type: "door", key: "door:front", op: "close" } }] }));
+    await until(() => settled(exec), 3_000, "the door step");
+    expect(bridge.called("doorToggle").map((call) => (call.args as { op: string }).op)).toEqual(["close"]);
+    expect(wakes.filter((wake) => wake.source === "live")).toHaveLength(0);
+  });
+
+  test("a plan that routed the event to a later step on purpose still jumps there", async () => {
+    const { bridge, exec } = rig();
+    bridge.doorList = [frontDoor()];
+    bridge.walkMs = 800; // the run is still going when the zombie reaches the character
+    bridge.setZombies(hunters(8));
+    exec.load(
+      plan({
+        nodes: [
+          { id: "n1", action: { type: "flee", distance: 30 }, on: { zombie_1: "n3" } },
+          { id: "n2", action: { type: "door", key: "door:front", op: "open" } },
+          { id: "n3", action: { type: "door", key: "door:front", op: "close" } },
+        ],
+      }),
+    );
+    await sleep(30);
+    bridge.setZombies(hunters(1.5));
+    await until(() => bridge.called("doorToggle").length > 0, 2_000, "the jump target");
+    expect(bridge.called("doorToggle").map((call) => (call.args as { op: string }).op)).toEqual(["close"]);
+  });
+});
+
+describe("plan executor: the kite goes on while the thinking layer is still answering (soak-052-final)", () => {
+  test("a zombie that stays on the character's heels gets one kite after another until the new plan arrives", async () => {
+    const { bridge, exec, wakes } = rig();
+    exec.load(
+      plan({
+        default_while_thinking: "kite_away",
+        nodes: [{ id: "n1", label: "等着", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:kite_away" } }],
+      }),
+    );
+    await sleep(20);
+    bridge.setZombies([{ id: 1, distance: 1.5, x: HOME.x + 1.5, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    await until(() => bridge.called("walkTo").length >= 3, 2_500, "back-to-back kites");
+    expect(bridge.called("walkTo").length).toBeLessThanOrEqual(4); // bounded: one wake never turns into an endless run
+  });
+
+  test("nothing is after the character any more: one kite and then it waits", async () => {
+    const { bridge, exec, wakes } = rig();
+    exec.load(
+      plan({
+        default_while_thinking: "kite_away",
+        nodes: [{ id: "n1", label: "等着", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:kite_away" } }],
+      }),
+    );
+    await sleep(20);
+    bridge.setZombies([{ id: 1, distance: 1.5, x: HOME.x + 1.5, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    await until(() => bridge.called("walkTo").length >= 1, 1_500, "the first kite");
+    bridge.setZombies([]);
+    await sleep(300);
+    expect(bridge.called("walkTo")).toHaveLength(1);
+  });
+});
+
+describe("plan executor: hold_and_finish never holds a minutes-long step against a zombie that has arrived (soak-052-final)", () => {
+  const holdAll = (seconds: number) =>
+    plan({
+      default_while_thinking: "hold_and_finish",
+      nodes: [{ id: "n1", label: "坐着等外面散", action: { type: "wait", seconds, sit: true }, on: { spotted: "ask_l2:hold_and_finish", zombie_1: "ask_l2:hold_and_finish" } }],
+    });
+
+  test("a 200 s sit with zombie_1 on hold_and_finish is cut when a zombie reaches the character: the body fights, the model is woken", async () => {
+    const { bridge, exec, wakes } = rig();
+    exec.load(holdAll(200));
+    await sleep(30);
+    bridge.setZombies([{ id: 1, distance: 6, x: HOME.x + 6, y: HOME.y, targetsPlayer: true, meleeReachable: false }]);
+    await sleep(120);
+    expect(wakes).toHaveLength(0); // a zombie knocking from outside is still held
+    bridge.setZombies([{ id: 1, distance: 1.2, x: HOME.x + 1.2, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    expect(wakes[0]).toMatchObject({ event: "zombie_1", whileThinking: "shove_or_fight", source: "live", nodeId: "n1" });
+  });
+
+  test("a step that is nearly done is still held: a short step keeps hold_and_finish", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.inventoryItems = [item(2, "Shirt", "Shirt", "Clothing", 0.2, { clothing: { bodyLocation: "Torso" } })];
+    bridge.setZombies([{ id: 1, distance: 1.2, x: HOME.x + 1.2, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
+    exec.load(plan({ nodes: [{ id: "n1", label: "穿上衣", action: { type: "wear_clothing" }, on: { zombie_1: "ask_l2:hold_and_finish" } }] }));
+    await until(() => bridge.called("wearItem").length > 0, 1_500, "the shirt");
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    expect(wakes[0]).toMatchObject({ event: "zombie_1", whileThinking: "hold_and_finish" });
   });
 });
