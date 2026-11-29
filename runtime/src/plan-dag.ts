@@ -1,4 +1,4 @@
-﻿/**
+/**
  * One plan, submitted whole: an ordered, strictly one-directional graph of player-level actions.
  *
  * The whole design is: the thinking layer hands down one small graph ("1–6 steps, each step knows where it goes when
@@ -531,6 +531,20 @@ function keyIssue(kind: "门/窗" | "容器" | "物品", value: string, availabl
  * not in that list is a hallucination, not a plan, so the submission is refused with the available keys listed. Keys
  * that do not look like engine keys are left alone (they may name something outside the scanned radius).
  */
+/**
+ * What an event the plan's author did not write hands over to. It is the plan's `default_while_thinking`, except that a
+ * standing fight is never inherited by the events it is the wrong answer to: a plan whose default is `shove_or_fight` and
+ * that has no `on.zombie_2plus` used to stand and fight three zombies at a door and die in eight seconds (soak r3, generation
+ * 3, a 24-minute life with five kills). Two zombies or fresh bleeding get a short sprint to open the distance; a plan that
+ * really wants the fight writes `on.zombie_2plus: "ask_l2:shove_or_fight"` itself and gets it.
+ */
+export function implicitWhileFor(event: DagEvent, defaultWhileThinking: WhileThinkingAction): WhileThinkingAction {
+  if ((event === "zombie_2plus" || event === "bleeding") && defaultWhileThinking === "shove_or_fight") return "kite_sprint";
+  return defaultWhileThinking;
+}
+
+const EVENT_LABEL_FOR_NOTE: Partial<Record<DagEvent, string>> = { zombie_2plus: "两只以上僵尸贴脸", bleeding: "流血" };
+
 export function compilePlan(raw: unknown, context: CompileContext = {}): CompileResult {
   const fail = (error: string, issues: string[], hint: string): CompileResult => ({ ok: false, error, issues: issues.slice(0, MAX_ISSUES), hint });
   if (!isObject(raw)) return fail("计划必须是一个对象", ["收到的不是对象"], '把 title、reason、default_while_thinking、nodes 放进一个 JSON 对象里');
@@ -603,6 +617,7 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
   }
 
   const indexOf = (id: string): number => ids.indexOf(id);
+  const guardNoted = new Set<DagEvent>();
   const nodes: DagNode[] = [];
   for (let i = 0; i < rawNodes.length; i++) {
     const step = i + 1;
@@ -623,7 +638,11 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
     const branches = {} as Record<DagEvent, string>;
     const next = i + 1 < ids.length ? ids[i + 1]! : `${ASK_PREFIX}stand_still`;
     for (const event of DAG_EVENTS) {
-      branches[event] = on[event] ?? (event === "ok" ? next : `${ASK_PREFIX}${defaultWhileThinking}`);
+      branches[event] = on[event] ?? (event === "ok" ? next : `${ASK_PREFIX}${implicitWhileFor(event, defaultWhileThinking)}`);
+      if (!on[event] && implicitWhileFor(event, defaultWhileThinking) !== defaultWhileThinking && !guardNoted.has(event)) {
+        guardNoted.add(event);
+        notes.push(`没写 ${event} 的出口，而 default_while_thinking 是 ${defaultWhileThinking}：${EVENT_LABEL_FOR_NOTE[event] ?? event}时不会原地硬刚，自动按 ask_l2:${implicitWhileFor(event, defaultWhileThinking)} 处理（真想硬刚就显式写 on.${event}: "ask_l2:${defaultWhileThinking}"）`);
+      }
     }
     nodes.push({ id: ids[i]!, label: labels[i]!, action: actions[i]!, on, branches });
   }

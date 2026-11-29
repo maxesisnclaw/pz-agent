@@ -177,41 +177,90 @@ function extractJson(text: string): string | null {
   return null;
 }
 
+/** What the autopsy writes in `experimentResult` when the model gave none: the experiment is closed as unanswered, not as a result. */
+export const EXPERIMENT_UNANSWERED = "本代未能验证：尸检没有回答本代课题";
+
+const AUTOPSY_KEYS = ["cause", "detail", "condition", "instead", "bottleneck", "experimentResult", "playbook"] as const;
+
 /**
- * Strictly reads the autopsy answer. Anything that is not one JSON object with a factual cause, an answered experiment
- * and (when it offers an alternative at all) a conditional, non-ban adjustment comes back as null — the caller then
- * records the death fact alone instead of storing a rule nobody checked.
+ * An answer cut off mid-object (a model that hit its output limit) or wrapped in prose that has a stray brace: the fields
+ * that did arrive whole are read one by one, so a death is not lost for want of a closing bracket.
  */
-export function parseAutopsy(text: string): AutopsyReport | null {
-  const raw = extractJson(text);
-  if (!raw) return null;
-  let parsed: Record<string, unknown>;
-  try {
-    const value = JSON.parse(raw) as unknown;
-    if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-    parsed = value as Record<string, unknown>;
-  } catch {
-    return null;
+function salvageFields(text: string): Record<string, unknown> | null {
+  const start = text.indexOf("{");
+  if (start < 0) return null;
+  const body = text.slice(start);
+  const out: Record<string, unknown> = {};
+  for (const key of AUTOPSY_KEYS) {
+    const match = new RegExp(`"${key}"\\s*:\\s*(null|"(?:[^"\\\\]|\\\\.)*")`).exec(body);
+    if (!match) continue;
+    try {
+      out[key] = JSON.parse(match[1]!) as unknown;
+    } catch {
+      // a half-written string: that field is simply missing
+    }
   }
-  const text_ = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
-  const cause = text_(parsed.cause);
-  if (!cause) return null;
-  const condition = text_(parsed.condition) || null;
-  const instead = text_(parsed.instead) || null;
-  if (!validatePitfall({ cause, condition, instead }).ok) return null;
-  const experimentResult = text_(parsed.experimentResult);
-  if (!experimentResult) return null;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Reads the autopsy answer and says what it had to do to it. A death with a stated cause is always recorded: what is
+ * wrong with the rest is repaired or dropped, never a reason to throw the whole answer away (soak r3 lost a life's
+ * lesson to a rejected answer whose cause was fine).
+ *
+ * - no JSON at all, or no `cause` → null (the death fact alone is recorded by the caller);
+ * - JSON cut off or wrapped in prose → the fields that arrived whole are used;
+ * - `condition` / `instead` that are a blanket ban, or an `instead` with no `condition` → both dropped, the rest kept;
+ * - no `experimentResult` → {@link EXPERIMENT_UNANSWERED}.
+ */
+export function readAutopsy(text: string): { report: AutopsyReport | null; issues: string[] } {
+  const issues: string[] = [];
+  let parsed: Record<string, unknown> | null = null;
+  const raw = extractJson(text);
+  if (raw) {
+    try {
+      const value = JSON.parse(raw) as unknown;
+      if (typeof value === "object" && value !== null && !Array.isArray(value)) parsed = value as Record<string, unknown>;
+      else issues.push("json is not an object");
+    } catch {
+      issues.push("json does not parse");
+    }
+  } else if (text.includes("{")) issues.push("json is cut off");
+  else issues.push("no json");
+  if (!parsed) {
+    parsed = salvageFields(text);
+    if (parsed) issues.push("fields salvaged from broken json");
+  }
+  if (!parsed) return { report: null, issues };
+  const str = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+  const cause = str(parsed.cause);
+  if (!cause) {
+    issues.push("cause is empty");
+    return { report: null, issues };
+  }
+  let condition = str(parsed.condition) || null;
+  let instead = str(parsed.instead) || null;
+  const pitfall = validatePitfall({ cause, condition, instead });
+  if (!pitfall.ok) {
+    issues.push(...pitfall.issues.map((issue) => `dropped condition/instead: ${issue}`));
+    condition = null;
+    instead = null;
+  }
+  let experimentResult = str(parsed.experimentResult);
+  if (!experimentResult) {
+    issues.push("experimentResult is empty");
+    experimentResult = EXPERIMENT_UNANSWERED;
+  }
   return {
-    cause,
-    detail: text_(parsed.detail),
-    condition,
-    instead,
-    bottleneck: text_(parsed.bottleneck) || null,
-    experimentResult,
-    playbook: text_(parsed.playbook),
+    report: { cause, detail: str(parsed.detail), condition, instead, bottleneck: str(parsed.bottleneck) || null, experimentResult, playbook: str(parsed.playbook) },
+    issues,
   };
 }
 
+/** The autopsy answer as a report, or null when it has no stated cause (see {@link readAutopsy}). */
+export function parseAutopsy(text: string): AutopsyReport | null {
+  return readAutopsy(text).report;
+}
 function emptyState(): EvolutionState {
   return {
     version: 1,

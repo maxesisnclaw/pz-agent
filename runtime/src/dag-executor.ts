@@ -10,10 +10,11 @@
  */
 
 import { BridgeError } from "./bridge-client";
-import type { ActiveMove, BridgeApi, DoorEntry, GameItem, PlayerState, WorldContainer, ZombieSighting } from "./bridge-types";
+import type { ActiveMove, BridgeApi, DoorEntry, GameItem, PlayerState, RipClothingReply, WorldContainer, ZombieSighting } from "./bridge-types";
 import { AbortedError, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import {
   askTargetAction,
+  implicitWhileFor,
   DAG_EVENTS,
   DMN_LABELS,
   EVENT_LABELS,
@@ -32,7 +33,7 @@ import {
   type WhileThinkingAction,
 } from "./plan-dag";
 import { bestMeleeWeapon, STOMP_RANGE, swingRange, usableWeapon } from "./skills/combat";
-import { containerFreeWeight, isFluidContainer, isFloorContainer, isVehicleContainer } from "./items";
+import { containerFreeWeight, isFluidContainer, isFloorContainer, isUsableBandage, isVehicleContainer } from "./items";
 import { bleedingParts, isWalledOff, zombiesWithin } from "./world";
 
 export const DEFAULT_PLAN_POLL_MS = 250;
@@ -97,6 +98,10 @@ interface ActionOutcome {
 }
 
 const CARRIED = "inventory";
+/** A dressing or a garment this close is taken when the character bleeds with nothing to dress with (the loot panel's own reach is about two tiles). */
+const NEARBY_SUPPLY_RADIUS = 2;
+/** How many garments are torn for one bandage step when the rags keep coming out dirty. */
+const DRESSING_ATTEMPTS = 3;
 /**
  * A second zombie this close while the first is still on its feet is a crowd: the plan's `zombie_2plus` branch decides.
  * 2.2 was too late (soak r2, generations 1 and 2 both died to two zombies that were already on the character with 6–8
@@ -196,8 +201,8 @@ const CODE_WORDS: Record<string, string> = {
   not_a_window: "那是门不是窗",
   player_dead: "人已经不在了",
   no_safehouse: "还没登记安全屋",
-  no_rippable_cloth: "身上没有能撕的棉质衣物或床单（穿在身上的撕不了，要先脱下来或去柜子里找）",
-  not_rippable: "那件东西撕不了（只有没穿着的棉布衣物和床单能撕成布条）",
+  no_rippable_cloth: "身上和脚边都没有能撕的棉质衣物或床单（鞋、背包、帽子不撕；危急时会先脱身上的棉布衣服再撕）",
+  not_rippable: "那件东西撕不了（只有棉布衣物和床单能撕成布条，穿着的会先脱下来）",
   cannot_rip: "游戏说现在撕不了这件",
   rip_refused: "游戏没接撕布条的动作",
   overweight: "背包已经接近负重上限，再拿会走不动",
@@ -469,7 +474,7 @@ export class DagExecutor {
             await this.suspendDmn(node, plan);
             continue;
           }
-          await this.suspend(node, outcome.event, outcome.whileOverride ?? askTargetAction(target) ?? plan.defaultWhileThinking, outcome.source, outcome.note);
+          await this.suspend(node, outcome.event, outcome.whileOverride ?? askTargetAction(target) ?? implicitWhileFor(outcome.event, plan.defaultWhileThinking), outcome.source, outcome.note);
           continue;
         }
         this.jumpTo(plan, target);
@@ -577,6 +582,9 @@ export class DagExecutor {
     // Two zombies on the character (soak r2: both deaths): the answer is a short sprint that buys distance first, and the
     // thinking layer is told once that has had a moment to take effect (or after 1.5 s), so the picture it reads is the one
     // after the sprint, not the one with both of them in arm's reach.
+    // a step that has ended on two zombies (or finished while they closed in) has nothing left to "finish": holding for it is
+    // standing still between them
+    if (event === "zombie_2plus" && whileThinking === "hold_and_finish") whileThinking = "kite_sprint";
     const pairSprint = event === "zombie_2plus" && (whileThinking === "kite_away" || whileThinking === "kite_sprint");
     if (pairSprint) whileThinking = "kite_sprint";
     this.thinking = true;
@@ -692,7 +700,8 @@ export class DagExecutor {
     if (!emergency) return;
     this.log("plan_dmn_emergency", { action, event: emergency.event, ms: this.clock.now() - startedAt });
     this.rememberLive(emergency);
-    let whileAction = plan.defaultWhileThinking;
+    // the node's own exit for that event (an implicit zombie_2plus / bleeding exit never inherits a stand-and-fight), not the bare default
+    let whileAction = askTargetAction(node.branches[emergency.event]) ?? implicitWhileFor(emergency.event, plan.defaultWhileThinking);
     if (whileAction === "hold_and_finish") whileAction = emergency.event === "zombie_1" ? "shove_or_fight" : emergency.event === "zombie_2plus" ? "kite_away" : "stand_still";
     await this.suspend(node, emergency.event, whileAction, "live", null, `${DMN_LABELS[action]}时遇到“${EVENT_LABELS[emergency.event]}”，先${WHILE_THINKING_LABELS[whileAction]}，重新规划中`);
   }
@@ -1545,18 +1554,31 @@ export class DagExecutor {
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
         if (httpCode(error) === "missing_supplies") {
-          // no dressing on the character: tear a spare cotton garment or sheet into rags, then dress the wound with them
-          const ripped = await this.ripClothing(undefined, signal);
-          if (!ripped.ok) notes.push(`包扎：${codeWordOf(ripped)}`);
-          else {
+          // no dressing on the character: get one. A carried spare cotton garment or sheet is torn into rags; failing that a
+          // dressing or a garment lying within two tiles (a wardrobe, a corpse at the feet) is taken and torn; failing that
+          // the character takes off the least important thing it wears and tears that (soak r3: two characters bled to death
+          // wearing cotton shirts with a corpse in clothes at their feet)
+          for (let attempt = 0; attempt < DRESSING_ATTEMPTS; attempt++) {
+            const ripped = await this.dressingSupply(signal);
+            if (!ripped.ok) {
+              notes.push(`包扎：${codeWordOf(ripped)}`);
+              break;
+            }
             notes.push(ripped.note);
             try {
               await this.bridge.bandage();
               if (await this.waitIdle(signal)) done += 1;
               else notes.push("包扎超时");
+              break;
             } catch (again) {
               if (notInGame(again)) throw new AbortedError();
+              // every rag came out dirty (a bloody garment): a dirty rag is no dressing, so the next garment is torn
+              if (httpCode(again) === "missing_supplies" && attempt + 1 < DRESSING_ATTEMPTS) {
+                notes.push("撕出来的布条全是脏的，换一件再撕");
+                continue;
+              }
               notes.push(`包扎：${httpCode(again) ? codeWord(httpCode(again)!) : (again as Error).message}`);
+              break;
             }
           }
         } else notes.push(`包扎：${httpCode(error) ? codeWord(httpCode(error)!) : (error as Error).message}`);
@@ -1587,13 +1609,74 @@ export class DagExecutor {
   }
 
   /**
-   * Tears one carried, not-worn cotton garment or sheet into `Base.RippedSheets` through the game's own craft recipe.
-   * Without an item id the bridge picks the one least worth keeping (a sheet, then a spare for an already-filled slot).
+   * Where a dressing comes from when the character has none and is bleeding, in the order that costs the least time:
+   * a spare garment or sheet in the bags (torn at once); a dressing or a garment within two tiles (a wardrobe, a corpse
+   * at the feet) taken and torn; at last the least important thing the character wears, taken off and torn.
    */
-  private async ripClothing(itemId: number | undefined, signal: AbortSignal): Promise<ActionOutcome> {
-    let reply;
+  private async dressingSupply(signal: AbortSignal): Promise<ActionOutcome> {
+    const carried = await this.ripClothing(undefined, signal, { allowEquipped: false });
+    if (carried.ok || carried.code !== "no_rippable_cloth") return carried;
+    const nearby = await this.nearbyDressing(signal);
+    if (nearby?.ok) return nearby;
+    const worn = await this.ripClothing(undefined, signal, { allowEquipped: true });
+    if (worn.ok) return worn;
+    return nearby && nearby.code !== "nothing_nearby" ? nearby : worn;
+  }
+
+  /** A clean dressing or a garment that is not too dirty to tear into clean rags, within two tiles: take it into the bags and use it. */
+  private async nearbyDressing(signal: AbortSignal): Promise<ActionOutcome | null> {
+    const found = await this.bridge.containers(NEARBY_SUPPLY_RADIUS, { includeCorpses: true, includeFloor: true }).catch((error: unknown) => {
+      if (notInGame(error)) throw new AbortedError();
+      return null;
+    });
+    if (!found) return null;
+    const filth = (item: GameItem): number => (item.clothing?.dirtiness ?? 0) + (item.clothing?.bloodLevel ?? 0);
+    const picks: Array<{ from: string; item: GameItem; dressing: boolean; cost: number }> = [];
+    for (const container of found.containers) {
+      if (/^(vehicle|veh):/.test(container.containerKey) || container.distance > NEARBY_SUPPLY_RADIUS + 0.5) continue;
+      for (const item of container.items ?? []) {
+        if (item.favorite) continue;
+        if (isUsableBandage(item)) picks.push({ from: container.containerKey, item, dressing: true, cost: container.distance });
+        // a corpse's clothes are all "worn" (rippableWorn): taking them out of the body's container is an ordinary transfer
+        else if ((item.rippable ?? item.rippableWorn) !== undefined && filth(item) < 70) picks.push({ from: container.containerKey, item, dressing: false, cost: 10 + container.distance + filth(item) / 10 - (item.rippable === "RipSheets" ? 5 : 0) });
+      }
+    }
+    picks.sort((a, b) => a.cost - b.cost);
+    const pick = picks[0];
+    if (!pick) return { ok: false, note: "两格内没有现成的敷料或能撕的布", code: "nothing_nearby" };
     try {
-      reply = await this.bridge.ripClothing(itemId !== undefined ? { itemId } : {});
+      await this.bridge.transferItem({ itemId: pick.item.id, from: pick.from, to: CARRIED });
+    } catch (error) {
+      if (notInGame(error)) throw new AbortedError();
+      return { ok: false, note: `拿不到 ${pick.item.name}：${httpCode(error) ? codeWord(httpCode(error)!) : (error as Error).message}`, code: httpCode(error) ?? "transfer_failed" };
+    }
+    if (!(await this.waitIdle(signal, 15_000))) return { ok: false, note: `拿 ${pick.item.name} 一直没拿到手`, code: "transfer_stalled" };
+    this.log("plan_dressing_taken", { item: pick.item.id, name: pick.item.name, from: pick.from, dressing: pick.dressing });
+    if (pick.dressing) return { ok: true, note: `从脚边拿了 ${pick.item.name}` };
+    const ripped = await this.ripClothing(pick.item.id, signal, { allowEquipped: false });
+    return ripped.ok ? { ok: true, note: `从脚边拿了 ${pick.item.name}，${ripped.note}` } : ripped;
+  }
+
+  /**
+   * Tears one cotton garment or sheet into `Base.RippedSheets` through the game's own craft recipe. Without an item id the
+   * bridge picks the one least worth keeping (a sheet, then a spare for an already-filled slot). The recipe wants the garment
+   * off the body, so one that is worn (an explicit id, or the best candidate when nothing carried is loose) is taken off first
+   * with the game's own take-off action and then torn.
+   */
+  private async ripClothing(itemId: number | undefined, signal: AbortSignal, options: { allowEquipped?: boolean } = {}): Promise<ActionOutcome> {
+    const allowEquipped = options.allowEquipped ?? true;
+    const ask = async (id: number | undefined): Promise<RipClothingReply> => this.bridge.ripClothing({ ...(id !== undefined ? { itemId: id } : {}), ...(allowEquipped ? { allowEquipped: true } : {}) });
+    let reply: RipClothingReply;
+    let tookOff: string | null = null;
+    try {
+      reply = await ask(itemId);
+      if (reply.step === "unequip") {
+        if (reply.accepted === false) return { ok: false, note: `脱不下 ${reply.itemName}`, code: "unequip_refused" };
+        tookOff = reply.itemName;
+        this.log("plan_rip_unequip", { item: reply.itemId, name: reply.itemName });
+        if (!(await this.waitIdle(signal, 15_000))) return { ok: false, note: `脱 ${reply.itemName} 一直没脱完`, code: "unequip_stalled" };
+        reply = await ask(reply.itemId);
+      }
     } catch (error) {
       if (notInGame(error)) throw new AbortedError();
       const code = httpCode(error);
@@ -1605,9 +1688,8 @@ export class DagExecutor {
     if (!idle) return { ok: false, note: "撕布条一直没做完" };
     const inventory = await this.bridge.inventory().catch(() => null);
     const rags = inventory ? inventory.items.filter((entry) => entry.medical?.canBandage === true && !/Dirty/i.test(entry.fullType)).length : null;
-    return { ok: true, note: `把 ${reply.itemName} 撕成了碎布条${rags !== null ? `（身上现有 ${rags} 条能当绷带的布）` : ""}` };
+    return { ok: true, note: `${tookOff ? `脱下 ${tookOff} 后` : ""}把 ${reply.itemName} 撕成了碎布条${rags !== null ? `（身上现有 ${rags} 条能当绷带的布）` : ""}` };
   }
-
   private async sleep(bedKey: string | undefined, signal: AbortSignal): Promise<ActionOutcome> {
     let state = await this.state(signal);
     if (state.isAsleep) return { ok: true, note: "本来就睡着" };

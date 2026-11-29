@@ -12,7 +12,7 @@ import {
   EvolutionLedger,
   GenerationCycle,
   GENERATIONS_FILE,
-  parseAutopsy,
+  readAutopsy,
   saveNameOf,
   type DeathSnapshot,
   type GenerationStatus,
@@ -266,8 +266,11 @@ export async function startDaemon(config: RuntimeConfig) {
       actions: facts.actions,
     };
     const answer = await brain.autopsy(deathFactsText(death)).catch(() => "");
-    const report = answer ? parseAutopsy(answer) : null;
-    if (answer && !report) log("autopsy_rejected", { chars: answer.length, head: answer.slice(0, 200) });
+    const read = answer ? readAutopsy(answer) : { report: null, issues: [] as string[] };
+    const report = read.report;
+    // what was wrong with the answer is on record either way: a repaired one is still stored, a rejected one says why
+    if (answer && !report) log("autopsy_rejected", { chars: answer.length, issues: read.issues, head: answer.slice(0, 200), tail: answer.slice(-200) });
+    else if (report && read.issues.length > 0) log("autopsy_repaired", { chars: answer.length, issues: read.issues });
     const status = await cycle.onDeath(death, report);
     log("generation_after_death", { generation: status.generation, dead: status.dead, endsAt: status.countdownEndsAt, remainingSec: status.countdownRemainingSec });
   }

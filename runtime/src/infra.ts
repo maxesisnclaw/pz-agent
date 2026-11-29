@@ -36,11 +36,22 @@ export type LogFn = (event: string, data?: Record<string, unknown>) => void;
 
 export const silentLog: LogFn = () => {};
 
+/**
+ * One JSON line: the time and the event name come first and are never overwritten. A payload key that collides with them
+ * (`plan_wake_l2` carries the plan's own `event`, and spreading it over the entry made the top-level name read
+ * "zombie_2plus" instead of "plan_wake_l2" all through the soak-r3 log) is kept under `data_<key>`.
+ */
+export function logLine(event: string, data: Record<string, unknown> = {}): string {
+  const entry: Record<string, unknown> = { t: new Date().toISOString(), event };
+  for (const [key, value] of Object.entries(data)) entry[key === "event" || key === "t" ? `data_${key}` : key] = value;
+  return JSON.stringify(entry);
+}
+
 /** JSON-lines logger: every entry is appended to `file` and mirrored to the console. */
 export function createLogger(file: string | null, mirror = true): LogFn {
   if (file) mkdirSync(dirname(file), { recursive: true });
   return (event, data = {}) => {
-    const line = JSON.stringify({ t: new Date().toISOString(), event, ...data });
+    const line = logLine(event, data);
     if (file) appendFileSync(file, `${line}\n`, "utf8");
     if (mirror) console.log(line);
   };

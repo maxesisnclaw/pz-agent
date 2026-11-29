@@ -107,7 +107,7 @@ export class BridgeClient implements BridgeApi {
     return this.request<InventorySnapshot>("GET", "/inventory");
   }
   containers(radius = 4, options: ContainersOptions = {}) {
-    const flags = (options.includeFloor ? "&includeFloor=true" : "") + (options.includeVehicles ? "&includeVehicles=true" : "");
+    const flags = (options.includeFloor ? "&includeFloor=true" : "") + (options.includeVehicles ? "&includeVehicles=true" : "") + (options.includeCorpses ? "&includeCorpses=true" : "");
     return this.request<ContainersReply>("GET", `/containers?radius=${clampRadius(radius, 24)}${flags}`);
   }
   doors(radius = 5, query: DoorsQuery = {}) {
@@ -141,8 +141,11 @@ export class BridgeClient implements BridgeApi {
   bandage() {
     return this.request<QueuedReply>("POST", "/action/bandage", {});
   }
-  ripClothing(args: { itemId?: number } = {}) {
+  ripClothing(args: { itemId?: number; allowEquipped?: boolean } = {}) {
     return this.request<RipClothingReply>("POST", "/action/rip_clothing", args);
+  }
+  unequipItem(itemId: number) {
+    return this.request<QueuedReply & { itemId?: number; name?: string; alreadyOff?: boolean }>("POST", "/action/unequip_item", { itemId });
   }
   sitRest(sit: boolean) {
     return this.request<QueuedReply>("POST", "/action/sit_rest", { sit });

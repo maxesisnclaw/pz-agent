@@ -22,14 +22,19 @@ public final class ContainersReport {
     private ContainersReport() { }
 
     public static Map<String, Object> build(IsoPlayer player, int radius, boolean includeFloor, boolean includeVehicles) {
-        List<WorldContainers.Found> found = WorldContainers.near(player, radius, includeFloor, includeVehicles);
+        return build(player, radius, includeFloor, includeVehicles, false);
+    }
+
+    public static Map<String, Object> build(IsoPlayer player, int radius, boolean includeFloor, boolean includeVehicles,
+                                            boolean includeCorpses) {
+        List<WorldContainers.Found> found = WorldContainers.near(player, radius, includeFloor, includeVehicles, includeCorpses);
         found.sort(Comparator.comparingDouble(WorldContainers.Found::distance));
         List<Map<String, Object>> containers = new ArrayList<>();
         for (WorldContainers.Found entry : found) {
             containers.add(entry.floorItems() != null ? describeFloor(entry) : describe(entry));
         }
         return Json.obj("radius", radius, "includeFloor", includeFloor, "includeVehicles", includeVehicles,
-                "count", containers.size(), "containers", containers);
+                "includeCorpses", includeCorpses, "count", containers.size(), "containers", containers);
     }
 
     private static Map<String, Object> describe(WorldContainers.Found entry) {

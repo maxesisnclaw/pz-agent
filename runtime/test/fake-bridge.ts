@@ -1,4 +1,4 @@
-﻿import { BridgeError } from "../src/bridge-client";
+import { BridgeError } from "../src/bridge-client";
 import type {
   ActiveMove,
   AttackReply,
@@ -102,6 +102,8 @@ export class FakeBridge implements BridgeApi {
   invisibleClimbMs: number | null = null;
   /** The next this-many walks end `aborted_stuck` at once (a doorway animation, a hit-stun), with the diagnosis below. */
   stuckWalks = 0;
+  /** The next this-many rips yield dirty rags (a bloody garment). */
+  dirtyRips = 0;
   walkDiagnosis: ActiveMove["diagnosis"] | null = null;
   private pending: Array<{ action: QueuedAction; apply: () => void; due: number }> = [];
   private moveCounter = 0;
@@ -263,7 +265,7 @@ export class FakeBridge implements BridgeApi {
     this.record("containers", radius);
     this.containerOptionsSeen.push(options);
     const list = this.containerList
-      .filter((entry) => (options.includeFloor || !entry.containerKey.startsWith("floor:")) && (options.includeVehicles || !/^(vehicle|veh):/.test(entry.containerKey)))
+      .filter((entry) => (options.includeFloor || !entry.containerKey.startsWith("floor:")) && (options.includeVehicles || !/^(vehicle|veh):/.test(entry.containerKey)) && (options.includeCorpses || !entry.containerKey.startsWith("corpse:")))
       .map((entry) => ({ ...entry, distance: Math.hypot(entry.x - this.player.x, entry.y - this.player.y) }))
       .filter((entry) => entry.distance <= radius)
       .sort((a, b) => a.distance - b.distance)
@@ -430,7 +432,8 @@ export class FakeBridge implements BridgeApi {
   async bandage(): Promise<QueuedReply> {
     this.record("bandage");
     if (!this.player.injuries.some((entry) => entry.bleeding)) this.http("/action/bandage", "no_wounds");
-    const bandage = this.inventoryItems.find((entry) => entry.medical?.canBandage);
+    // the game's own test: a dirty rag (Base.RippedSheetsDirty) is no dressing
+    const bandage = this.inventoryItems.find((entry) => entry.medical?.canBandage && !entry.fullType.includes("Dirty"));
     if (!bandage) this.http("/action/bandage", "missing_supplies");
     this.queue("ISApplyBandage", () => {
       this.inventoryItems = this.inventoryItems.filter((entry) => entry.id !== bandage.id);
@@ -439,19 +442,48 @@ export class FakeBridge implements BridgeApi {
     return { ok: true, accepted: true };
   }
 
-  async ripClothing(args: { itemId?: number } = {}): Promise<RipClothingReply> {
+  async ripClothing(args: { itemId?: number; allowEquipped?: boolean } = {}): Promise<RipClothingReply> {
     this.record("ripClothing", args);
-    const target = args.itemId !== undefined ? this.inventoryItems.find((entry) => entry.id === args.itemId) : this.inventoryItems.find((entry) => entry.rippable && !entry.equipped);
+    let target = args.itemId !== undefined ? this.inventoryItems.find((entry) => entry.id === args.itemId) : this.inventoryItems.find((entry) => entry.rippable && !entry.equipped);
     if (args.itemId !== undefined && !target) this.http("/action/rip_clothing", "item_not_found");
+    if (!target && args.allowEquipped) target = this.inventoryItems.find((entry) => entry.rippableWorn && entry.equipped);
     if (!target) this.http("/action/rip_clothing", "no_rippable_cloth");
-    if (!target.rippable || target.equipped) this.http("/action/rip_clothing", "not_rippable");
-    const sheets = target.rippable === "RipSheets";
+    if (target.equipped) {
+      // worn: the take-off is queued, the craft only once the garment is off (the recipe says IsNotWorn)
+      if (!args.allowEquipped || !target.rippableWorn) this.http("/action/rip_clothing", "not_rippable");
+      const worn = target;
+      this.queue("ISUnequipAction", () => {
+        worn.equipped = false;
+        worn.rippable = worn.rippableWorn;
+        delete worn.rippableWorn;
+        this.bump();
+      });
+      return { ok: true, accepted: true, itemId: worn.id, itemName: worn.name, step: "unequip", ripAfterUnequip: true, recipe: "RipClothing" };
+    }
+    if (!target.rippable) this.http("/action/rip_clothing", "not_rippable");
+    const ripped = target;
+    const sheets = ripped.rippable === "RipSheets";
     this.queue("ISHandcraftAction", () => {
-      this.inventoryItems = this.inventoryItems.filter((entry) => entry.id !== target.id);
+      this.inventoryItems = this.inventoryItems.filter((entry) => entry.id !== ripped.id);
       const base = 9000 + this.inventoryItems.length;
-      for (let n = 0; n < (sheets ? 10 : 2); n++) this.inventoryItems.push(item(base + n, "RippedSheets", "Ripped Sheets", "Household", 0.1, { medical: { canBandage: true, bandagePower: 2 } }));
+      // a garment that is mostly filth tears into dirty rags
+      const dirty = this.dirtyRips > 0;
+      if (dirty) this.dirtyRips -= 1;
+      for (let n = 0; n < (sheets ? 10 : 2); n++) this.inventoryItems.push(item(base + n, dirty ? "RippedSheetsDirty" : "RippedSheets", dirty ? "Dirty Ripped Sheets" : "Ripped Sheets", "Household", 0.1, { medical: { canBandage: true, bandagePower: 2 } }));
     });
-    return { ok: true, accepted: true, itemId: target.id, itemName: target.name, recipe: target.rippable, expectedOutput: { fullType: "Base.RippedSheets", count: sheets ? 10 : null } };
+    return { ok: true, accepted: true, itemId: ripped.id, itemName: ripped.name, step: "rip", recipe: ripped.rippable!, expectedOutput: { fullType: "Base.RippedSheets", count: sheets ? 10 : null } };
+  }
+
+  async unequipItem(itemId: number): Promise<QueuedReply & { itemId?: number; name?: string; alreadyOff?: boolean }> {
+    this.record("unequipItem", itemId);
+    const worn = this.inventoryItems.find((entry) => entry.id === itemId);
+    if (!worn) this.http("/action/unequip_item", "item_not_found", 404);
+    if (!worn.equipped) return { ok: true, accepted: true, alreadyOff: true, itemId, name: worn.name };
+    this.queue("ISUnequipAction", () => {
+      worn.equipped = false;
+      this.bump();
+    });
+    return { ok: true, accepted: true, alreadyOff: false, itemId, name: worn.name };
   }
 
   async sitRest(sit = true): Promise<QueuedReply> {

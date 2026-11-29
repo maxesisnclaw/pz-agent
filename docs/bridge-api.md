@@ -295,9 +295,33 @@ instead (`coveredParts`, `holes`, `patches`, `dirtiness`). Observe the result in
 
 Denim and leather (`RipDenimClothing`, needs scissors or a knife, yields `DenimStrips`/`LeatherStrips`) are not offered.
 `/inventory` items carry `rippable: "RipClothing" | "RipSheets"` when they qualify. Errors: `404 item_not_found`,
-`409 not_rippable` (worn, or neither cotton clothing nor a sheet), `409 no_rippable_cloth` (nothing carried qualifies),
+`409 not_rippable` (worn without `allowEquipped`, or neither cotton clothing nor a sheet), `409 no_rippable_cloth` (nothing carried qualifies),
 `409 cannot_rip` (the game's own check says no right now), `500 recipe_missing`.
 
+#### 0.5.3: a worn garment is taken off first, then torn
+Soak r3 (66.6 min, five deaths) lost two characters that bled to death wearing cotton shirts, because the recipe says `IsNotWorn`
+and this route used to refuse a worn garment. 0.5.3 keeps the craft exactly as above and adds the missing first step:
+
+* `POST /action/unequip_item {"itemId":123}` — takes a worn garment (or a held item) off with the game's own `ISUnequipAction`
+  (`ISInventoryPaneContextMenu.unequipItem`: `ISTimedActionQueue.add(ISUnequipAction:new(playerObj, item, 50))`;
+  `ISUnequipAction:complete()` → `character:removeWornItem(item)`, the item stays in the main inventory). Reply
+  `{accepted, alreadyOff, itemId, name, queued[]}`; `alreadyOff:true` when it was not worn. Errors: `404 item_not_found`.
+* `POST /action/rip_clothing {"itemId"?, "allowEquipped"?:true}` — with `allowEquipped:true` a worn cotton garment (the item
+  carries `rippableWorn:"RipClothing"` in `/inventory`; never footwear, hats, gloves, belts, bags, jewellery, worn bandages) is
+  taken off and the reply is `{step:"unequip", ripAfterUnequip:true, accepted, itemId, itemName, recipe, queued[]}` — **the craft is
+  not queued yet**: `HandcraftLogic.canPerformCurrentRecipe()` is checked when the craft is queued, and a worn garment fails it. Wait
+  until `/state.currentActions` is empty and call again (same `itemId`, or none) to get `step:"rip"` and the craft. Without
+  `allowEquipped` a worn garment is still `409 not_rippable` (`wornButRippable:true` and a `hint`). With no `itemId` and nothing
+  carried-and-loose, `allowEquipped:true` picks the worn garment least worth keeping: underwear and socks, then tank tops and shirts,
+  then trousers/skirts/dresses, then the rest; every rag `RecipeCodeOnCreate.ripClothing` makes is dirty with the odds
+  `min(dirtiness + blood, 100) %` (read from its bytecode), so a clean garment beats a bloody one (`clothing.dirtiness`,
+  `clothing.bloodLevel` are in `/inventory` for that). `409 no_rippable_cloth` now carries `wornRippable` (how many worn garments qualify).
+* `GET /containers?...&includeCorpses=true` — dead bodies on nearby tiles as `type:"corpse"` containers keyed
+  `corpse:x,y,z:i` (`IsoDeadBody.getContainer()`, the container the loot panel lists; its type is `inventorymale`/`inventoryfemale`).
+  `transfer_item` takes from it like from a wardrobe (`luautils.walkToContainer` special-cases an `IsoDeadBody` parent). Everything a
+  corpse wears is listed with `equipped:true` and `rippableWorn`, and is mostly filthy (dirt + blood are in `clothing`).
+* Real-machine check (B42.22.2, bridge 0.5.3, a single-player Apocalypse save): a worn pair of skinny trousers → `rip_clothing
+  {allowEquipped}` → `step:"unequip"` (worn → off) → `step:"rip"` → garment gone, three clean `Base.RippedSheets` (`canBandage`).
 ### `POST /action/sit_rest`
 `{"sit":true}` / `{"sit":false}` — same calls as the vanilla key binding: `reportEvent("EventSitOnGround")` /
 `StopAllActionQueue()` + `setVariable("forceGetUp", true)`. Poll `/state.sitting`.

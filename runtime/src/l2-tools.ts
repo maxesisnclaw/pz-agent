@@ -56,8 +56,8 @@ const ACTION_GRAMMAR = [
   "store_loot{containerKey?} 把身上不用的东西放进箱子；",
   "equip_weapon{itemId?} 拿武器（不填=身上最好的近战）；",
   "wear_clothing{itemId?} 穿衣物或背包（不填=身上第一件能穿的）；",
-  "rip_clothing{itemId?} 把身上没穿着的棉质衣物/床单撕成碎布条（Ripped Sheets，能直接当绷带用；不填=自动挑最不要紧的那件；穿在身上的撕不了）；",
-  "maintain_needs{eat?,drink?,bandage?} 吃喝包扎，不填=按体征判断；流血而身上没绷带时它会自己先撕一件多余的布料再包。",
+  "rip_clothing{itemId?} 把棉质衣物/床单撕成碎布条（Ripped Sheets，能直接当绷带用；不填=自动挑最不要紧的那件；穿在身上的会先自己脱下来再撕，鞋和背包不撕）；",
+  "maintain_needs{eat?,drink?,bandage?} 吃喝包扎，不填=按体征判断；流血而身上没绷带时它会自己凑敷料再包：先撕背包里多余的布，没有就拿脚边两格内的现成敷料/尸体和箱子里的衣服，再没有就脱下身上最不要紧的棉布衣服（袜子/内衣/T恤/衬衫，不脱鞋）撕了包。",
   "sleep{bedKey?} 上床睡觉；watch_tv{tvKey?} 开电视；wait{seconds?,sit?} 原地等，sit=坐下。",
 ].join("\n");
 
@@ -125,7 +125,7 @@ export const SUBMIT_PLAN_PARAMETERS = Type.Object({
       on: Type.Optional(
         Type.Record(Type.String(), Type.String(), {
           description:
-            "这一步遇到情况时去哪：键是 ok / blocked / zombie_1 / zombie_2plus / zombie_unaware / spotted / bleeding / low_endurance；值是后面某一步的 id（不能是这一步自己，也不能指前面的步骤），或 ask_l2:<空档动作>。空档动作只有 kite_away / kite_sprint / shove_or_fight / close_nearest_door / climb_escape_window / hold_and_finish / stand_still 这几个词。不要指向这一步自己（例如打架那一步写 spotted: “n1”）、也不要指前面的步骤，那会被拒绝；后面的步骤想回到前面做过的事，把那种分歧写成 ask_l2:<空档动作>，让下一次交新图。只写你在意的几条，其它会自动补：ok 走下一步，突发默认交给 ask_l2",
+            "这一步遇到情况时去哪：键是 ok / blocked / zombie_1 / zombie_2plus / zombie_unaware / spotted / bleeding / low_endurance；值是后面某一步的 id（不能是这一步自己，也不能指前面的步骤），或 ask_l2:<空档动作>。空档动作只有 kite_away / kite_sprint / shove_or_fight / close_nearest_door / climb_escape_window / hold_and_finish / stand_still 这几个词。不要指向这一步自己（例如打架那一步写 spotted: “n1”）、也不要指前面的步骤，那会被拒绝；后面的步骤想回到前面做过的事，把那种分歧写成 ask_l2:<空档动作>，让下一次交新图。只写你在意的几条，其它会自动补：ok 走下一步，突发默认交给 ask_l2；default_while_thinking 是 shove_or_fight 时，没写的 zombie_2plus / bleeding 也不会跟着硬刚，自动按 ask_l2:kite_sprint 处理（真想硬刚多只，显式写 ask_l2:shove_or_fight）",
         }),
       ),
     }),

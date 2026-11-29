@@ -216,6 +216,18 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
 * **One model call per run.** `submit_plan` returns `terminate: true` when the plan was accepted, so pi ends the run after the tool batch
   instead of feeding the result back for a closing sentence (measured live 2026-11-29: every run was `llmCalls=2`, doubling latency and
   cache reads). A refused plan keeps the run going so the model can fix it. The plan's one-line `reason` is the feed's decision line.
+* **Soak r3 → r4 fixes (bridge 0.5.3).** (1) A bleeding character always finds cloth: `maintain_needs{bandage}` without a dressing tears a
+  carried spare garment or sheet; else takes a dressing or a tearable garment from a box / corpse / floor pile within two tiles
+  (`containers(2, {includeCorpses, includeFloor})`, skipping anything with dirt + blood ≥ 70, which tears into dirty rags); else takes the
+  least important worn cotton garment off (`rip_clothing{allowEquipped:true}` → `step:"unequip"`, idle, again → `step:"rip"`; never shoes,
+  bags, hats) and tears that; up to three garments when the rags come out dirty. `rip_clothing{itemId}` on a worn garment does the
+  take-off by itself. (2) `plan-dag.ts`: an unwritten `zombie_2plus` / `bleeding` exit under a `shove_or_fight` default compiles to
+  `ask_l2:kite_sprint` (with a note to the model) instead of inheriting the fight; an explicit `ask_l2:shove_or_fight` is respected; the
+  default-mode emergency path reads the node's own exit instead of the bare default; a held (`hold_and_finish`) answer on two zombies is a
+  sprint. (3) The log line's `t`/`event` come first and are never overwritten: a payload `event` is kept as `data_event` (the executor's
+  `plan_wake_l2` carries the plan event there). (4) `readAutopsy` repairs instead of rejecting: a cut-off answer is read field by field, a
+  banned/conditionless `instead` drops only the lesson, a missing `experimentResult` becomes "本代未能验证…"; `autopsy_rejected` now
+  carries the issues and the tail, `autopsy_repaired` says what was fixed.
 * **Plan steps added in 0.5.2.** `rip_clothing{itemId?}` tears a carried, not-worn cotton garment or sheet into `Base.RippedSheets`
   (bridge `POST /action/rip_clothing`); `maintain_needs{bandage}` with nothing to dress with does it by itself and then bandages, so a
   character without bandages no longer bleeds out beside a wardrobe. `fight_nearest` waits for a zombie that is already coming (facing it,

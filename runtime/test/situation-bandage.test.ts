@@ -16,7 +16,7 @@ describe("the situation picture and dressings", () => {
     bridge.player.injuries = [{ part: "UpperArm_R", bleeding: true, bitten: true }];
     bridge.inventoryItems = [item(11, "Sheet", "窗帘布", "clothing", 0.5), item(12, "DishTowel", "抹布", "clothing", 0.2)];
     const text = (await readSituation(bridge, { radius: 8 })).text;
-    expect(text).toContain("敷料：随身没有绷带，也没有能撕的布");
+    expect(text).toContain("敷料：随身没有绷带，身上也没有能脱能撕的棉布衣服");
     expect(text).not.toContain("敷料：随身 窗帘布");
     expect(text).toContain("致命：UpperArm_R 被咬了");
     expect(text).toContain("别坐在屋里干等");

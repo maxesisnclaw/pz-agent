@@ -40,6 +40,11 @@ public final class ItemJson {
         if (rip != null) {
             json.put("rippable", rip);
         }
+        String ripWorn = RipClothingAction.wornRecipeFor(item);
+        if (ripWorn != null) {
+            // on the body right now: rip_clothing{allowEquipped:true} takes it off first (0.5.3)
+            json.put("rippableWorn", ripWorn);
+        }
         return json;
     }
 
@@ -143,6 +148,12 @@ public final class ItemJson {
             return null;
         }
         ItemBodyLocation location = item.getBodyLocation();
-        return Json.obj("bodyLocation", location == null ? null : location.toString());
+        Map<String, Object> json = Json.obj("bodyLocation", location == null ? null : location.toString());
+        if (item instanceof zombie.inventory.types.Clothing clothing) {
+            // a dirty or bloody garment tears into dirty rags, which a bandage will not take
+            json.put("dirtiness", Round.two(clothing.getDirtiness()));
+            json.put("bloodLevel", Round.two(clothing.getBloodlevel()));
+        }
+        return json;
     }
 }

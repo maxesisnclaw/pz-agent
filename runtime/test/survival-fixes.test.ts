@@ -1,4 +1,4 @@
-﻿import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { AlertLog } from "../src/alerts";
 import { ChatOutbox } from "../src/chat";
 import { describeMove, DagExecutor, PAIR_RADIUS, type PlanWake } from "../src/dag-executor";
@@ -32,7 +32,7 @@ describe("rip_clothing: a bleeding character with no bandage tears cloth into ra
     bridge.inventoryItems = [sheet(42)];
     exec.load(plan({ title: "撕床单", nodes: [{ action: { type: "rip_clothing", itemId: 42 }, label: "撕床单" }] }));
     await until(() => settled(exec), 3_000, "the rip");
-    expect(bridge.called("ripClothing")[0]!.args).toEqual({ itemId: 42 });
+    expect(bridge.called("ripClothing")[0]!.args).toEqual({ itemId: 42, allowEquipped: true });
     expect(bridge.inventoryItems.filter((entry) => entry.fullType === "Base.RippedSheets" && entry.medical?.canBandage)).toHaveLength(10);
     expect(bridge.inventoryItems.some((entry) => entry.id === 42)).toBe(false);
   });

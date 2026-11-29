@@ -6,8 +6,10 @@ import zombie.characters.IsoPlayer;
 import zombie.inventory.InventoryItem;
 import zombie.inventory.ItemContainer;
 import zombie.iso.IsoGridSquare;
+import zombie.iso.IsoMovingObject;
 import zombie.iso.IsoObject;
 import zombie.iso.IsoWorld;
+import zombie.iso.objects.IsoDeadBody;
 import zombie.iso.objects.IsoWorldInventoryObject;
 import zombie.vehicles.BaseVehicle;
 import zombie.vehicles.VehiclePart;
@@ -19,6 +21,7 @@ import java.util.Map;
 /** World containers (furniture, floor piles, vehicle trunks) with keys that survive between HTTP calls. */
 public final class WorldContainers {
     private static final String OBJECT_PREFIX = "obj:";
+    public static final String CORPSE_PREFIX = "corpse:";
     /** Pre-M2.5 vehicle key; still accepted by resolve(). */
     private static final String LEGACY_VEHICLE_PREFIX = "veh:";
     public static final String VEHICLE_PREFIX = "vehicle:";
@@ -36,11 +39,19 @@ public final class WorldContainers {
     private WorldContainers() { }
 
     public static List<Found> near(IsoPlayer player, int radius, boolean includeFloor, boolean includeVehicles) {
+        return near(player, radius, includeFloor, includeVehicles, false);
+    }
+
+    public static List<Found> near(IsoPlayer player, int radius, boolean includeFloor, boolean includeVehicles,
+                                   boolean includeCorpses) {
         List<Found> found = new ArrayList<>();
         for (IsoGridSquare square : Squares.around(player, radius)) {
             collectFromSquare(player, square, found);
             if (includeFloor) {
                 collectFloor(player, square, found);
+            }
+            if (includeCorpses) {
+                collectCorpses(player, square, found);
             }
         }
         if (includeVehicles) {
@@ -63,6 +74,26 @@ public final class WorldContainers {
                         square.getX() + 0.5, square.getY() + 0.5, square.getZ(),
                         Squares.distanceToSquare(player, square), Map.of(), null));
             }
+        }
+    }
+
+    /**
+     * A dead body is a container too: the game's loot panel lists {@code IsoDeadBody.getContainer()} for every corpse on
+     * a nearby tile (ISInventoryPage.refreshBackpacks), and {@code luautils.walkToContainer} special-cases a
+     * {@code IsoDeadBody} parent, so {@code ISInventoryTransferAction} takes from it like from a wardrobe.
+     */
+    private static void collectCorpses(IsoPlayer player, IsoGridSquare square, List<Found> found) {
+        List<IsoMovingObject> bodies = square.getStaticMovingObjects();
+        if (bodies == null) {
+            return;
+        }
+        for (int index = 0; index < bodies.size(); index++) {
+            if (!(bodies.get(index) instanceof IsoDeadBody body) || body.getContainer() == null) {
+                continue;
+            }
+            found.add(new Found(corpseKey(square, index), body.getContainer(), "corpse", "IsoDeadBody", "",
+                    body.getX(), body.getY(), square.getZ(), Squares.distance(player, body.getX(), body.getY()),
+                    Map.of("zombie", body.isZombie()), null));
         }
     }
 
@@ -122,6 +153,9 @@ public final class WorldContainers {
         if (key.startsWith(OBJECT_PREFIX)) {
             return orStale(resolveObjectKey(key), key);
         }
+        if (key.startsWith(CORPSE_PREFIX)) {
+            return orStale(resolveCorpseKey(key), key);
+        }
         if (isVehicleKey(key)) {
             return orStale(resolveVehicleKey(key).map(VehiclePart::getItemContainer), key);
         }
@@ -140,6 +174,22 @@ public final class WorldContainers {
 
     private static ItemContainer orStale(java.util.Optional<ItemContainer> container, String key) {
         return orStale(container.orElse(null), key);
+    }
+
+    private static ItemContainer resolveCorpseKey(String key) {
+        String[] parts = key.substring(CORPSE_PREFIX.length()).split(":");
+        if (parts.length != 2) {
+            throw ApiException.badRequest("malformed container key: " + key);
+        }
+        String[] xyz = parts[0].split(",");
+        IsoGridSquare square = IsoWorld.instance.currentCell.getGridSquare(
+                Integer.parseInt(xyz[0]), Integer.parseInt(xyz[1]), Integer.parseInt(xyz[2]));
+        int index = Integer.parseInt(parts[1]);
+        if (square == null || square.getStaticMovingObjects() == null || index >= square.getStaticMovingObjects().size()
+                || !(square.getStaticMovingObjects().get(index) instanceof IsoDeadBody body)) {
+            return null;
+        }
+        return body.getContainer();
     }
 
     private static ItemContainer resolveObjectKey(String key) {
@@ -207,6 +257,10 @@ public final class WorldContainers {
     public static String objectKey(IsoGridSquare square, int objectIndex, int containerSlot) {
         return OBJECT_PREFIX + square.getX() + "," + square.getY() + "," + square.getZ()
                 + ":" + objectIndex + ":" + containerSlot;
+    }
+
+    public static String corpseKey(IsoGridSquare square, int bodyIndex) {
+        return CORPSE_PREFIX + square.getX() + "," + square.getY() + "," + square.getZ() + ":" + bodyIndex;
     }
 
     public static String floorKey(IsoGridSquare square) {

@@ -10,6 +10,8 @@ import {
   isUnconditionalBan,
   MAX_CHAMPIONS,
   parseAutopsy,
+  readAutopsy,
+  EXPERIMENT_UNANSWERED,
   saveNameOf,
   validatePitfall,
   type AutopsyReport,
@@ -181,14 +183,46 @@ describe("the four-column evolution ledger", () => {
     }
   });
 
-  test("the strict autopsy reader takes one JSON object and drops bans or unanswered experiments", () => {
+  test("the autopsy reader takes one JSON object; with no cause there is nothing to record", () => {
     const good = JSON.stringify(autopsy);
     expect(parseAutopsy(good)).toEqual(autopsy);
+    expect(readAutopsy(good).issues).toEqual([]);
     expect(parseAutopsy(`好的：\n\`\`\`json\n${good}\n\`\`\``)).toEqual(autopsy);
     expect(parseAutopsy("没有 JSON")).toBeNull();
-    expect(parseAutopsy(JSON.stringify({ ...autopsy, instead: "绝不出门" }))).toBeNull();
-    expect(parseAutopsy(JSON.stringify({ ...autopsy, experimentResult: "" }))).toBeNull();
+    expect(readAutopsy("没有 JSON").issues).toContain("no json");
     expect(parseAutopsy(JSON.stringify({ ...autopsy, cause: "" }))).toBeNull();
+  });
+
+  test("a bad lesson or an unanswered experiment no longer throws the whole autopsy away (soak r3 lost a life to autopsy_rejected)", () => {
+    // a blanket ban in `instead`: the cause, detail and experiment are kept, the unusable rule is dropped
+    const banned = readAutopsy(JSON.stringify({ ...autopsy, instead: "绝不出门" }));
+    expect(banned.report).not.toBeNull();
+    expect(banned.report!.cause).toBe(autopsy.cause);
+    expect(banned.report!.experimentResult).toBe(autopsy.experimentResult);
+    expect(banned.report!.instead).toBeNull();
+    expect(banned.report!.condition).toBeNull();
+    expect(banned.issues.join(" ")).toContain("unconditional ban");
+    // an `instead` that names no condition is dropped the same way
+    expect(parseAutopsy(JSON.stringify({ ...autopsy, condition: null }))!.instead).toBeNull();
+    // no experiment answer: closed as unanswered, not rejected
+    const unanswered = readAutopsy(JSON.stringify({ ...autopsy, experimentResult: "" }));
+    expect(unanswered.report!.experimentResult).toBe(EXPERIMENT_UNANSWERED);
+    expect(unanswered.issues).toContain("experimentResult is empty");
+  });
+
+  test("an answer cut off mid-object, or wrapped in prose with stray braces, still yields the fields that arrived whole", () => {
+    const whole = JSON.stringify(autopsy);
+    const cut = whole.slice(0, whole.indexOf("\"bottleneck\"") - 1); // ends after `instead`, never closed
+    const read = readAutopsy(`尸检结果 {${cut.slice(1)}`);
+    expect(read.report).not.toBeNull();
+    expect(read.report!.cause).toBe(autopsy.cause);
+    expect(read.report!.instead).toBe(autopsy.instead);
+    expect(read.report!.experimentResult).toBe(EXPERIMENT_UNANSWERED);
+    expect(read.issues).toContain("json is cut off");
+    const halfString = `{"cause":"被围死","detail":"门口三只","experimentResult":"没写完`;
+    expect(parseAutopsy(halfString)!.cause).toBe("被围死");
+    expect(parseAutopsy(`{"cause": "流血致死", "oops": {`)!.cause).toBe("流血致死");
+    expect(parseAutopsy(`{"detail": "只有细节"}`)).toBeNull();
   });
 });
 

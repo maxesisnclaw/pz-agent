@@ -210,17 +210,22 @@ export interface GameItem {
   /** A HandWeapon (bridge 0.5.0): what the melee scoring in `skills/combat.ts` needs. */
   weapon?: { maxDamage?: number; minDamage?: number; maxRange?: number; condition?: number; conditionMax?: number; twoHanded?: boolean; ranged?: boolean };
   /** A piece of clothing (bridge 0.5.1): the body slot `wear_item` puts it in. */
-  clothing?: { bodyLocation?: string | null };
+  clothing?: { bodyLocation?: string | null; dirtiness?: number; bloodLevel?: number };
   /** The craft recipe that tears this carried, not-worn item into rags (`RipClothing` / `RipSheets`), bridge 0.5.2. */
   rippable?: "RipClothing" | "RipSheets";
+  /** A garment on the body that `rip_clothing{allowEquipped:true}` would take off and tear (bridge 0.5.3; never shoes, bags or hats). */
+  rippableWorn?: "RipClothing";
 }
 
 /** `POST /action/rip_clothing` (bridge 0.5.2): what the game was asked to tear, and what should come out. */
 export interface RipClothingReply extends QueuedReply {
   itemId: number;
   itemName: string;
+  /** 0.5.3: `rip` = the craft was queued; `unequip` = the garment was worn, its take-off was queued and the call has to be repeated once the queue is idle. */
+  step?: "rip" | "unequip";
+  ripAfterUnequip?: boolean;
   recipe: "RipClothing" | "RipSheets" | string;
-  expectedOutput: { fullType: string; count: number | null; note?: string; coveredParts?: number; holes?: number; patches?: number; dirtiness?: number };
+  expectedOutput?: { fullType: string; count: number | null; note?: string; coveredParts?: number; holes?: number; patches?: number; dirtiness?: number };
 }
 
 /** The backpack in the game's own back slot (bridge 0.4.0 `/state.backBag`). */
@@ -279,6 +284,8 @@ export interface ContainersOptions {
   includeFloor?: boolean;
   /** Vehicle trunks/glove boxes/seats as ehicle:<id>:<part> containers. */
   includeVehicles?: boolean;
+  /** Dead bodies on nearby tiles as `corpse:x,y,z:i` containers (bridge 0.5.3): their clothing can be taken and torn into rags. */
+  includeCorpses?: boolean;
 }
 
 export interface ContainersReply {
@@ -620,7 +627,9 @@ export interface BridgeApi {
   drink(args?: { itemId?: number; percent?: number }): Promise<QueuedReply>;
   bandage(): Promise<QueuedReply>;
   /** Tears a carried, not-worn garment or sheet into `Base.RippedSheets` (`/action/rip_clothing`, bridge 0.5.2); no `itemId` = the least useful one. */
-  ripClothing(args?: { itemId?: number }): Promise<RipClothingReply>;
+  ripClothing(args?: { itemId?: number; allowEquipped?: boolean }): Promise<RipClothingReply>;
+  /** Takes a worn garment / held item off (`/action/unequip_item`, bridge 0.5.3: the game's own `ISUnequipAction`). */
+  unequipItem(itemId: number): Promise<QueuedReply & { itemId?: number; name?: string; alreadyOff?: boolean }>;
   sitRest(sit: boolean): Promise<QueuedReply>;
   transferItem(args: { itemId: number; from: string; to: string }): Promise<QueuedReply>;
   doorToggle(args: DoorToggleArgs): Promise<QueuedReply>;

@@ -78,6 +78,25 @@ export function clothingGaps(state: PlayerState, items: GameItem[], inventoryKno
 }
 
 /**
+ * Dressings and tearable garments within two tiles of the character, corpses and boxes included: what `maintain_needs`
+ * would take when the character bleeds with nothing to dress with. Costs one extra look, only asked while it matters.
+ */
+async function nearbyDressingSupplies(bridge: BridgeApi): Promise<string[]> {
+  const reply = await bridge.containers(2, { includeCorpses: true, includeFloor: true }).catch(() => null);
+  if (!reply) return [];
+  const names: string[] = [];
+  for (const container of reply.containers) {
+    if (/^(vehicle|veh):/.test(container.containerKey) || container.distance > 2.5) continue;
+    for (const item of container.items ?? []) {
+      if (item.favorite) continue;
+      const filth = (item.clothing?.dirtiness ?? 0) + (item.clothing?.bloodLevel ?? 0);
+      if (isUsableBandage(item) || ((item.rippable ?? item.rippableWorn) !== undefined && filth < 70)) names.push(`${container.type === "corpse" ? "尸体上的" : ""}${itemName(item)}`);
+    }
+  }
+  return names;
+}
+
+/**
  * Read the live picture. Every endpoint is optional in practice (an older bridge, a momentarily busy game): a failed
  * look leaves that section out instead of failing the whole picture.
  */
@@ -147,13 +166,21 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     const ripText = rippable.length > 0 ? `撕布料候选：${rippable.slice(0, 4).map((item) => `${item.name}（编号 ${item.id}${item.rippable === "RipSheets" ? "，床单一撕约 10 条" : ""}）`).join("、")}` : null;
     if (bandages.length > 0) lines.push(`敷料：随身 ${bandages.map((item) => `${item.name}（编号 ${item.id}）`).join("、")}`);
     else if (bleeding.length > 0 || wounds.length > 0) {
+      // Found live 2026-11-29 (soak r3): two characters bled to death wearing cotton shirts with a corpse in clothes at their
+      // feet, because this line said a worn garment could not be torn. maintain_needs now strips and tears it (or takes a
+      // dressing / garment from a corpse or box within two tiles), so the picture says so instead of sending the model away.
+      const wornRippable = items.filter((item) => item.rippableWorn !== undefined && item.equipped && !item.favorite);
+      const nearbySupplies = await nearbyDressingSupplies(bridge);
+      const ways: string[] = [];
+      if (rippable.length > 0) ways.push("身上有没穿的布可撕");
+      if (nearbySupplies.length > 0) ways.push(`脚边两格内有现成敷料或能撕的衣物（${nearbySupplies.slice(0, 3).join("、")}）`);
+      if (wornRippable.length > 0) ways.push(`身上穿着能脱下来撕的棉布衣服（${wornRippable.slice(0, 3).map((item) => `${item.name}，编号 ${item.id}`).join("、")}）`);
       lines.push(
-        rippable.length > 0
-          ? "敷料：随身没有绷带；身上有能撕的布，直接 maintain_needs{bandage:true}（流血缺敷料时会先自己撕布再包），或先交一步 rip_clothing 撕碎布条再包扎"
-          : "敷料：随身没有绷带，也没有能撕的布；穿在身上的衣服撕不了（要先脱），去柜子里翻绷带、布条、床单或备用衣物",
+        ways.length > 0
+          ? `敷料：随身没有绷带；${ways.join("；")}。危急时直接 maintain_needs{bandage:true}：它会自己先撕备用布、再扒脚边尸体/箱子里的敷料和衣服、最后脱下身上最不要紧的衣服（袜子/内衣/T恤/衬衫，不脱鞋）撕成碎布条再包扎，不用干等，也可以先交一步 rip_clothing`
+          : "敷料：随身没有绷带，身上也没有能脱能撕的棉布衣服，脚边也没有现成的；去柜子里翻绷带、布条、床单或备用衣物",
       );
-    }
-    if (ripText) lines.push(ripText);
+    }    if (ripText) lines.push(ripText);
     const bitten = (state.injuries ?? []).filter((injury) => injury.bitten);
     if (bitten.length > 0) {
       lines.push(`致命：${bitten.map((injury) => injury.part).join("、")} 被咬了（这个难度下被咬必死）。别坐在屋里干等：拿武器出门，打怪、探图、搜刮，拼到最后一口气，把地图和打法经验留给下一代`);

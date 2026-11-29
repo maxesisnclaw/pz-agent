@@ -14,6 +14,7 @@ import pzagent.action.NewGameAction;
 import pzagent.action.PostureAction;
 import pzagent.action.ReadBookAction;
 import pzagent.action.RipClothingAction;
+import pzagent.action.UnequipItemAction;
 import pzagent.action.SleepAction;
 import pzagent.action.SocialActions;
 import pzagent.action.SneakAction;
@@ -47,7 +48,7 @@ import java.util.concurrent.Callable;
 
 /** Wires the tick pump, walk supervisor and chat log to the HTTP routes. */
 final class Bridge {
-    static final String VERSION = "0.5.2";
+    static final String VERSION = "0.5.3";
     private static final int CONTAINERS_MAX_RADIUS = 24;
     private static final int BEDS_MAX_RADIUS = 24;
     private static final int BUILDINGS_MAX_RADIUS = 120;
@@ -82,7 +83,8 @@ final class Bridge {
         server.get("/inventory", request -> onPlayer(InventoryReport::build));
         server.get("/containers", request -> onPlayer(player ->
                 ContainersReport.build(player, radius(request, 4, CONTAINERS_MAX_RADIUS),
-                        request.queryFlag("includeFloor", false), request.queryFlag("includeVehicles", false))));
+                        request.queryFlag("includeFloor", false), request.queryFlag("includeVehicles", false),
+                        request.queryFlag("includeCorpses", false))));
         server.get("/nearby/doors", request -> onPlayer(player ->
                 DoorsReport.build(player, radius(request, 5, 12), buildingId(request), buildingDefId(request))));
         server.get("/nearby/buildings", request -> onPlayer(player ->
@@ -103,6 +105,7 @@ final class Bridge {
         server.post("/action/drink", request -> onPlayer(player -> ConsumeActions.drink(player, request)));
         server.post("/action/bandage", request -> onPlayer(BandageAction::run));
         server.post("/action/rip_clothing", request -> onPlayer(player -> RipClothingAction.run(player, request)));
+        server.post("/action/unequip_item", request -> onPlayer(player -> UnequipItemAction.run(player, request)));
         server.post("/action/sit_rest", request -> onPlayer(player ->
                 PostureAction.run(player, requireSit(request))));
         server.post("/action/transfer_item", request -> onPlayer(player -> TransferAction.run(player, request)));
