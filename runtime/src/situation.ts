@@ -11,6 +11,7 @@
 
 import type { BridgeApi, DoorEntry, GameItem, PlayerState, ZombieSighting } from "./bridge-types";
 import { EVENT_LABELS, planView, type CompiledPlan, type PlanProgress, type WhileThinkingAction, WHILE_THINKING_LABELS } from "./plan-dag";
+import { isUsableBandage } from "./items";
 import type { Safehouse } from "./policy";
 import { bleedingParts, distance2d, gameDayOf, inSafehouse, isWalledOff, round, untreatedWounds, weightRatio } from "./world";
 
@@ -136,6 +137,12 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     if (carriedWeapons.length > 0) lines.push(`能换的武器：${carriedWeapons.map((item) => `${item.name}（编号 ${item.id}）`).join("、")}`);
     const wearable = items.filter((item) => (item.clothing?.bodyLocation || item.bag) && !item.equipped).slice(0, 4);
     if (wearable.length > 0) lines.push(`能穿的衣物：${wearable.map((item) => `${item.name}（编号 ${item.id}）`).join("、")}`);
+    // A wound cannot be bandaged with a curtain: the game decides from the item's own medical flag, so the picture has
+    // to say which carried things can actually be applied (found live 2026-11-29: seven bandage plans in a row, each
+    // with cloth or a towel, every one refused with missing_supplies).
+    const bandages = items.filter((item) => isUsableBandage(item));
+    if (bandages.length > 0) lines.push(`敷料：随身 ${bandages.map((item) => `${item.name}（编号 ${item.id}）`).join("、")}`);
+    else if (bleeding.length > 0 || wounds.length > 0) lines.push("敷料：随身没有；布、毛巾、窗帘、衣服都不是敷料，撕布条这里做不到，只能去翻柜子找绷带或布条");
 
     lines.push(`僵尸：附近 ${zombies.length} 只（已加载区共 ${state.zombieCount} 只）`);
     for (const zombie of reachable.slice(0, 4)) {
@@ -161,7 +168,7 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
   lines.push("容器（containerKey；括号里是物品编号）：");
   if (containers.length === 0) lines.push(" - 附近没有容器");
   for (const container of containers.slice(0, 5)) {
-    const sample = container.items.slice(0, 4).map((item) => `${itemName(item)}（${item.id}）`).join("、");
+    const sample = container.items.slice(0, 4).map((item) => `${itemName(item)}${isUsableBandage(item) ? "〔敷料〕" : ""}（${item.id}）`).join("、");
     lines.push(` - ${container.containerKey}｜${container.type}｜${meters(container.distance)}｜${container.items.length} 件${sample ? `：${sample}` : ""}`);
   }
 

@@ -375,7 +375,10 @@ export class L1Engine {
   /** Wakes L2 with the stop point, the event and what the body is doing meanwhile. The situation rides along. */
   private onPlanWake(wake: PlanWake): void {
     const whileLabel = wake.whileThinking === "hold_and_finish" ? "先做完手头这件事" : "先换成应急动作";
-    const text = `${wake.note}（${EVENT_LABELS[wake.event]}）；${whileLabel}，你重新安排一下`;
+    // the note already names the event; repeating it in brackets read as "（被挡住）（被挡住）" in every wake
+    const label = EVENT_LABELS[wake.event];
+    const shown = wake.note.includes(label) ? wake.note : `${wake.note}（${label}）`;
+    const text = `${shown}；${whileLabel}，你重新安排一下`;
     this.pushEvent("PLAN", text, `plan:${wake.nodeId}:${wake.event}`);
   }
 

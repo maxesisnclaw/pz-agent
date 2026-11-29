@@ -77,10 +77,47 @@ const CARRIED = "inventory";
 const httpCode = (error: unknown): string | null => (error instanceof BridgeError && error.kind === "http" ? error.code ?? "http_error" : null);
 const notInGame = (error: unknown): boolean => error instanceof BridgeError && error.notInGame;
 
+/**
+ * The bridge's error codes are for the log, not for the thinking layer. Found live 2026-11-29: a blocked bandage step
+ * woke L2 with nothing but "被挡住", so it kept trying cloth after cloth against the same missing_supplies; the reason
+ * has to travel with the wake, in words a player would use.
+ */
+const CODE_WORDS: Record<string, string> = {
+  missing_supplies: "身上没有能用的绷带",
+  no_wounds: "身上没有要包的伤",
+  no_food: "没有能吃的东西",
+  no_safe_food: "手边没有能直接吃的东西",
+  no_water: "没有干净的水",
+  unreachable: "够不到",
+  container_not_found: "那个柜子已经不在了",
+  item_not_found: "那个东西不在了",
+  object_not_found: "那个东西不在了",
+  vehicle_locked: "车门锁着",
+  locked: "锁着",
+  no_bed: "没有床",
+  no_power: "电视没电",
+  no_curtain: "这扇门窗没有窗帘",
+  not_safe: "这里不安全，睡不着",
+  no_room: "那个箱子装不下了",
+  not_a_bag: "那不是背包",
+  not_a_weapon: "那不是武器",
+  not_equippable: "那件东西穿不上",
+  not_allowed: "游戏不让动这个箱子",
+  no_target: "身边没有能下手的目标",
+  target_out_of_reach: "差一点距离，打不到",
+  too_far_to_stomp: "离得太远，踩不到",
+  window_barricaded: "这扇窗钉了木板",
+  window_locked: "这扇窗锁着",
+  not_a_window: "那是门不是窗",
+  player_dead: "人已经不在了",
+  no_safehouse: "还没登记安全屋",
+};
+const codeWord = (code: string): string => CODE_WORDS[code] ?? code;
+
 /** A step that ended with an error still has to say what happened, so the branch table can route it. */
 const outcomeOf = (error: unknown): ActionOutcome => {
   const code = httpCode(error);
-  if (code) return { ok: false, note: `游戏拒绝了这一步（${code}）`, code };
+  if (code) return { ok: false, note: `游戏拒绝了这一步（${codeWord(code)}）`, code };
   return { ok: false, note: (error as Error).message };
 };
 
@@ -106,6 +143,8 @@ export class DagExecutor {
   private whileAbort: AbortController | null = null;
   private planWaiter: (() => void) | null = null;
   private lastWakeAt = 0;
+  /** Persistent live conditions already handed to the thinking layer, with the signature they had then. */
+  private readonly knownLive = new Map<DagEvent, string>();
 
   constructor(deps: DagExecutorDeps) {
     this.deps = deps;
@@ -189,6 +228,7 @@ export class DagExecutor {
     this.whileThinking = null;
     this.triggerNote = null;
     this.releasePlanWaiter();
+    this.knownLive.clear();
     if (hadWork) await this.bridge.stop().catch(() => undefined);
     this.log("plan_stopped", { reason, hadWork });
   }
@@ -223,7 +263,15 @@ export class DagExecutor {
         this.log("plan_node_done", { id: node.id, event: outcome.event, note: outcome.note, source: outcome.source });
         const target = node.branches[outcome.event];
         if (isAskTarget(target)) {
-          await this.suspend(node, outcome.event, askTargetAction(target) ?? plan.defaultWhileThinking, outcome.source);
+          if (outcome.event === "ok" && plan.nodes.every((candidate) => candidate.action.type === "wait")) {
+            // A plan that only waited has nothing to report. Waking the thinking layer here turns "sit and wait" into a
+            // re-plan loop: found live 2026-11-29, 100+ identical 「坐着等」 plans at one paid model run every 7 s. The
+            // engine's idle cadence (IDLE_WAKE_MS) picks the next plan up instead.
+            this.log("plan_idle_quiet", { title: plan.title, nodes: plan.nodes.length });
+            this.finishPlan(plan, { quiet: true });
+            continue;
+          }
+          await this.suspend(node, outcome.event, askTargetAction(target) ?? plan.defaultWhileThinking, outcome.source, outcome.note);
           continue;
         }
         this.jumpTo(plan, target);
@@ -234,9 +282,9 @@ export class DagExecutor {
     }
   }
 
-  private finishPlan(plan: CompiledPlan): void {
-    this.onNote(`「${plan.title}」走完了`);
-    this.log("plan_finished", { title: plan.title });
+  private finishPlan(plan: CompiledPlan, options: { quiet?: boolean } = {}): void {
+    if (!options.quiet) this.onNote(`「${plan.title}」走完了`);
+    this.log("plan_finished", { title: plan.title, quiet: options.quiet ?? false });
     this.planValue = null;
     this.currentNodeId = null;
     this.thinking = false;
@@ -262,11 +310,14 @@ export class DagExecutor {
   }
 
   /** Wake the thinking layer, do the while-thinking action at once, then wait for the next plan. */
-  private async suspend(node: DagNode, event: DagEvent, whileThinking: WhileThinkingAction, source: "result" | "live"): Promise<void> {
+  private async suspend(node: DagNode, event: DagEvent, whileThinking: WhileThinkingAction, source: "result" | "live", detail: string | null = null): Promise<void> {
     const plan = this.planValue!;
     const generation = this.generation;
     const step = plan.nodes.indexOf(node) + 1;
-    const note = event === "ok" ? `第 ${step} 步「${node.label}」做完了，等你安排下一步` : `第 ${step} 步「${node.label}」遇到“${EVENT_LABELS[event]}”`;
+    // Why the step ended travels with the wake: "被挡住" alone cannot be acted on. A live condition's own text is
+    // about what is happening now and would only repeat the event label, so only a step's own result carries it.
+    const reason = source === "result" && event !== "ok" && detail ? `（${detail}）` : "";
+    const note = event === "ok" ? `第 ${step} 步「${node.label}」做完了，等你安排下一步` : `第 ${step} 步「${node.label}」遇到“${EVENT_LABELS[event]}”${reason}`;
     this.thinking = true;
     this.whileThinking = whileThinking;
     this.triggerNote = note;
@@ -330,20 +381,21 @@ export class DagExecutor {
       finished = true;
     });
 
-    let held: { event: DagEvent; target: string } | null = null;
+    let held: { event: DagEvent; signature: string | null; target: string } | null = null;
     try {
       while (!finished) {
         this.assertCurrent(generation, signal);
         const live = await this.detectLiveEvent(generation, signal);
-        if (live && !this.isAddressedBy(node.action, live)) {
-          const target = node.branches[live];
+        if (live && !this.isAddressedBy(node.action, live.event)) {
+          const target = node.branches[live.event];
           const whileAction = askTargetAction(target);
           if (whileAction === "hold_and_finish") {
             // the author wants this step finished first; the thinking layer is woken once it is
-            if (!held) held = { event: live, target };
+            if (!held) held = { event: live.event, signature: live.signature, target };
           } else {
+            this.rememberLive(live);
             await this.interrupt(abort);
-            return { event: live, source: "live", note: `执行中遇到“${EVENT_LABELS[live]}”，停在原地等新安排` };
+            return { event: live.event, source: "live", note: `执行中遇到“${EVENT_LABELS[live.event]}”，停在原地等新安排` };
           }
         }
         await Promise.race([actionPromise, this.clock.sleep(this.pollMs).catch(() => undefined)]);
@@ -359,7 +411,10 @@ export class DagExecutor {
       abort.abort();
     }
     if (failure && notInGame(failure)) throw new AbortedError("the game session ended");
-    if (held) return { event: held.event, source: "live", note: `“${EVENT_LABELS[held.event]}”发生在这一步后面，等我把手头做完` };
+    if (held) {
+      this.rememberLive(held);
+      return { event: held.event, source: "live", note: `“${EVENT_LABELS[held.event]}”发生在这一步后面，等我把手头做完` };
+    }
     if (failure) {
       const failed = outcomeOf(failure);
       this.log("plan_action_failed", { id: node.id, type: node.action.type, code: failed.code, note: failed.note });
@@ -375,7 +430,7 @@ export class DagExecutor {
   }
 
   /** The first live condition that holds, most urgent first; `null` when nothing is wrong. */
-  private async detectLiveEvent(generation: number, signal: AbortSignal): Promise<DagEvent | null> {
+  private async detectLiveEvent(generation: number, signal: AbortSignal): Promise<{ event: DagEvent; signature: string | null } | null> {
     let state: PlayerState;
     try {
       state = await this.bridge.state();
@@ -385,17 +440,31 @@ export class DagExecutor {
     }
     this.assertCurrent(generation, signal);
     const touching = zombiesWithin(state, TOUCH_RADIUS).filter((zombie) => zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false));
-    if (touching.length >= 2) return "zombie_2plus";
-    if (touching.length === 1) return "zombie_1";
-    if (bleedingParts(state).length > 0) return "bleeding";
+    if (touching.length >= 2) return { event: "zombie_2plus", signature: null };
+    if (touching.length === 1) return { event: "zombie_1", signature: null };
+    // Bleeding and low endurance are states, not moments: once the thinking layer has been handed one, the same one is
+    // not news again until it changes (another part starts bleeding). Found live 2026-11-29: a bleeding character that
+    // sat down was interrupted on every step, so each wait plan was cut at once and the model re-planned the same sit,
+    // 100+ times at one paid run every 7 seconds.
+    const bleeding = bleedingParts(state).map((injury) => injury.part).sort().join("|");
+    if (bleeding && this.knownLive.get("bleeding") !== bleeding) return { event: "bleeding", signature: bleeding };
     const seen = zombiesWithin(state, SIGHT_RADIUS);
-    if (seen.some((zombie) => zombie.targetsPlayer)) return "spotted";
-    if (seen.length > 0) return "zombie_unaware";
-    if ((state.endurance ?? 1) < LOW_ENDURANCE) return "low_endurance";
+    if (seen.some((zombie) => zombie.targetsPlayer)) return { event: "spotted", signature: null };
+    if (seen.length > 0) return { event: "zombie_unaware", signature: null };
+    const low = (state.endurance ?? 1) < LOW_ENDURANCE;
+    if (low && this.knownLive.get("low_endurance") !== "low") return { event: "low_endurance", signature: "low" };
+    // a condition that has gone (bandaged, rested) may fire again the next time it comes back
+    if (!bleeding) this.knownLive.delete("bleeding");
+    if (!low) this.knownLive.delete("low_endurance");
     return null;
   }
 
   // ---- the while-thinking actions ---------------------------------------------------------------------------------
+
+  /** Remember that a persistent condition was handed over, so the same one does not interrupt the next step. */
+  private rememberLive(live: { event: DagEvent; signature: string | null }): void {
+    if (live.signature) this.knownLive.set(live.event, live.signature);
+  }
 
   private async runWhileThinking(action: WhileThinkingAction, signal: AbortSignal): Promise<void> {
     this.log("plan_while_thinking", { action });
@@ -792,7 +861,7 @@ export class DagExecutor {
         else notes.push("包扎超时");
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
-        notes.push(`包扎：${httpCode(error) ?? (error as Error).message}`);
+        notes.push(`包扎：${httpCode(error) ? codeWord(httpCode(error)!) : (error as Error).message}`);
       }
     }
     if (eat) {
@@ -802,7 +871,7 @@ export class DagExecutor {
         else notes.push("吃东西超时");
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
-        notes.push(`吃：${httpCode(error) ?? (error as Error).message}`);
+        notes.push(`吃：${httpCode(error) ? codeWord(httpCode(error)!) : (error as Error).message}`);
       }
     }
     if (drink) {
@@ -812,7 +881,7 @@ export class DagExecutor {
         else notes.push("喝水超时");
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
-        notes.push(`喝：${httpCode(error) ?? (error as Error).message}`);
+        notes.push(`喝：${httpCode(error) ? codeWord(httpCode(error)!) : (error as Error).message}`);
       }
     }
     if (!bandage && !eat && !drink) return { ok: true, note: "暂时不用吃喝包扎" };

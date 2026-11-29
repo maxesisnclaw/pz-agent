@@ -299,3 +299,76 @@ describe("plan executor through the engine (single player)", () => {
     expect(bridge.calls.slice(before).filter((call) => ["walkTo", "doorToggle", "attack", "transferItem"].includes(call.name))).toHaveLength(0);
   });
 });
+
+describe("plan executor: why a step was refused", () => {
+  test("a blocked bandage wakes the thinking layer with the reason, not just the label", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.player.injuries = [{ part: "UpperArm_R", bleeding: true }];
+    exec.load(
+      plan({
+        title: "包一下",
+        nodes: [{ id: "n1", label: "用布包扎右臂", action: { type: "maintain_needs", bandage: true, eat: false, drink: false } }],
+      }),
+    );
+    await until(() => wakes.length > 0, 2_000, "the thinking layer to be woken");
+    const note = wakes[0]!.note;
+    expect(note).toContain("遇到“被挡住”");
+    expect(note).toContain("身上没有能用的绷带");
+    expect(note).not.toContain("missing_supplies");
+  });
+
+  test("the bridge's own code never reaches the wake text", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.player.injuries = [{ part: "Head", bleeding: true }];
+    bridge.inventoryItems = [item(31, "Sheet", "窗帘布", "clothing", 0.5)];
+    exec.load(
+      plan({
+        title: "拿布止血",
+        nodes: [{ id: "n1", label: "包扎右臂", action: { type: "maintain_needs", bandage: true, eat: false, drink: false } }],
+      }),
+    );
+    await until(() => wakes.length > 0, 2_000, "the wake");
+    expect(wakes[0]!.note).not.toMatch(/[a-z]+_[a-z]+/);
+  });
+});
+describe("plan executor: an idle plan does not re-plan itself", () => {
+  test("a plan that only waited ends quietly: no wake, no feed line", async () => {
+    const { exec, wakes, notes } = rig();
+    exec.load(plan({ title: "坐着等", nodes: [{ id: "n1", action: { type: "wait", seconds: 0.05, sit: true } }] }));
+    await until(() => exec.planView === null, 2_000, "the idle plan to end");
+    await sleep(40);
+    expect(wakes).toHaveLength(0);
+    expect(notes).toHaveLength(0);
+  });
+
+  test("a plan that also did something still wakes the thinking layer", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.doorList = [frontDoor()];
+    exec.load(plan({ title: "关门", nodes: [{ action: { type: "door", key: "door:front", op: "close" } }] }));
+    await until(() => wakes.length > 0, 2_000, "the wake");
+    expect(wakes[0]!.note).toContain("做完了");
+  });
+});
+describe("plan executor: a lasting condition is woken for once", () => {
+  test("the same bleeding does not cut the next plan and is not handed over twice", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.player.injuries = [{ part: "UpperArm_R", bleeding: true }];
+    exec.load(plan({ title: "坐着等", nodes: [{ id: "n1", action: { type: "wait", seconds: 0.05, sit: true } }] }));
+    await until(() => wakes.length === 1, 2_000, "the first bleeding wake");
+    exec.load(plan({ title: "坐着等", nodes: [{ id: "n1", action: { type: "wait", seconds: 0.05, sit: true } }] }));
+    await until(() => exec.planView === null, 2_000, "the second plan to end on its own");
+    await sleep(40);
+    expect(wakes).toHaveLength(1);
+  });
+
+  test("a second part starting to bleed is news again", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.player.injuries = [{ part: "UpperArm_R", bleeding: true }];
+    exec.load(plan({ title: "坐着等", nodes: [{ id: "n1", action: { type: "wait", seconds: 0.3, sit: true } }] }));
+    await until(() => wakes.length === 1, 2_000, "the first bleeding wake");
+    bridge.player.injuries = [{ part: "UpperArm_R", bleeding: true }, { part: "Head", bleeding: true }];
+    exec.load(plan({ title: "坐着等", nodes: [{ id: "n1", action: { type: "wait", seconds: 0.3, sit: true } }] }));
+    await until(() => wakes.length === 2, 2_000, "the new bleeding part");
+    expect(wakes[1]!.note).toContain("身上在流血");
+  });
+});
