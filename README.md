@@ -25,7 +25,7 @@
 | 依赖 | 版本 / 说明 |
 |---|---|
 | Project Zomboid | Build 42（开发时对照 42.22.2），Windows 客户端 |
-| JDK | 21 或更高（只用来编译 bridge；游戏自带 JRE 也能跑 agent） |
+| JDK | 25 或更高（编译 `bridge` 用，PZ B42 的 `projectzomboid.jar` 为 Java 25 字节码；运行时用游戏自带 JRE 即可） |
 | Bun | 1.2 或更高（runtime 的运行时和测试） |
 | OBS Studio | 可选；28+ 自带 obs-websocket 5.x，建议 30+ |
 | 模型接口 | 任何 OpenAI 兼容的 `chat/completions`（DeepSeek、OpenAI、本地 vLLM 等） |

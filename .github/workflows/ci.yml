@@ -30,7 +30,7 @@ jobs:
         run: bun test
 
   bridge:
-    name: Bridge compile (Java 21)
+    name: Bridge compile (Java 25 -> release 21)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,7 +38,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '25'
 
       - name: Cache Project Zomboid B42 server jar
         id: pz-jar-cache
