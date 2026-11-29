@@ -548,6 +548,11 @@ export class FakeBridge implements BridgeApi {
   sleepFatigueAfter = 0.1;
   /** Runs after every accepted attack, so a test can change the world mid-fight (a third zombie arriving). */
   onAttack: (() => void) | null = null;
+  /**
+   * Swings that answer like a hit landing on a closed door: no knock-down, no kill, the distance unchanged. The real
+   * game does exactly that when a wall or shut door stands between the character and the zombie.
+   */
+  stalledAttackReplies = 0;
 
   /** A bed at `x,y` in the current building. */
   addBed(objectKey: string, bedType: string, x: number, y: number, extra: Partial<BedEntry> = {}) {
@@ -601,6 +606,20 @@ export class FakeBridge implements BridgeApi {
       : living.find((zombie) => zombie.distance <= 3.2);
     if (!target) this.http("/action/attack", "no_target");
     const armed = this.player.equippedWeapon !== undefined && this.player.equippedWeapon !== null && !this.player.equippedWeapon.ranged;
+    if (this.stalledAttackReplies > 0) {
+      this.stalledAttackReplies -= 1;
+      return {
+        ok: true,
+        accepted: true,
+        mode: armed ? "melee" : "shove",
+        targetId: target.id!,
+        targetAlive: true,
+        targetKnockedDown: target.knockedDown === true,
+        distance: target.distance,
+        zombieKills: this.zombieKills,
+        kills: 0,
+      };
+    }
     const knockedDown = target.knockedDown === true;
     const mode = armed && !(knockedDown && target.distance < 0.6) ? "melee" : "shove";
     if (!knockedDown) {

@@ -237,9 +237,19 @@ export function createGameTools(deps: ToolDeps): ToolDefinition[] {
     defineTool({
       name: "safe_logout",
       label: "Safe logout",
-      description: "立刻安全退服（走游戏自己的退出流程）。只在绝境或主人要求时用。",
+      description: "立刻安全退服（走游戏自己的退出流程）。只在联机服绝境或主人要求时用；单人持久生存模式会被直接拒绝（singleplayer_no_logout），那里只能战斗、包扎或撤离。",
       parameters: Type.Object({ reason: Type.String() }),
       async execute(_id, params) {
+        // Single-player persistence: logging out is not a way out of a bad fight — the character cannot come back later,
+        // the world just sits at the main menu (found live 2026-11-29: L2 took it and left the stream on PZ-Standby).
+        // The control plane and the death handover still call engine.safeLogout() directly.
+        if (!engine.status().multiplayer) {
+          return text({
+            ok: false,
+            reason: "singleplayer_no_logout",
+            message: "单人持久生存模式禁止退服逃避，请战斗、包扎或撤离；阵亡会自动进入下一代",
+          });
+        }
         return text(await engine.safeLogout(`l2: ${params.reason}`));
       },
     }),

@@ -1,5 +1,5 @@
 import { BridgeError } from "../bridge-client";
-import type { GameItem, PlayerState, ZombieSighting } from "../bridge-types";
+import type { AttackReply, GameItem, PlayerState, ZombieSighting } from "../bridge-types";
 import { zombiesWithin } from "../world";
 import { checkAborted, waitForActionsIdle, walkTo, type SkillContext, type SkillResult } from "./context";
 
@@ -26,6 +26,13 @@ export const MAX_CLOSE = 2;
 export const MAX_FIGHT_MS = 25_000;
 /** Range at which the character stops walking and swings. */
 const SWING_RANGE = 1.6;
+/**
+ * `attack_refused` mostly means the character is still in hit-stun from the zombie's blow: it clears in a moment, so the
+ * swing is retried twice within 350 ms in total instead of handing the whole fight to L2 (found live 2026-11-29).
+ */
+const ATTACK_RETRIES = 2;
+const ATTACK_RETRY_BUDGET_MS = 350;
+const ATTACK_RETRY_STEP_MS = 175;
 
 export interface CombatPlan {
   engage: boolean;
@@ -39,9 +46,13 @@ export interface CombatPlan {
 
 const onFloor = (state: Pick<PlayerState, "z" | "nearestZombies">, radius: number): ZombieSighting[] => zombiesWithin(state, radius);
 
+/** A zombie separated by a wall or closed exterior door (player indoors, zombie outside) cannot be hit in melee. */
+const reachableInMelee = (state: Pick<PlayerState, "isOutside">, zombie: ZombieSighting): boolean =>
+  state.isOutside || zombie.sameBuilding !== false;
+
 export function assessCombat(state: PlayerState, options: { multiplayerOnly?: boolean } = {}): CombatPlan {
-  const close = onFloor(state, ENGAGE_RADIUS);
-  const near = onFloor(state, DANGER_RADIUS);
+  const close = onFloor(state, ENGAGE_RADIUS).filter((zombie) => reachableInMelee(state, zombie));
+  const near = onFloor(state, DANGER_RADIUS).filter((zombie) => reachableInMelee(state, zombie));
   const plan = (engage: boolean, reason: CombatPlan["reason"]): CombatPlan => ({ engage, reason, close, near });
   if (state.multiplayer !== false) return plan(false, "multiplayer");
   if (options.multiplayerOnly) return plan(false, "multiplayer");
@@ -95,6 +106,21 @@ export async function fightNearby(ctx: SkillContext): Promise<SkillResult> {
     return { status: "aborted", summary: `not fighting: ${plan.reason}`, detail: { reason: plan.reason, close: plan.close.length, near: plan.near.length } };
   }
 
+  // A bandage or a walk left running would keep the swing from landing at all (found live 2026-11-29: the character
+  // was mid-bandage when the zombie reached it, and every swing was refused). Clear the queue before the first swing.
+  if (state.currentActions.length > 0 || state.activeMove.status === "moving") {
+    ctx.log("combat_cleared_actions", {
+      actions: state.currentActions.map((action) => action.type),
+      move: state.activeMove.status,
+    });
+    await ctx.bridge.stop().catch(() => undefined);
+    state = await ctx.refresh();
+    plan = assessCombat(state);
+    if (!plan.engage) {
+      return { status: "aborted", summary: `not fighting: ${plan.reason}`, detail: { reason: plan.reason, close: plan.close.length, near: plan.near.length } };
+    }
+  }
+
   const equipped = usableWeapon(state);
   let weaponName = equipped?.name ?? "bare hands";
   if (!equipped) {
@@ -122,6 +148,9 @@ export async function fightNearby(ctx: SkillContext): Promise<SkillResult> {
   let crowded = 0;
   let reason: string | null = null;
   let swings = 0;
+  let stalledSwings = 0;
+  let lastTargetId: number | null = null;
+  let lastTargetDist = Number.POSITIVE_INFINITY;
 
   while (ctx.clock.now() - startedAt < MAX_FIGHT_MS) {
     checkAborted(ctx);
@@ -144,21 +173,42 @@ export async function fightNearby(ctx: SkillContext): Promise<SkillResult> {
       }
     }
     const mode = armed && !(target.knockedDown && target.distance < 0.6) ? "melee" : "shove";
-    let reply;
-    try {
-      reply = await ctx.bridge.attack({ targetId: target.id, mode });
-    } catch (error) {
-      if (!(error instanceof BridgeError) || error.kind !== "http") throw error;
-      ctx.log("combat_attack_refused", { code: error.code, message: error.message, mode });
+    let reply: AttackReply | null = null;
+    let refusal: BridgeError | null = null;
+    let waitBudget = ATTACK_RETRY_BUDGET_MS;
+    for (let attempt = 0; attempt <= ATTACK_RETRIES && reply === null; attempt++) {
+      try {
+        reply = await ctx.bridge.attack({ targetId: target.id, mode });
+      } catch (error) {
+        if (!(error instanceof BridgeError) || error.kind !== "http") throw error;
+        // the game's own detail is what tells a hit-stun refusal from a swing blocked by a door
+        ctx.log("combat_attack_refused", { code: error.code, message: error.message, detail: error.detail ?? null, mode, attempt: attempt + 1 });
+        if (error.code !== "attack_refused") {
+          return {
+            status: "failed",
+            summary: `the game refused the attack: ${error.code ?? error.message}`,
+            detail: { reason: error.code ?? "attack_failed", weapon: weaponName, kills, solo, crowded, detail: error.detail ?? null },
+          };
+        }
+        refusal = error;
+        if (attempt < ATTACK_RETRIES && waitBudget > 0) {
+          const wait = Math.min(ATTACK_RETRY_STEP_MS, waitBudget);
+          waitBudget -= wait;
+          await ctx.clock.sleep(wait, ctx.signal);
+        }
+      }
+    }
+    if (!reply) {
       return {
-        status: error.code === "attack_refused" ? "escalate" : "failed",
-        summary: `the game refused the attack: ${error.code ?? error.message}`,
-        detail: { reason: error.code ?? "attack_failed", weapon: weaponName, kills, solo, crowded },
+        status: "escalate",
+        summary: `the game refused the attack: ${refusal?.code ?? "attack_refused"}`,
+        detail: { reason: refusal?.code ?? "attack_refused", weapon: weaponName, kills, solo, crowded, attempts: ATTACK_RETRIES + 1, detail: refusal?.detail ?? null },
       };
     }
     swings += 1;
     if (reply.kills > 0) {
       kills += reply.kills;
+      stalledSwings = 0;
       // was the character swarmed when the kill landed? that is the difference the shift report shows
       const swarmed = plan.near.length >= 3;
       if (swarmed) crowded += reply.kills;
@@ -167,6 +217,21 @@ export async function fightNearby(ctx: SkillContext): Promise<SkillResult> {
       ctx.log("combat_kill", { targetId: reply.targetId, mode: reply.mode, swarmed, near: plan.near.length, zombieKills: reply.zombieKills });
     } else if (reply.mode === "none") {
       return { status: "failed", summary: "the swing did nothing (no weapon ready, no shove)", detail: { reason: "attack_refused", weapon: weaponName, kills } };
+    } else {
+      // repeated shoves/swings that never knock down or move the target mean a closed door or fence sits between them
+      const targetId = target.id ?? null;
+      const sameTarget = targetId !== null && lastTargetId === targetId;
+      const unchanged = sameTarget && !reply.targetKnockedDown && Math.abs(reply.distance - lastTargetDist) < 0.25;
+      stalledSwings = unchanged ? stalledSwings + 1 : 0;
+      lastTargetId = targetId;
+      lastTargetDist = reply.distance;
+      if (stalledSwings >= 3) {
+        return {
+          status: "failed",
+          summary: `swung ${swings} time(s) without hitting (likely blocked by a door or wall)`,
+          detail: { reason: "blocked_by_obstacle", kills, solo, crowded, swings, weapon: weaponName },
+        };
+      }
     }
     await ctx.clock.sleep(ctx.pollMs, ctx.signal);
   }

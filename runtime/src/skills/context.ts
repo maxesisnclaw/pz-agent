@@ -241,6 +241,47 @@ async function climbInside(ctx: SkillContext, windows: DoorEntry[], safehouse: S
 }
 
 /**
+ * Coming home leaves the way in open behind the character: the plain walk enters through a door the shelter pass left
+ * ajar, and an opened door/window used to get back in is never pulled shut. Found live 2026-11-29: a zombie followed
+ * that open front door into the safehouse's living room. Once inside, the opening just used is closed from the interior
+ * side; a failure only costs a log line, and the character is never left standing outside a door it just shut.
+ */
+async function closeBehind(ctx: SkillContext, safehouse: Safehouse, outcome: ReturnOutcome): Promise<void> {
+  const keys: string[] = [];
+  if (outcome.via === "window") {
+    if (outcome.opening) keys.push(outcome.opening);
+  } else if (outcome.via === "door" || outcome.via === "walk") {
+    // the door it came through first, then the other exterior doors still standing open (two at most)
+    const open = (await homeOpenings(ctx, safehouse)).filter((entry) => entry.type === "door" && entry.open);
+    const ordered = [...open].sort(
+      (a, b) => Number(b.objectKey === outcome.opening) - Number(a.objectKey === outcome.opening) || a.distance - b.distance,
+    );
+    for (const entry of ordered) if (!keys.includes(entry.objectKey)) keys.push(entry.objectKey);
+  }
+  for (const objectKey of keys.slice(0, 2)) {
+    checkAborted(ctx);
+    try {
+      await ctx.bridge.doorToggle({ objectKey, op: "close", preferSide: "inside" });
+      await waitForActionsIdle(ctx, 10_000);
+      ctx.log("safehouse_return_closed_behind", { key: objectKey, via: outcome.via });
+    } catch (error) {
+      ctx.log("safehouse_return_close_behind_failed", { key: objectKey, code: (error as BridgeError).code, message: (error as Error).message });
+    }
+  }
+  // a close that ran from the wrong side must never end with the character outside its own door: step back in
+  const after = await ctx.refresh().catch(() => null);
+  if (after && after.isOutside) {
+    ctx.log("safehouse_return_outside_after_close", { at: { x: after.x, y: after.y }, keys });
+    try {
+      if (outcome.opening) await ctx.bridge.doorToggle({ objectKey: outcome.opening, op: "open", preferSide: "inside" });
+      await walkTo(ctx, safehouse, { clearance: 0, timeoutMs: 30_000 });
+    } catch (error) {
+      ctx.log("safehouse_return_reentry_failed", { message: (error as Error).message });
+    }
+  }
+}
+
+/**
  * Back into the safehouse from wherever the character stands, whatever state the house's own openings are in.
  *
  * The order is: plain walk to the recorded point → the house's own exterior doors (nearest locked one first: unlocked
@@ -261,10 +302,22 @@ export async function returnToSafehouse(
   if (reachedSafehouse(state, safehouse)) return { ok: true, via: "already", attempts, state };
   if (tooFarToWalk(state, safehouse)) return { ok: false, via: "none", reason: "too_far", attempts, state };
 
+  /** Something to shut behind a character that has just come in; never turns a successful return into a failure. */
+  const entered = async (outcome: ReturnOutcome): Promise<ReturnOutcome> => {
+    if (outcome.ok && (outcome.via === "walk" || outcome.via === "door" || outcome.via === "window")) {
+      try {
+        await closeBehind(ctx, safehouse, outcome);
+      } catch (error) {
+        ctx.log("safehouse_return_close_behind_error", { via: outcome.via, message: (error as Error).message });
+      }
+    }
+    return outcome;
+  };
+
   ctx.report(`heading back to ${safehouse.name}`);
   const walked = await walkTo(ctx, safehouse, { clearance: options.clearance ?? 0, timeoutMs: options.timeoutMs ?? 90_000 });
   state = await ctx.refresh();
-  if (reachedSafehouse(state, safehouse)) return { ok: true, via: "walk", attempts, state };
+  if (reachedSafehouse(state, safehouse)) return entered({ ok: true, via: "walk", attempts, state });
   attempts.push(`walk ${walked.move.status}${walked.move.reason ? ` (${walked.move.reason})` : ""}`);
   ctx.log("safehouse_return_walk_short", {
     move: walked.move.status,
@@ -313,7 +366,7 @@ export async function returnToSafehouse(
       state = await ctx.refresh();
       if (reachedSafehouse(state, safehouse)) {
         ctx.log("safehouse_return_entered", { key: door.objectKey, via: "door" });
-        return { ok: true, via: "door", opening: door.objectKey, attempts, state };
+        return entered({ ok: true, via: "door", opening: door.objectKey, attempts, state });
       }
       attempts.push(`door ${door.objectKey}: opened, but the inside tile was not reached`);
     } catch (error) {
@@ -330,7 +383,7 @@ export async function returnToSafehouse(
     .sort((a, b) => a.distance - b.distance)
     .slice(0, 3);
   const climbed = await climbInside(ctx, windows, safehouse, attempts);
-  if (climbed) return climbed;
+  if (climbed) return entered(climbed);
 
   state = await ctx.refresh();
   return { ok: false, via: "none", reason: "unreachable", attempts, state };

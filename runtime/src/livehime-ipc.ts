@@ -415,23 +415,36 @@ export class LivehimeIpc {
     try {
       server = this.listenTransport(this.pipe, (socket) => this.adopt(socket));
     } catch (error) {
-      this.lastError = `listen_failed: ${(error as Error).message}`;
-      this.log("livehime_listen_failed", { error: this.lastError });
-      this.scheduleReconnect(this.reconnectDelayMs);
+      this.listenFailed(error as NodeJS.ErrnoException);
       return;
     }
     this.server = server;
     server.on("error", (error) => {
-      this.lastError = `listen_failed: ${(error as Error).message}`;
-      this.log("livehime_listen_failed", { error: this.lastError });
+      this.listenFailed(error as NodeJS.ErrnoException);
       if (this.server === server) this.server = null;
       try {
         server.close();
       } catch {
         // already closed
       }
-      this.scheduleReconnect(this.reconnectDelayMs);
     });
+  }
+
+  /**
+   * A listen that failed. `EBUSY` is the one the live host shows after a daemon restart: the previous process (or
+   * Livehime itself) still owns the pipe for a while. Retrying every 300 ms only filled the log — it now backs off like
+   * `EACCES` and says it once.
+   */
+  private listenFailed(error: NodeJS.ErrnoException): void {
+    if (error?.code === "EBUSY") {
+      this.lastError = `listen_busy: ${error.message}`;
+      this.logOnce("livehime_listen_busy", { pipe: this.pipe, error: this.lastError });
+      this.scheduleReconnect(this.permissionRetryMs);
+      return;
+    }
+    this.lastError = `listen_failed: ${error?.message ?? String(error)}`;
+    this.log("livehime_listen_failed", { error: this.lastError });
+    this.scheduleReconnect(this.reconnectDelayMs);
   }
 
   private openClient(): void {

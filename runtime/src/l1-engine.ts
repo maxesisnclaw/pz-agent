@@ -126,7 +126,7 @@ export interface EngineStatus {
   lastReflex: string | null;
 }
 
-const NOT_AN_ESCAPE = (kind: TaskKind) => kind !== "shelter_and_lock";
+const NOT_AN_ESCAPE = (kind: TaskKind) => kind !== "shelter_and_lock" && kind !== "fight";
 
 export class L1Engine {
   readonly ledger: CooldownLedger;
@@ -837,8 +837,16 @@ export class L1Engine {
       return;
     }
 
-    // threat while already at the locked safehouse: whatever non-escape work is running stops
-    if (threats.length > 0 && this.task?.status === "running" && NOT_AN_ESCAPE(this.task.kind)) {
+    // threat while already at the locked safehouse: whatever non-escape work is running stops — except a bandage that
+    // is being applied indoors to a bleeding character. Found live 2026-11-29: this line aborted maintain_needs on
+    // every tick while the character bled in its own living room, so the bandage never got to finish and the only
+    // zombie was outside the wall.
+    const bandagingIndoors =
+      this.task?.status === "running" &&
+      this.task.kind === "maintain_needs" &&
+      bleedingParts(state).length > 0 &&
+      (!state.isOutside || inSafehouse(state, policy.safehouse));
+    if (threats.length > 0 && this.task?.status === "running" && NOT_AN_ESCAPE(this.task.kind) && !bandagingIndoors) {
       this.lastReflex = "abort: zombie inside the warning distance";
       await this.abortTask(`zombie inside the ${policy.minZombieClearance}-tile warning distance`);
       return;
@@ -922,8 +930,8 @@ export class L1Engine {
     const plan = assessCombat(state);
     if (!plan.engage) return false;
     const running = this.task?.status === "running" ? this.task : null;
-    // an escape already under way is never interrupted to start a fight
-    if (running && PRIORITY[running.kind] > PRIORITY.fight) return true;
+    // an escape or an ongoing fight is kept running rather than re-started or fallen through to abort
+    if (running && PRIORITY[running.kind] >= PRIORITY.fight) return true;
     if (!this.ledger.ready("fight")) return false;
     this.lastReflex = `fight: ${plan.close.length} zombie(s) within ${ENGAGE_RADIUS} tiles`;
     this.log("reflex_fight", { close: plan.close.length, near: plan.near.length, endurance: state.endurance, fatigue: state.fatigue });
