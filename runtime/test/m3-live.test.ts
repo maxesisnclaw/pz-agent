@@ -11,6 +11,7 @@ import { EXPERIMENT_POOL, EvolutionLedger, GenerationCycle, type GenerationStatu
 import { isBareJsonText, L2Brain, type BrainSession } from "../src/l2-brain";
 import { ObsController } from "../src/obs-controller";
 import { PolicyStore } from "../src/policy";
+import type { PlanView } from "../src/plan-dag";
 import { baseFoodStock, describeLogout, reportClassOf, ShiftTracker, type ShiftSummary } from "../src/shift";
 import { TokenCostLedger, type CostWindow } from "../src/token-cost";
 import { regionLabel } from "../src/view";
@@ -451,8 +452,12 @@ const BANNED = [/\bL[012]\b/, /Bridge/i, /compact/i, /policy\.json/i, /stateSeq/
 describe("stream page files", () => {
   for (const name of PAGE_FILES) {
     test(`${name}: no engine words, no middle dots, no secrets`, () => {
-      // the approved prototype writes exactly two middle dots: the capsule `第 N 代 · 状态` and the title `跨代进化 · 第 N 代`
-      const text = read(name).replaceAll("`第 ${generation} 代 · ${broadcast.header.statusLabel}`", "").replaceAll("跨代进化 · 第 ${generation} 代", "");
+      // the approved prototype writes three middle dots: the capsule `第 N 代 · 状态`, the title `跨代进化 · 第 N 代`,
+      // and the fired answer of the route box (`被发现（2 只） → 先拉开距离 · 重新规划中`)
+      const text = read(name)
+        .replaceAll("`第 ${generation} 代 · ${broadcast.header.statusLabel}`", "")
+        .replaceAll("跨代进化 · 第 ${generation} 代", "")
+        .replaceAll(" · 重新规划中", "");
       for (const banned of BANNED) if (!(name.endsWith(".js") && /undefined|null/.test(String(banned)))) expect(text).not.toMatch(banned);
       expect(text).not.toMatch(/PZ_CONTROL_TOKEN|Bearer [A-Za-z0-9_-]{16,}/);
       expect(text).not.toMatch(/[\u00b7\u2022\u30fb]/);
@@ -509,12 +514,14 @@ describe("stream page files", () => {
     expect(css).not.toMatch(/\.topbar\s*{[^}]*left:/);
     expect(css).not.toMatch(/\.topbar\s*{[^}]*grid-template-columns/);
     expect(css).not.toMatch(/\.topbar \.name\s*{[^}]*(text-overflow|overflow:\s*hidden)/); // the whole name is shown
-    // bottom right: 760 px wide (50.6667rem), right edge 40 px in (2.0833%), bottom edge 40 px up (3.7037% of 1080): x 1120..1880
-    expect(css).toMatch(/\.panel\s*{[^}]*right:\s*2\.0833%[^}]*bottom:\s*3\.7037%/);
+    // bottom right: 760 px wide (50.6667rem), right edge 40 px in (2.0833%), bottom edge 48 px up (4.4444% of 1080): x 1120..1880
+    expect(css).toMatch(/\.panel\s*{[^}]*right:\s*2\.0833%[^}]*bottom:\s*4\.4444%/);
+    expect(0.044444 * 1080).toBeCloseTo(48, 0);
     expect(css).toMatch(/body\[data-mode="ai"\]\s+\.panel\.ai\s*{[^}]*width:\s*50\.6667rem/);
     expect(50.6667 * 15).toBeCloseTo(760, 0);
-    // the 24 h spend strip and its 3 px share bar
-    expect(css).toMatch(/\.cbar\s*{[^}]*height:\s*3px/);
+    // the 24 h spend strip and its 2 px share bar
+    expect(css).toMatch(/\.cbar\s*{[^}]*height:\s*2px/);
+    expect(css).toMatch(/\.cost \.tok \.cr b\s*{\s*color:\s*#7db4e8/);
     expect(css).toMatch(/\.steps li\.arr\s*{[^}]*border:\s*0/);
     // the game's own chat box (bottom left) is not drawn again
     expect(css).not.toMatch(/\.chat\b/);
@@ -528,9 +535,11 @@ describe("stream page files", () => {
     expect(css.replace(/\/\*[\s\S]*?\*\//g, "").match(/\d\s*vw/g)).toHaveLength(1);
   });
 
-  test("the two middle dots of the prototype (the capsule and the evolution title) are the only ones in the page files", () => {
-    expect(read("overlay.js").match(/\u00b7/g)).toHaveLength(1);
+  test("the only middle dots in the page files: the capsule, the evolution title and the fired answer of the route box", () => {
+    // the third one is the prototype's `被发现（2 只） → 先拉开距离 · 重新规划中`: it says the route is being redrawn, nothing else
+    expect(read("overlay.js").match(/\u00b7/g)).toHaveLength(2);
     expect(read("overlay.js")).toContain("`第 ${generation} 代 · ${broadcast.header.statusLabel}`");
+    expect(read("overlay.js")).toContain(" · 重新规划中");
     expect(read("standby.js")).toContain("跨代进化 · 第 ${generation} 代");
     expect(read("overlay.html") + read("standby.html") + read("overlay.css") + read("standby.css")).not.toMatch(/\u00b7/);
   });
@@ -647,7 +656,7 @@ describe("overlay rendering", () => {
   test("the card top: 24 h model spend in yuan, the four token figures in M with two decimals, a share bar of input, output and cache read", async () => {
     const { doc, text, broadcast } = await drawn();
     expect(broadcast.cost24h).toMatchObject({ inputM: 0.48, outputM: 0.09, cacheReadM: 12.64, cacheWriteM: 0, local: 2.38 });
-    expect(doc.querySelector("#ov-cost small")!.textContent).toBe("近 24h 模型花费");
+    expect(doc.querySelector("#ov-cost small")!.textContent).toBe("AI 近 24h 花费");
     expect(text("ov-cny")).toBe("¥2.38");
     expect([...doc.querySelectorAll("#ov-cost .tok span")].map((node: any) => node.textContent)).toEqual(["输入0.48M", "输出0.09M", "缓存读12.64M", "缓存写0.00M"]);
     const widths = [...doc.querySelectorAll("#ov-cbar i")].map((node: any) => Number.parseFloat(node.style.width));
@@ -704,6 +713,111 @@ describe("overlay rendering", () => {
     expect(text("ov-decision")).toBe("决策理由当前课题：遇到一两只落单僵尸时迎战一次，记录挥击次数和掉血");
     expect(doc.getElementById("ov-decision")!.classList.contains("muted")).toBe(false);
     expect(doc.body.textContent).not.toMatch(/\bL[012]\b|undefined|NaN|Server/);
+  });
+
+  // ---- the mini route box of the approved v2 prototype ----
+  const planOf = (over: Partial<PlanView> = {}): PlanView => ({
+    title: "把厨房翻一遍",
+    reason: "窗外有动静，先拿罐头再回屋锁门",
+    nodes: [
+      { id: "n1", label: "走到厨房", state: "done" },
+      { id: "n2", label: "翻橱柜", state: "current" },
+      { id: "n3", label: "拿走罐头", state: "pending" },
+      { id: "n4", label: "回屋锁门", state: "pending" },
+    ],
+    activeBranches: [],
+    thinking: false,
+    whileThinkingLabel: null,
+    triggerNote: null,
+    ...over,
+  });
+  async function withPlan(plan: PlanView | null) {
+    const { win, broadcast } = await drawn();
+    broadcast.plan = plan;
+    overlay.renderOverlay(win.document as unknown as Document, broadcast);
+    return { win, doc: win.document };
+  }
+  const branchesOf = [
+    { conditionLabel: "一只僵尸贴脸", targetLabel: "迎战", isAskL2: false, hit: false },
+    { conditionLabel: "两只以上僵尸贴脸", targetLabel: "先背向拉开再决定", isAskL2: true, hit: false },
+    { conditionLabel: "身上在流血", targetLabel: "先迎战推击再决定", isAskL2: true, hit: false },
+    { conditionLabel: "耐力见底", targetLabel: "回屋锁门", isAskL2: false, hit: false },
+  ];
+
+  test("the route box: the plan's steps on one row, done ticked, the active one solid, arrows between, the goal line naming the route", async () => {
+    const { doc } = await withPlan(planOf());
+    expect((doc.getElementById("ov-dag") as any).hidden).toBe(false);
+    expect((doc.getElementById("ov-steps") as any).hidden).toBe(true);
+    expect([...doc.querySelectorAll("#ov-dag-flow .node")].map((node: any) => node.className)).toEqual(["node done", "node current", "node pending", "node pending"]);
+    expect([...doc.querySelectorAll("#ov-dag-flow .node")].map((node: any) => node.textContent)).toEqual(["✓ 走到厨房", "翻橱柜", "拿走罐头", "回屋锁门"]);
+    expect(doc.querySelectorAll("#ov-dag-flow .arr")).toHaveLength(3);
+    expect(doc.querySelector("#ov-dag-flow .node.current .dot")).not.toBeNull();
+    expect(doc.getElementById("ov-goal")!.textContent).toBe("行动路线：把厨房翻一遍");
+    expect(doc.getElementById("ov-decision")!.textContent).toBe("思路窗外有动静，先拿罐头再回屋锁门");
+  });
+
+  test("the little line under the active step: 2 px by 9 px, its x read from the laid-out box, not a fixed offset", async () => {
+    const { doc } = await withPlan(planOf());
+    const current = doc.querySelector("#ov-dag-flow .node.current") as any;
+    const dag = doc.getElementById("ov-dag") as any;
+    expect(overlay.anchorCenter({ offsetLeft: 120, offsetWidth: 60 })).toBe(150);
+    expect(dag.style.getPropertyValue("--anchor-x")).toBe(`${overlay.anchorCenter(current)}px`);
+    const css = read("overlay.css");
+    expect(css).toMatch(/\.dag-link\s*{[^}]*width:\s*2px[^}]*height:\s*0\.6rem/);
+    expect(css).toMatch(/\.dag-link\s*{[^}]*left:\s*var\(--link-x/);
+    // a real box: move the step, re-read the layout, and the line moves with it
+    Object.defineProperty(current, "offsetLeft", { value: 260, configurable: true });
+    Object.defineProperty(current, "offsetWidth", { value: 72, configurable: true });
+    overlay.alignAnchor(doc as unknown as Document);
+    expect(dag.style.getPropertyValue("--anchor-x")).toBe("296px");
+  });
+
+  test("the sudden turns: three answers at most, the jump-ahead one green, the wake-the-thinking one orange, under a dashed rule", async () => {
+    const { doc } = await withPlan(planOf({ activeBranches: branchesOf as any }));
+    expect((doc.getElementById("ov-dag-branches") as any).hidden).toBe(false);
+    expect(doc.getElementById("ov-dag-tag")!.textContent).toBe("突发预案");
+    expect(doc.querySelectorAll("#ov-branches .branch")).toHaveLength(3); // the fourth would overflow the card
+    expect([...doc.querySelectorAll("#ov-branches .branch")].map((node: any) => node.className)).toEqual(["branch", "branch ask", "branch ask"]);
+    expect([...doc.querySelectorAll("#ov-branches .branch")].map((node: any) => node.textContent)).toEqual(["一只僵尸贴脸→迎战", "两只以上僵尸贴脸→先背向拉开再决定", "身上在流血→先迎战推击再决定"]);
+    const css = read("overlay.css");
+    expect(css).toMatch(/\.dag-branches\s*{[^}]*border-top:\s*1px dashed rgba\(62, 224, 156, 0\.3\)/);
+    expect(css).toMatch(/\.branch\.ask\s*{[^}]*background:\s*rgba\(255, 179, 71, 0\.14\)/);
+  });
+
+  test("something fired: the active step, its answer and the tag turn orange; the answer that fired is solid, steps jumped over go dashed and half-faded", async () => {
+    const { doc } = await withPlan(planOf({
+      thinking: true,
+      whileThinkingLabel: "背向拉开",
+      triggerNote: "第 2 步「翻橱柜」遇到“两只以上僵尸贴脸”",
+      nodes: [
+        { id: "n1", label: "走到厨房", state: "done" },
+        { id: "n2", label: "翻橱柜", state: "current" },
+        { id: "n3", label: "拿走罐头", state: "skipped" },
+        { id: "n4", label: "回屋锁门", state: "skipped" },
+      ],
+      activeBranches: branchesOf.map((branch) => ({ ...branch, hit: branch.conditionLabel === "两只以上僵尸贴脸" })) as any,
+    }));
+    expect(doc.getElementById("ov-dag")!.classList.contains("thinking")).toBe(true);
+    expect(doc.querySelector("#ov-dag-flow .node.current")!.className).toBe("node current thinking");
+    expect([...doc.querySelectorAll("#ov-dag-flow .node.skipped")].map((node: any) => node.className)).toEqual(["node skipped", "node skipped"]);
+    expect(doc.getElementById("ov-dag-tag")!.textContent).toBe("触发预案");
+    expect(doc.querySelector("#ov-branches .branch.hit")!.textContent).toBe("两只以上僵尸贴脸→先背向拉开再决定 · 重新规划中");
+    expect(doc.getElementById("ov-dag-branches")!.classList.contains("triggered")).toBe(true);
+    expect(doc.getElementById("ov-decision")!.textContent).toBe("应变第 2 步「翻橱柜」遇到“两只以上僵尸贴脸”");
+    const css = read("overlay.css");
+    expect(css).toMatch(/\.branch\.hit\s*{[^}]*background:\s*var\(--warn\)/);
+    expect(css).toMatch(/\.dag-branches\.triggered \.branch:not\(\.hit\)\s*{\s*opacity:\s*0\.36/);
+    expect(css).toMatch(/\.dag\.thinking \.dag-branches\s*{[^}]*border-top-color:\s*rgba\(255, 179, 71, 0\.45\)/);
+    expect(doc.body.textContent).not.toMatch(/DAG|L[012]|ask_l2|contingency|\bnode\b/i);
+  });
+
+  test("no plan yet: the route box is put away and the old arrow strip is back, under the goal line as before", async () => {
+    const { doc } = await withPlan(null);
+    expect((doc.getElementById("ov-dag") as any).hidden).toBe(true);
+    expect((doc.getElementById("ov-steps") as any).hidden).toBe(false);
+    expect(doc.querySelectorAll("#ov-dag-flow .node")).toHaveLength(0);
+    expect(doc.getElementById("ov-goal")!.textContent).toBe("目标：搜刮周边民宅");
+    expect(doc.getElementById("ov-decision")!.textContent).toMatch(/^决策理由/);
   });
 
   test("the newest decision wins over the question, with engine words scrubbed; a decision that only repeats the goal is not shown", async () => {

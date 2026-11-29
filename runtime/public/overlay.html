@@ -32,7 +32,7 @@
 
     <section class="panel ai" id="panel-ai" aria-label="AI 操作面板">
       <div class="cost" id="ov-cost">
-        <div class="money"><small>近 24h 模型花费</small><b class="num" id="ov-cny"></b></div>
+        <div class="money"><small>AI 近 24h 花费</small><b class="num" id="ov-cny"></b></div>
         <div class="tok num">
           <span>输入<b id="ov-tok-in"></b></span>
           <span>输出<b id="ov-tok-out"></b></span>
@@ -47,7 +47,17 @@
           <span class="goal" id="ov-goal"></span>
           <span class="threat" id="ov-zombie"></span>
         </div>
-        <ol class="steps" id="ov-steps"></ol>
+        <div class="route">
+          <ol class="steps" id="ov-steps"></ol>
+          <div class="dag" id="ov-dag" hidden>
+            <ol class="dag-flow" id="ov-dag-flow"></ol>
+            <div class="dag-branches" id="ov-dag-branches" hidden>
+              <i class="dag-link" aria-hidden="true"></i>
+              <span class="dag-tag" id="ov-dag-tag">突发预案</span>
+              <div class="branches" id="ov-branches"></div>
+            </div>
+          </div>
+        </div>
         <p class="decision" id="ov-decision"></p>
       </div>
     </section>

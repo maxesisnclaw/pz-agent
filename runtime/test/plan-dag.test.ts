@@ -141,7 +141,7 @@ describe("plan graph: the snapshot the screen draws", () => {
     expect(view.nodes).toEqual([{ id: "n1", label: "走回家", state: "done" }, { id: "n2", label: "锁门", state: "current" }]);
     expect(view.activeBranches.length).toBe(2);
     const hitBranch = view.activeBranches.find((branch) => branch.conditionLabel === "一只僵尸贴脸")!;
-    expect(hitBranch).toEqual({ conditionLabel: "一只僵尸贴脸", targetLabel: "我再看一眼（背向拉开）", isAskL2: true, hit: true });
+    expect(hitBranch).toEqual({ conditionLabel: "一只僵尸贴脸", targetLabel: "先背向拉开再决定", isAskL2: true, hit: true });
     expect(view.activeBranches.find((branch) => branch.conditionLabel === "被挡住")).toMatchObject({ isAskL2: true, hit: false });
     expect(view.thinking).toBe(true);
     expect(view.whileThinkingLabel).toBe("背向拉开");

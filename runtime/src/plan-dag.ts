@@ -621,11 +621,11 @@ export interface PlanView {
   triggerNote: string | null;
 }
 
-/** The destination in the viewer's words: a later step's label, or "let me think while doing X". */
+/** The destination in the viewer's words: a later step's label, or what the body does while the thinking layer works. */
 function targetLabel(plan: CompiledPlan, target: string): string {
   if (isAskTarget(target)) {
     const action = askTargetAction(target);
-    return action ? `我再看一眼（${WHILE_THINKING_LABELS[action]}）` : "我再看一眼";
+    return action ? `先${WHILE_THINKING_LABELS[action]}再决定` : "先停一下再决定";
   }
   return plan.nodes.find((node) => node.id === target)?.label ?? "后面的步骤";
 }

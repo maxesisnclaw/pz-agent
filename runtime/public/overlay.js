@@ -42,6 +42,80 @@ function renderSteps(doc, list, action) {
   });
 }
 
+/** The current route's title, or the goal when the character is walking nothing in particular. */
+export function goalLine(broadcast) {
+  const plan = broadcast.plan;
+  return plan && plan.nodes.length > 0 ? `行动路线：${plan.title}` : `目标：${broadcast.goal.label}`;
+}
+
+/**
+ * The line under the route. With a plan: its own reason (`思路`) or, once a sudden event woke the thinking layer, what
+ * happened (`应变`). Without either, this life's question — the card never grows by a line.
+ */
+export function planReason(broadcast) {
+  const plan = broadcast.plan;
+  const text = (plan.thinking ? plan.triggerNote : null) || plan.reason || (broadcast.evolution?.currentExperiment ? `当前课题：${broadcast.evolution.currentExperiment}` : null);
+  return { chip: plan.thinking ? "应变" : "思路", text, subject: !text };
+}
+
+/** Centre of a step box, in the route box's own coordinates (the two numbers the layout gives us). */
+export function anchorCenter(node) {
+  return Math.round(node.offsetLeft + node.offsetWidth / 2);
+}
+
+/**
+ * Put the little vertical line under whichever step is active right now. The step row is read only after the browser
+ * has laid it out, so the line follows the real box; a fresh render or a resize re-reads it.
+ */
+export function alignAnchor(doc) {
+  const dag = doc.getElementById("ov-dag");
+  if (!dag || dag.hidden) return;
+  const branches = doc.getElementById("ov-dag-branches");
+  const current = dag.querySelector("#ov-dag-flow .node.current");
+  const centre = current ? anchorCenter(current) : 0;
+  dag.style.setProperty("--anchor-x", `${centre}px`);
+  // the branch row is inset from the route box, so the line gets the same centre measured inside that row
+  if (branches) branches.style.setProperty("--link-x", `${centre - (current ? branches.offsetLeft : 0)}px`);
+}
+
+/** The route box: the steps of the plan being walked, then the sudden turns this step has an answer for. */
+export function renderDag(doc, broadcast) {
+  const plan = broadcast.plan && broadcast.plan.nodes.length > 0 ? broadcast.plan : null;
+  const dag = doc.getElementById("ov-dag");
+  const steps = doc.getElementById("ov-steps");
+  const flow = doc.getElementById("ov-dag-flow");
+  const branches = doc.getElementById("ov-dag-branches");
+  dag.hidden = plan === null;
+  steps.hidden = plan !== null;
+  if (!plan) {
+    branches.hidden = true;
+    return;
+  }
+  flow.textContent = "";
+  plan.nodes.slice(0, 6).forEach((step, index) => {
+    if (index > 0) flow.append(el(doc, "li", "arr", "→"));
+    const active = step.state === "current";
+    const item = el(doc, "li", `node ${step.state}${active && plan.thinking ? " thinking" : ""}`);
+    if (active) item.append(el(doc, "i", "dot"));
+    item.append(el(doc, "span", "lbl", step.state === "done" ? `✓ ${step.label}` : step.label));
+    flow.append(item);
+  });
+  dag.classList.toggle("thinking", plan.thinking);
+  const shown = plan.activeBranches.slice(0, 3);
+  branches.hidden = shown.length === 0;
+  branches.classList.toggle("triggered", plan.thinking);
+  doc.getElementById("ov-dag-tag").textContent = plan.thinking ? "触发预案" : "突发预案";
+  const box = doc.getElementById("ov-branches");
+  box.textContent = "";
+  for (const branch of shown) {
+    const capsule = el(doc, "span", `branch${branch.isAskL2 ? " ask" : ""}${branch.hit ? " hit" : ""}`);
+    capsule.append(el(doc, "span", "cond", branch.conditionLabel), el(doc, "i", "arrow", "→"));
+    capsule.append(el(doc, "span", "dest", branch.hit ? `${branch.targetLabel} · 重新规划中` : branch.targetLabel));
+    box.append(capsule);
+  }
+  alignAnchor(doc);
+}
+
 /**
  * The one line under the steps: the newest decision of this life, else this life's question; never a repeat of the goal.
  * `subject` marks the fallback (this life has not decided anything yet), which is drawn on a single truncated line.
@@ -59,7 +133,7 @@ function renderDecision(doc, box, reason) {
   box.textContent = "";
   box.classList.toggle("muted", !reason.text);
   box.classList.toggle("subject", reason.subject);
-  box.append(el(doc, "span", "chip", "决策理由"));
+  box.append(el(doc, "span", "chip", reason.chip ?? "决策理由"));
   box.append(doc.createTextNode(reason.text ?? "还没有新的决策，按现有计划行动"));
 }
 
@@ -103,12 +177,13 @@ export function renderOverlay(doc, broadcast) {
   renderVitals(doc, $("ov-vitals"), broadcast.vitals);
   renderVitals(doc, $("hm-vitals"), broadcast.vitals);
   renderCost(doc, broadcast.cost24h);
-  $("ov-goal").textContent = `目标：${broadcast.goal.label}`;
+  $("ov-goal").textContent = goalLine(broadcast);
   const threat = $("ov-zombie");
   threat.textContent = broadcast.zombie.brief;
   threat.classList.toggle("alert", broadcast.zombie.level === "alert");
+  renderDag(doc, broadcast);
   renderSteps(doc, $("ov-steps"), broadcast.action);
-  renderDecision(doc, $("ov-decision"), reasonText(broadcast));
+  renderDecision(doc, $("ov-decision"), broadcast.plan && broadcast.plan.nodes.length > 0 ? planReason(broadcast) : reasonText(broadcast));
 }
 
 function start() {
@@ -135,6 +210,8 @@ function start() {
   setInterval(() => {
     if (lastAt && Date.now() - lastAt > STALE_MS) doc.body.dataset.mode = "hidden";
   }, 2000);
+  // the little line under the active step follows the real box: a window resize moves it
+  globalThis.addEventListener?.("resize", () => alignAnchor(doc));
 }
 
 if (typeof document !== "undefined" && document.getElementById("overlay-root") && typeof location !== "undefined") start();
