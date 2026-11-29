@@ -59,7 +59,7 @@ jobs:
           /tmp/steamcmd/steamcmd.sh \
             +force_install_dir /tmp/pz-server \
             +login anonymous \
-            +app_update 380870 -beta unstable validate \
+            +app_update 380870 validate \
             +quit
           cp /tmp/pz-server/java/projectzomboid.jar .pz-deps/projectzomboid.jar
           rm -rf /tmp/pz-server /tmp/steamcmd
