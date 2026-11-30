@@ -27,6 +27,8 @@ import pzagent.action.TvAction;
 import pzagent.action.UiWindows;
 import pzagent.action.WalkController;
 import pzagent.action.WearItemAction;
+import pzagent.cerebellum.Cerebellum;
+import pzagent.cerebellum.CerebellumApi;
 import pzagent.chat.ChatLog;
 import pzagent.game.GameSession;
 import pzagent.game.GameThread;
@@ -52,7 +54,7 @@ import java.util.concurrent.Callable;
 
 /** Wires the tick pump, walk supervisor and chat log to the HTTP routes. */
 final class Bridge {
-    static final String VERSION = "0.6.2";
+    static final String VERSION = "0.7.0";
     private static final int CONTAINERS_MAX_RADIUS = 24;
     private static final int BEDS_MAX_RADIUS = 24;
     private static final int BUILDINGS_MAX_RADIUS = 120;
@@ -73,12 +75,15 @@ final class Bridge {
 
     void start(BridgeServer server) {
         pump.everyTick(ActionTracker::ensureInstalled);
+        pump.everyTick(Cerebellum.INSTANCE::tick);
+        Cerebellum.INSTANCE.setLegacyStopper(this::stopLegacyMotion);
         pump.everyTick(this::tickWalk);
         pump.everyTick(ClimbWindowAction::tick);
         pump.everyTick(SleepAction::tick);
         pump.everyTick(this::refreshChatPeriodically);
         registerPerception(server);
         registerActions(server);
+        CerebellumApi.register(server);
         pump.start();
     }
 
@@ -160,7 +165,8 @@ final class Bridge {
                 "msSinceLastTick", sinceTick,
                 "mainThreadResponsive", sinceTick >= 0 && sinceTick < 3000,
                 "fps", Math.round(zombie.GameWindow.averageFPS * 10.0) / 10.0,
-                "connection", health.connectionJson());
+                "connection", health.connectionJson(),
+                "cerebellum", Cerebellum.INSTANCE.healthJson());
     }
 
     private Object walkTo(Request request) throws Exception {
@@ -244,6 +250,15 @@ final class Bridge {
 
     private <T> T onMain(Callable<T> job) throws Exception {
         return GameThread.call(job);
+    }
+
+    /** The legacy walk and timed-action queue must not fight a cerebellum order for the character. */
+    private void stopLegacyMotion() {
+        IsoPlayer player = IsoPlayer.getInstance();
+        if (player != null) {
+            walk.stop(player);
+            TimedActions.clear(player);
+        }
     }
 
     private void tickWalk() {

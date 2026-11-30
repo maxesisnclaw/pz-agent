@@ -789,6 +789,113 @@ The runtime (`dag-executor.ts` `waitActionOutcome`) uses exactly that for `inter
 animation that may never be an action —, the pack after a craft or a transfer, the wounds after a dressing); a bridge older than
 0.6.2 reports neither field and the runtime falls back to them alone.
 
+## Bridge 0.7.0: the 60 Hz cerebellum (`pzagent.cerebellum`)
+
+0.7.0 adds a second, independent way to act: instead of queueing the game's Lua timed actions, the bridge replaces the
+player's `CharacterInputComponent` with a `BridgeInputComponent` and presses keys the way a human would, **once per rendered
+frame, on the main thread, right before `IsoPlayer.update()` reads its inputs**. Everything above 0.6.2 (all `/state`,
+`/nearby/*`, `/interact/*`, `/craft/*`, `/action/*`, the ActionTracker) is unchanged; `/health` only gains
+`cerebellum:{installed,armed,faults}`.
+
+Safety floor: every override catches `Throwable`; the first failure disarms the hand for good and the tick pump puts the original
+component back (an exception escaping `frameStep` would make `IngameState` save a `_crash` world and disconnect). Each frame
+the brain also releases the hand on: a human key (`Forward/Backward/Left/Right/Aim/Attack/Melee/Run/Sprint/Interact/Crouch/
+ManualFloorAtk`) or a real mouse move > `mouseThresholdPx` (8), `GameTime.isGamePaused()`, a dead character, or an expired lease
+(`ttlMs`). The aim cursor is written into `zombie.input.Mouse.x/y` each frame (the next `Mouse.update()` restores the real one).
+
+### Orders: `POST /ctl/intent`, `POST /ctl/release`, `GET /ctl/state`
+
+```json
+POST /ctl/intent
+{ "kind": "combat" | "navigate" | "idle",
+  "stance": "clear_pocket" | "lure_to_fence" | "hold_doorway" | "peel_retreat"      // combat
+          | "enter_building" | "go_room" | "approach" | "head" | "goto",            // navigate
+  "anchor": { ... }, "params": { ... }, "ttlMs": 400 }
+```
+
+An order is immutable and holds the hand only while its lease lives: re-POST the same body (same kind/stance/anchor/params) to
+renew it (the running state machine is kept); a different body replaces the order. Defaults: `ttlMs` 400 for combat, 20000 for
+navigate. `POST /ctl/release {"reason":"..."}` drops the hand at once. `POST /ctl/install` / `/ctl/uninstall` swap the component
+explicitly (an intent installs it on demand); a faulted component stays out until the game restarts.
+
+| stance | anchor | params (all optional) |
+|---|---|---|
+| `clear_pocket` | – | `engageRange` 9, `maxEngaged` 3, `staminaFloor` 0.15, `useWeapon` true, `predict` true, `boneOffset` 0.2, `swingMargin` 0.08, `windupWeapon` 0.22, `windupShove` 0.14, `lockWeapon` 0.45, `lockShove` 0.40, `biteRadius` 0.95, `leadMax` 0.25, `dangerGap` 1.15, `finishSafe` 3.5 |
+| `lure_to_fence` | `{x,y,side:"N"\|"W",stand:"S1"\|"S2"\|"auto"}` – an entry of `/fences` | `standDist` 0.85, `flank` 0 + the pocket params |
+| `hold_doorway` | `{x,y}` the doorway square | the pocket params; `leash` 1.6 = how far from the frame square it may give ground |
+| `peel_retreat` | – | `dir` (compass or degrees, else away from the horde), `distance` 25 |
+| `enter_building` | `{buildingDefId}` or `{x,y}` inside it | `run`, `allowWindow`, `allowHop`, `clearance`, `timeoutMs`, `arrivalRadius` |
+| `go_room` | `{roomDefId}` or `{roomName,[buildingDefId]}` | same |
+| `approach` | `{x,y}` of the object / container / door | `standoff` 1.0 + same |
+| `head` | `{dir,dist}` (`N/NE/E/SE/S/SW/W/NW` or degrees) | same |
+
+Combat stances (all frames on the main thread, no allocation in the hot path):
+
+* **clear_pocket** – holds the aim up on the nearest standing zombie (aim >= 1 frame before any press, the weapon cone is
+  honoured by snapping the body angle when it is off), swings when the zombie's nearest-bone distance minus a closing-speed lead
+  enters `reach - swingMargin`, shoves when the zombie is very close / the weapon is weak, steps on a downed zombie until
+  `isBeingSteppedOn()` while others still stand, and harvests the downed with a 5x floor swing (or a stomp when unarmed) once nothing
+  standing is about to arrive. Retreats along a 24-candidate arc scored by 5-tile look-ahead (walls, doors, fences, zombie sectors)
+  when the hands are busy and a zombie is inside `dangerGap`.
+* **short-horizon prediction** (0.2-0.5 s, linear extrapolation of each zombie's smoothed velocity, +20 % inside 3 tiles for the lunge):
+  the swing/stomp is vetoed when a second standing zombie is predicted inside `biteRadius` during the foot-lock (`lockWeapon` 0.45 s; a
+  measured swing keeps `attackStarted` for 0.60-0.85 s, p50 0.72 s) and the retreat arc has room (quality >= 0.35, not blocked);
+  a retreat that does not move the character for 0.33 s sets `pinned` (event `pinned`): the veto is off for 1 s and the hands do the work
+  (a veto without an exit used to freeze the character between three zombies);
+  the swing is released `closing x windup` early (<= `leadMax`); a vaulting fence zombie is pre-announced; retreat candidates look
+  5 tiles ahead.
+* **lure_to_fence** – stands `standDist` from the fence line, aims at the vaulter and shoves it the moment `ClimbFenceStarted` /
+  `ClimbWindowStarted` is set (any hit pins it: `climbFenceWindowHit`), then harvests it on the ground.
+* **fuses** (emitted as events and the stance turns into a running disengage): `stamina`, `bleeding` (a new bleeding/bitten part),
+  `too_many:<n>` standing zombies within 5 tiles, `retreat_blocked`.
+
+Planning: the A* runs in slices of 0.8 ms per frame (status `planning` -> `moving`), so a failed search over 4000 nodes (~11 ms in
+one piece) no longer shows up as a long frame. Stalls are caught two ways: 2.5 s without 0.15 tiles of progress, and 6 s without reaching the
+current waypoint (a slowly turning body can orbit a waypoint; the capture radius grows the longer a waypoint is the target and a waypoint the
+character already passed is accepted).
+
+`GET /ctl/state` returns the intent, lease, `armed`, fault text, the pocket (`standing/prone/nearestStanding`, per-zombie
+`steppedOn/climbing/speedType/vx/vy`), combat counters (`swings, shoves, chops, stomps, hitsObserved, predictionVetoes,
+predictionBackoffs, leadPreSwings, fencePins, steppedOnFrames, retreatFrames, facingSnaps, damageEvents, newBleedEvents`), the
+navigator state and the last 24 events. `GET /ctl/events?since=` is the structured event ring (`intent, release, fuse, fault,
+human_takeover via release, door_toggle, climb, nav_*, fence_*`). `GET /ctl/trace?since=<row>&limit=` returns the per-frame trace
+(`cols` + `rows`: frame, ms, position, forward, aim error in degrees, target id/distance/dot, phase, flag bits, move input, standing
+and prone counts, health, endurance, kills, vetoes, leads); flag bits: 1 aim, 2 melee, 4 attack, 8 floor, 16 move, 32 swinging,
+64 stepped-on, 128 veto, 256 retreat, 512 suppress, 1024 snap, 2048 fused, 4096 climb target, 8192 can-attack, 16384 lead. `GET /ctl/plan`
+returns the last navigation plan and the walked trail.
+
+### Navigation: edge-semantic A*
+
+Squares are nodes, 8-neighbour moves (a diagonal needs four open edges). Edge kinds come from the N/W flag bits of the owning square
+and are only looked at with the object API when flagged: `open`, `door_open`, `door_openable` (cost 4; pushed open with
+`ToggleDoor` once within 1.25 tiles), `door_locked` / `door_blocked` (locked without a key from the outside, barricaded, obstructed:
+**hard wall**), `window_climb` (cost 9, only with `allowWindow`; a closed unlocked window is opened first), `hop_low` (cost 12, only
+with `allowHop`, otherwise infinite - the old "hop, step, hop back" loop cannot be planned), `wall`, `square_blocked`. A locked door
+opens from the inside (the engine's `canBeOpenFromInside`). A plan that fails answers `no_entrance` / `unreachable` with the blocked
+edges it met; a stuck step (2.5 s without 0.15 tiles) blacklists the edge for 30 s and replans once.
+
+### Space: `GET /topology`, `GET /sectors`, `GET /fences`, `GET /debug/perf`
+
+* `/topology?radius=20&buildingRadius=40&bfsRadius=<radius>&buildings=true&fresh=false` - current building/room, the rooms reachable by
+  passable edges (area, BFS distance, zombies), every door/window/fence edge seen with its two sides (`from`/`to` squares + rooms),
+  state (`open, locked, lockedByKey, barricaded, obstructed, smashed`, `edgeKind`) and `passableNow`, and the buildings within
+  `buildingRadius` with their entrances classified from the outside (`usableEntrances` = open or openable doors/open walls whose
+  outside square the BFS reached, `usableEntrancesBeyondScan` = those beyond the BFS box, `lockedOrBlockedDoors`, `climbableWindows`,
+  per-entrance `bearing`). Identical calls from the same square within 1 s come from a cache (`cached:true`); `computeMs` is the real
+  cost, `costMs` what this call took.
+* `/sectors?range=20` - for N, NE, ... NW: `clearDist` (walkable squares), `blockedBy` (`wall, solid, door_locked, door_blocked, window,
+  low_fence, unloaded, range, none`), `lowFenceDist`, `doorDist`/`doorState`, `windowDist`, `indoorOutdoorToggleDist`, zombies in the
+  45-degree sector and the nearest one.
+* `/fences?radius=16` - low fences and climbable windows as lure anchors: `x,y,side` (the owning square and its N/W edge), both sides `S1`
+  (south / east) and `S2` (north / west) with their standable squares one and two tiles deep, the zombies on each side and a
+  `suggestedStand`.
+* `/debug/perf` - `frameUs` / `combatUs` / `navUs` (avg, p50, p99, max over the last 4096 frames), slow-frame counter, fault count,
+  `queries` (calls, last/avg/p99/max ms of the three reports above) and `allocBytesPerFrame` (main-thread allocation sampled every 8th frame
+  with HotSpot's ThreadMXBean; absent on a JRE without jdk.management).
+
+Development only (the vanilla game has no cheat for these; they only add vanilla things): `POST /debug/give {type,count}`,
+`POST /debug/spawn_zombies {count,dir|x,y,distance,spreadDeg}`, `POST /debug/teleport {x,y,z}`, `POST /debug/clear_zombies`,
+`POST /debug/speed {speed}`.
 ## Updating to a new game build
 
 The bridge calls the game's own classes directly, so a game update can break it at compile time — or worse, at runtime
