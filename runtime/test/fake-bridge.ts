@@ -13,12 +13,23 @@ import type {
   ClickToStartReply,
   ContainersOptions,
   ContainersReply,
+  CraftRecipeEntry,
+  CraftRecipesReply,
+  CraftScope,
+  CraftStartReply,
   DoorEntry,
   DoorToggleArgs,
   DoorsQuery,
   DoorsReply,
   EquipWeaponReply,
   GameItem,
+  InteractCloseUiReply,
+  InteractInvokeReply,
+  InteractInvokeRequest,
+  InteractOption,
+  InteractOptionsReply,
+  InteractOptionsRequest,
+  InteractTarget,
   InventorySnapshot,
   NewSingleplayerReply,
   NewSingleplayerRequest,
@@ -768,5 +779,92 @@ export class FakeBridge implements BridgeApi {
     this.gameState = "IngameState";
     this.bump();
     return { ok: true, clicked: true, loadingDone: true, waitingForClick: true };
+  }
+
+  // ---- bridge 0.6.0: generic native interaction + crafting ----------------------------------------------------------
+
+  /** The menu the game would build for a target, by `targetKey` (`item:<id>` / `world:<x>,<y>`). */
+  interactMenus = new Map<string, InteractOption[]>();
+  /** What an entry does when it is clicked (by `fn`): the world change a test can look at. */
+  interactEffects = new Map<string, () => void>();
+  /** Entries that open a window (by `fn`): className / title. */
+  interactWindows = new Map<string, { className: string; title: string }>();
+  /** Entries that queue a timed action (by `fn`): the action type and how long it runs. */
+  interactQueues = new Map<string, { type: string; ms: number }>();
+  /** The next invokes fail with these bridge error codes (consumed in order), with optional detail. */
+  interactFailures: Array<{ code: string; detail?: Record<string, unknown> }> = [];
+  /** HUD windows that are always up: a close for a token must never touch them. */
+  hudWindows = ["ISInventoryPage", "ISEquippedItem", "ISHotbar"];
+  /** Windows open right now: the HUD plus whatever the interactions opened (token → window). */
+  openWindows: Array<{ className: string; title: string; token: string | null }> = this.hudWindows.map((className) => ({ className, title: "", token: null }));
+  closedTokens: string[] = [];
+  private tokenCounter = 0;
+
+  static targetKey(target: InteractTarget): string {
+    return target.kind === "item" ? `item:${target.itemId}` : `world:${target.x},${target.y}`;
+  }
+
+  async interactOptions(request: InteractOptionsRequest): Promise<InteractOptionsReply> {
+    this.record("interactOptions", request);
+    const menu = this.interactMenus.get(FakeBridge.targetKey(request.target));
+    if (!menu) this.http("/interact/options", "target_not_found", 404);
+    const count = (list: InteractOption[]): number => list.reduce((sum, entry) => sum + 1 + count(entry.children), 0);
+    return structuredClone({ ok: true as const, ms: 1, floorZ: this.player.z, digest: "fake", count: count(menu), options: menu });
+  }
+
+  async interactInvoke(request: InteractInvokeRequest): Promise<InteractInvokeReply> {
+    this.record("interactInvoke", request);
+    const failure = this.interactFailures.shift();
+    if (failure) throw new BridgeError("http", "/interact/invoke", failure.code, 409, failure.code, failure.detail);
+    const menu = this.interactMenus.get(FakeBridge.targetKey(request.target));
+    if (!menu) this.http("/interact/invoke", "target_not_found", 404);
+    let entry: InteractOption | undefined;
+    let level = menu;
+    for (const [depth, index] of request.path.entries()) {
+      entry = level[index - 1] ?? level.find((candidate) => candidate.path.at(-1) === index);
+      if (!entry) this.http("/interact/invoke", "option_changed");
+      if (depth < request.path.length - 1) level = entry.children;
+    }
+    if (!entry || entry.fn !== request.expectFn) this.http("/interact/invoke", "option_changed");
+    if (entry.class === "needs_cursor" || entry.class === "needs_input") this.http("/interact/invoke", "unsupported_interactive_input");
+    if (!entry.available) throw new BridgeError("http", "/interact/invoke", "not_available", 409, "not_available", { reason: entry.reason ?? undefined });
+    const fn = entry.fn!;
+    const queued = this.interactQueues.get(fn);
+    const windowSpec = this.interactWindows.get(fn);
+    const token = windowSpec || queued ? `ui-${++this.tokenCounter}` : null;
+    if (windowSpec) this.openWindows.push({ ...windowSpec, token });
+    const effect = this.interactEffects.get(fn);
+    if (queued) this.queue(queued.type, () => effect?.(), queued.ms);
+    else effect?.();
+    this.bump();
+    return { ok: true, accepted: true, fn, label: entry.label, class: entry.class, queue: queued ? [queued.type] : [], instant: !queued, uiToken: token, openedUi: windowSpec ? [windowSpec] : [] };
+  }
+
+  async interactCloseUi(token: string): Promise<InteractCloseUiReply> {
+    this.record("interactCloseUi", token);
+    this.closedTokens.push(token);
+    const closed = this.openWindows.filter((window) => window.token === token).map(({ className, title }) => ({ className, title }));
+    this.openWindows = this.openWindows.filter((window) => window.token !== token);
+    return { ok: true, token, found: closed.length > 0, closed };
+  }
+
+  /** Recipes the character can see; `canPerform` ones are the ones craftStart accepts. */
+  craftRecipeList: CraftRecipeEntry[] = [];
+  /** What finishing a craft does to the world (by recipe name). */
+  craftEffects = new Map<string, () => void>();
+
+  async craftRecipes(scope: CraftScope = "available", limit = 40): Promise<CraftRecipesReply> {
+    this.record("craftRecipes", { scope, limit });
+    const list = this.craftRecipeList.filter((recipe) => scope === "available" || recipe.canPerform);
+    return { ok: true, scope, total: 965, valid: this.craftRecipeList.length, canPerform: this.craftRecipeList.filter((recipe) => recipe.canPerform).length, available: this.craftRecipeList.length, count: Math.min(limit, list.length), truncated: list.length > limit, ms: 1, recipes: structuredClone(list.slice(0, limit)) };
+  }
+
+  async craftStart(recipe: string, keyItemId?: number): Promise<CraftStartReply> {
+    this.record("craftStart", { recipe, keyItemId });
+    const known = this.craftRecipeList.find((entry) => entry.name === recipe);
+    if (!known) this.http("/craft/start", "recipe_not_found", 404);
+    if (!known.canPerform) this.http("/craft/start", "cannot_perform");
+    this.queue("ISHandcraftAction", () => this.craftEffects.get(recipe)?.(), Math.max(this.actionMs, known.timeTicks));
+    return { ok: true, recipe, accepted: true, queue: ["ISHandcraftAction"], keyItem: null };
   }
 }

@@ -612,6 +612,100 @@ Media check (`media/lua/client/SurvivalGuide/SurvivalGuide.lua`):
   `UIElementInterface.isVisible() : Boolean / getX() / getY() / getWidth() / getHeight() : Double`; `UIElement.getTable() : KahluaTable`;
   `KahluaThread.tableget(Object, Object)` (metatable-aware), `pcall(Object, Object[])`.
 
+## Generic native interaction and crafting (since bridge 0.6.0)
+
+The fixed `/action/*` routes cover the high-frequency things a survival loop does. Everything else the game lets a player do
+with an item or a piece of the world is reached through the game's OWN right-click menus: the bridge builds the same menu
+the mouse would, lists it, and presses one entry exactly like `ISContextMenu:onMouseUp` (so the click ends up in the game's
+own Lua: `ISTimedActionQueue`, `ISWorldObjectContextMenu.onToggleLight`, …). Nothing is written into the game install; the
+helper Lua (`PZA`) is compiled in memory with the game's `loadstring` on first use.
+
+Rules that hold for all four routes (all found on the real B42.22.2 client, see the probe in `logs/generic-interact-probe/`):
+
+* One main-thread job per request. A menu is built, read and reset inside that single job (the per-player root menu and its
+  sub-menu pool are put back exactly), so nothing is drawn for a frame and nothing leaks (a 100-menu loop left the UI list,
+  FPS and heap where they were).
+* The game must not be paused (`409 game_paused`; a paused game builds no menu) and the player's own root menu must not be
+  open (`409 menu_busy`).
+* The world menu is built for the floor the character stands on: `target.z` other than that is `409 other_floor`. The click
+  position is the exact screen position of the target square (`ISCoordConversion.ToScreen / zoom`).
+* The option objects of a menu are pooled and rewritten by the next menu: they are never kept. `invoke` rebuilds the menu and
+  finds the entry again by `path`, then checks `expectFn`.
+* Names are localised and only for showing; the contract is `fn` + `path`.
+
+### `POST /interact/options`
+Body `{ "target": {"kind":"item","itemId":123} | {"kind":"world","x":2152,"y":6086,"z":0?}, "maxDepth": 3 (1‒6), "includeUnavailable": true }`.
+An item may be carried, in a box in reach, or on the floor. Reply:
+
+```
+{ "ok": true, "ms": 4.2, "floorZ": 0, "digest": "c6770697", "count": 7,
+  "options": [ { "path": [1,3], "label": "关闭窗帘", "fn": "ISWorldObjectContextMenu.onOpenCloseCurtain",
+                 "class": "direct", "available": true, "reason": null, "children": [] }, … ] }
+```
+
+* `path`: the 1-based index of the entry at each menu level from the root; stable for the `invoke` that follows as long as the
+  menu is the same (`digest` is a hash of the listed `path:fn` pairs, so a caller can tell).
+* `fn`: the Lua function the entry runs (the inner one for entries wrapped in `ISContextMenu.onGetUpAndThen`); `null` on a submenu header (`class:"group"`).
+* `class`: `direct` (queues an action or flips something), `panel` (opens a display / work window: clothing, TV, fluids, stove dial, crafting window),
+  `destructive` (really breaks / removes / dumps something: smash window, remove curtain, disassemble), `needs_cursor` (waits for a placement
+  cursor: `ISPlace3DItemCursor`, `TrapBO`, build cursors), `needs_input` (waits for typing or a choice: rename box, alarm clock, sleep-length dialog), `group`.
+* `reason`: for an unavailable entry, the game's own tooltip (missing tools, skills…).
+* Only pure interface housekeeping is left out: favourite, “unwanted”, “no recipes” (the “forbid crafting” switch).
+* Errors: `404 target_not_found`, `409 game_paused | menu_busy | other_floor`, `400` for a malformed target.
+
+Real-machine sizes (this machine, B42.22.2): item menus 2.3–6 ms on the main thread (the first call, which builds the function-name map, 37 ms), world
+menus 2–19 ms, 2–9 entries per square.
+
+### `POST /interact/invoke`
+Body `{ "target": {…same…}, "path": [1,3], "expectFn": "ISWorldObjectContextMenu.onOpenCloseCurtain", "digest": "…"? }`.
+Checks, in this order: the path exists (else `409 option_changed`), the entry runs `expectFn` (outer or inner function; else `409 option_changed`
+with the `fn` it runs now), `class` is not `needs_cursor` / `needs_input` (`409 unsupported_interactive_input`, nothing is clicked), the entry
+is available (`409 not_available` with `reason`), and — only if `digest` is sent — the menu is the listed one (`409 option_changed`). Then the menu
+is reset and the entry's own `onSelect` is called. Reply:
+
+```
+{ "ok": true, "accepted": true, "fn": "…", "label": "关闭窗帘", "class": "direct",
+  "queue": ["ISWaitWhileGettingUp"], "instant": false,
+  "uiToken": "ui-6", "openedUi": [ {"className":"ISHandcraftWindow","title":""} ], "ms": 3.5 }
+```
+
+* `queue`: the game's action queue after the click. `instant`: the click queued nothing (its effect, if any, already happened). A caller waits for the
+  queue to run out with `/state.currentActions`.
+* **UI stays bound to the operation.** Windows the click opens are NOT hidden: they stay up so a viewer can read them. Which windows belong to this click is
+  decided by tagging, not by diffing `UIManager.UI`: `ISUIElement.addToUIManager` is wrapped (the wrapper records an element only when it was not
+  already in the UI and is not one of the HUD classes `ISInventoryPage / ISEquippedItem / ISChat / ISHotbar / …`), `ISTimedActionQueue.add` is wrapped so an action queued
+  during the click joins the tag, and every queued action's `start / update / perform / stop / waitToStart / complete` runs with the tag active — so a window a
+  timed action opens later (the stove dial `ISOvenUI` is built by `ISOvenUITimedAction` after the character has walked there, and that action pops itself off the queue first) is still claimed.
+  `uiToken` names that group (it is returned whenever the click opened a window or queued an action, `null` otherwise).
+* A click that turns out to wait for the mouse or the keyboard although its name did not say so (a drag cursor appears, or an `ISTextBox` /
+  `ISModalDialog` / `ISColorPicker` is opened) is undone on the spot (cursor cleared, the windows of the tag closed, the action queue cleared) and answers
+  `409 unsupported_interactive_input` with `posthoc:true`.
+* Other errors: `404 target_not_found`, `409 game_paused | menu_busy | other_floor | interact_failed` (the Lua `onSelect` threw).
+
+### `POST /interact/close_ui`
+Body `{ "token": "ui-6" }`. Closes ONLY the windows recorded under that token (calling `close()` when the window really has a `close` function — `ISOvenUI.close` is a button field that shadows the
+method —, else `setVisible(false)` + `removeFromUIManager()`), then drops the references. Reply `{ "ok": true, "token": "ui-6", "found": true, "closed": [ {"className":"ISHandcraftWindow","title":""} ] }`.
+Idempotent: an unknown, expired (15 min) or already closed token answers `found:false, closed:[]`. The HUD, panels somebody else opened and other tokens are never touched.
+
+### `GET /craft/recipes?scope=available|canPerform&limit=40`
+The B42 `CraftRecipe` system (965 recipes in the vanilla game), evaluated with `HandcraftLogic` for the character over the containers it can reach: `valid` = learned / visible to the character
+(474 on a fresh character), `canPerform` = materials, tools and surroundings are there right now, `available` ≥ `canPerform`. `scope=canPerform` lists the first, `available` (default) the second;
+`limit` 1‒200, runnable ones first. Reply:
+
+```
+{ "ok": true, "scope": "available", "total": 965, "valid": 474, "canPerform": 3, "available": 3, "count": 3, "truncated": false, "ms": 3.8,
+  "recipes": [ { "name": "RipSheets", "displayName": "撕开窗帘布", "category": "…", "timeTicks": 40, "canPerform": true,
+                 "inputsSummary": "窗帘布", "outputsSummary": "碎布条 x10" } ] }
+```
+`inputsSummary` / `outputsSummary` use the game's own item names (first two candidates of a slot, `…` when there are more; `[tool]` marks a kept tool). A whole scan is 4–9 ms.
+
+### `POST /craft/start`
+Body `{ "recipe": "RipSheets", "keyItemId": 219938864? }`. The recipe may be given with or without the `Base.` prefix. It goes through the same door the handcraft window uses, in **manual input mode**:
+`HandcraftLogic.new → setContainers → setIsoObject(findCraftSurface) → setRecipeFromContextClick(recipe, keyItem) → canPerformCurrentRecipe → ISEntityUI.HandcraftStart → startCraftAction`
+(the automatic mode makes `ISHandcraftAction.FromLogic` throw “expected KahluaTable, got Boolean”, which is why the key item is needed: without `keyItemId` the first
+valid non-tool item of the recipe is taken). Inputs outside the main inventory are moved in first. Reply `{ "ok": true, "recipe": "RipSheets", "accepted": true, "queue": ["ISHandcraftAction"], "keyItem": "Base.Sheet" }`.
+Errors: `404 recipe_not_found`, `409 recipe_unavailable` (not learned), `409 cannot_perform` (materials / tools missing), `409 craft_refused`.
+
 ## Updating to a new game build
 
 The bridge calls the game's own classes directly, so a game update can break it at compile time — or worse, at runtime

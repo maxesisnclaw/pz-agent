@@ -28,6 +28,14 @@ import type {
   SleepReply,
   UiDismissReply,
   UiWindowsReply,
+  CraftRecipesReply,
+  CraftScope,
+  CraftStartReply,
+  InteractCloseUiReply,
+  InteractInvokeReply,
+  InteractInvokeRequest,
+  InteractOptionsReply,
+  InteractOptionsRequest,
 } from "./bridge-types";
 
 export type BridgeErrorKind = "timeout" | "network" | "http" | "protocol";
@@ -206,7 +214,21 @@ export class BridgeClient implements BridgeApi {
   uiDismiss(target: DismissTarget, options: { persist?: boolean } = {}) {
     return this.request<UiDismissReply>("POST", "/ui/dismiss", { target, persist: options.persist === true });
   }
-  safeLogout() {
+  interactOptions(request: InteractOptionsRequest) {
+    return this.request<InteractOptionsReply>("POST", "/interact/options", request);
+  }
+  interactInvoke(request: InteractInvokeRequest) {
+    return this.request<InteractInvokeReply>("POST", "/interact/invoke", request);
+  }
+  interactCloseUi(token: string) {
+    return this.request<InteractCloseUiReply>("POST", "/interact/close_ui", { token });
+  }
+  craftRecipes(scope: CraftScope = "available", limit = 40) {
+    return this.request<CraftRecipesReply>("GET", `/craft/recipes?scope=${scope}&limit=${Math.min(200, Math.max(1, Math.round(limit)))}`);
+  }
+  craftStart(recipe: string, keyItemId?: number) {
+    return this.request<CraftStartReply>("POST", "/craft/start", { recipe, ...(keyItemId !== undefined ? { keyItemId } : {}) });
+  }  safeLogout() {
     return this.request<QueuedReply>("POST", "/action/safe_logout", {});
   }
 }

@@ -49,6 +49,35 @@ public final class Request {
         return body.containsKey(key) && body.get(key) != null;
     }
 
+    /** A nested JSON object (e.g. `target`); a missing or non-object value is a 400. */
+    public Map<String, Object> requireObject(String key) {
+        Object value = body.get(key);
+        if (!(value instanceof Map<?, ?> map)) {
+            throw ApiException.badRequest("'" + key + "' must be a JSON object");
+        }
+        Map<String, Object> copy = new java.util.LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            copy.put(String.valueOf(entry.getKey()), entry.getValue());
+        }
+        return copy;
+    }
+
+    /** A JSON array of whole numbers (e.g. a menu `path`); anything else is a 400. */
+    public java.util.List<Integer> requireIntList(String key) {
+        Object value = body.get(key);
+        if (!(value instanceof java.util.List<?> list) || list.isEmpty()) {
+            throw ApiException.badRequest("'" + key + "' must be a non-empty array of integers");
+        }
+        java.util.List<Integer> out = new java.util.ArrayList<>();
+        for (Object entry : list) {
+            if (!(entry instanceof Number number) || number.doubleValue() != Math.rint(number.doubleValue())) {
+                throw ApiException.badRequest("'" + key + "' must hold integers only");
+            }
+            out.add(number.intValue());
+        }
+        return out;
+    }
+
     public String string(String key, String fallback) {
         Object value = body.get(key);
         return value == null ? fallback : String.valueOf(value);

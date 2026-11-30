@@ -27,10 +27,11 @@ function toolRig(chatAllowed?: () => boolean, options: { multiplayer?: boolean }
 }
 
 describe("L2 game tools", () => {
-  test("exactly the nine game tools are registered: the plan plus read-only and owner-facing ones", () => {
+  test("exactly the eleven game tools are registered: the plan, the two native-menu look-ups, plus read-only and owner-facing ones", () => {
     const { tools } = toolRig();
     expect(tools.map((tool) => tool.name).sort()).toEqual([...GAME_TOOL_NAMES].sort());
-    expect(tools).toHaveLength(9);
+    expect(tools).toHaveLength(11);
+    expect(tools.map((tool) => tool.name)).toEqual(expect.arrayContaining(["discover_interactions", "list_craft_recipes"]));
     // the old whole-task macros are gone: the body is driven by plans, never by a named routine
     for (const gone of ["start_scavenge", "start_neighborhood_scavenge", "start_unload", "go_shelter", "maintain_needs", "read_book"]) {
       expect(tools.map((tool) => tool.name)).not.toContain(gone);

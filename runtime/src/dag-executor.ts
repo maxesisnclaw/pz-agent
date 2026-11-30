@@ -10,7 +10,7 @@
  */
 
 import { BridgeError } from "./bridge-client";
-import type { ActiveMove, BridgeApi, DoorEntry, GameItem, PlayerState, RipClothingReply, WorldContainer, ZombieSighting } from "./bridge-types";
+import type { ActiveMove, BridgeApi, DoorEntry, GameItem, InteractInvokeReply, InteractOption, PlayerState, RipClothingReply, WorldContainer, ZombieSighting } from "./bridge-types";
 import { AbortedError, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import {
   askTargetAction,
@@ -18,6 +18,7 @@ import {
   DAG_EVENTS,
   DMN_LABELS,
   EVENT_LABELS,
+  firstLabel,
   isAskTarget,
   planView,
   resolveDmn,
@@ -164,6 +165,17 @@ export function isWeakWeapon(state: Pick<PlayerState, "equippedWeapon">): boolea
 }
 /** Walks in toward a zombie that is out of reach (or a prone one too far to stomp) before a fight step gives up; a landed blow resets it. */
 const MAX_APPROACHES = 6;
+/** A bandage while thinking is only done with nothing standing within this reach of the character (a bite lands inside it). */
+export const BANDAGE_SAFE_RADIUS = 2.5;
+/** How long a window a step opened stays up after the step's own work is done, so a viewer can read it. */
+export const PANEL_DWELL_MS = 2_000;
+/** What one step may wait for a queued menu action or a craft to run out. */
+const INTERACT_WAIT_MS = 30_000;
+const CRAFT_WAIT_MS = 120_000;
+/** The windows one step opened (by the bridge's `uiToken`): they are closed when the step ends, is cut, or the plan is replaced. */
+interface NodeScope {
+  tokens: Set<string>;
+}
 const httpCode = (error: unknown): string | null => (error instanceof BridgeError && error.kind === "http" ? error.code ?? "http_error" : null);
 const notInGame = (error: unknown): boolean => error instanceof BridgeError && error.notInGame;
 
@@ -207,6 +219,18 @@ const CODE_WORDS: Record<string, string> = {
   rip_refused: "游戏没接撕布条的动作",
   overweight: "背包已经接近负重上限，再拿会走不动",
   zombie_2plus: "第二只僵尸也贴上来了",
+  option_changed: "那个菜单项已经变了",
+  not_available: "现在做不了",
+  unsupported_interactive_input: "这一项要靠鼠标键盘现场操作，不能直接点",
+  target_not_found: "那个东西不在手边了",
+  other_floor: "目标不在这一层",
+  game_paused: "游戏暂停着",
+  menu_busy: "菜单正被占用",
+  interact_failed: "游戏执行这一项时出错了",
+  recipe_not_found: "没有这个配方",
+  recipe_unavailable: "这个配方还没学会",
+  cannot_perform: "材料或工具不够",
+  craft_refused: "游戏没接这个制作",
 };
 const codeWord = (code: string): string => CODE_WORDS[code] ?? code;
 const codeWordOf = (outcome: ActionOutcome): string => (outcome.code ? codeWord(outcome.code) : outcome.note);
@@ -309,6 +333,8 @@ export class DagExecutor {
   private readonly dmnDoorsTried = new Set<string>();
   /** Garments / bags a DMN loot-more round already put on (or tried to): never retried. */
   private readonly dmnWearTried = new Set<number>();
+  /** Every window token handed out by a step that has not been closed yet (the safety net for a plan that is replaced or stopped). */
+  private readonly uiTokens = new Set<string>();
 
   constructor(deps: DagExecutorDeps) {
     this.deps = deps;
@@ -361,6 +387,7 @@ export class DagExecutor {
     this.nodeAbort?.abort();
     this.whileAbort?.abort();
     void this.bridge.stop().catch(() => undefined);
+    void this.closeAllUi();
     this.planValue = plan;
     this.states = Object.fromEntries(plan.nodes.map((node) => [node.id, "pending" as PlanNodeState]));
     this.pointer = 0;
@@ -402,6 +429,7 @@ export class DagExecutor {
     this.resetPlanScope();
     this.restartAfterLoop = false;
     if (hadWork) await this.bridge.stop().catch(() => undefined);
+    await this.closeAllUi();
     this.log("plan_stopped", { reason, hadWork });
   }
 
@@ -703,7 +731,7 @@ export class DagExecutor {
     // the node's own exit for that event (an implicit zombie_2plus / bleeding exit never inherits a stand-and-fight), not the bare default
     let whileAction = askTargetAction(node.branches[emergency.event]) ?? implicitWhileFor(emergency.event, plan.defaultWhileThinking);
     if (whileAction === "hold_and_finish") whileAction = emergency.event === "zombie_1" ? "shove_or_fight" : emergency.event === "zombie_2plus" ? "kite_away" : "stand_still";
-    await this.suspend(node, emergency.event, whileAction, "live", null, `${DMN_LABELS[action]}时遇到“${EVENT_LABELS[emergency.event]}”，先${WHILE_THINKING_LABELS[whileAction]}，重新规划中`);
+    await this.suspend(node, emergency.event, whileAction, "live", null, `${DMN_LABELS[action]}时遇到“${EVENT_LABELS[emergency.event]}”，${firstLabel(whileAction)}，重新规划中`);
   }
 
   /** Rounds of the default-mode action until it is aborted. A round that found nothing to do stands still for a moment. */
@@ -897,7 +925,8 @@ export class DagExecutor {
     let finished = false;
     let outcome: ActionOutcome = { ok: false, note: "not started" };
     let failure: unknown = null;
-    const actionPromise = this.runAction(node.action, signal).then(
+    const scope: NodeScope = { tokens: new Set<string>() };
+    const actionPromise = this.runAction(node.action, signal, scope).then(
       (value) => {
         outcome = value;
       },
@@ -961,6 +990,8 @@ export class DagExecutor {
     } finally {
       this.nodeAbort = null;
       abort.abort();
+      // leaving the step (done, cut by an event, or the plan replaced): the windows THIS step opened go, nothing else
+      await this.closeTokens(scope.tokens);
     }
     if (failure && notInGame(failure)) throw new AbortedError("the game session ended");
     if (held) {
@@ -1069,6 +1100,44 @@ export class DagExecutor {
         return;
       case "hold_and_finish":
         return;
+      case "bandage_now":
+        await this.bandageNow(signal);
+        return;
+    }
+  }
+
+  /**
+   * The thinking gap of a bleeding character: dress the wound at once instead of bleeding for the ten seconds the model needs.
+   * With a standing zombie within arm's reach (a bite lands there) the dressing waits and the body sprints clear first; a wound
+   * with nothing to dress it with is not worth a minute of tearing cloth while the thinking layer is already on its way.
+   */
+  private async bandageNow(signal: AbortSignal): Promise<void> {
+    const state = await this.state(signal);
+    const reachable = (zombie: ZombieSighting): boolean => zombie.knockedDown !== true && (zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false));
+    if (zombiesWithin(state, BANDAGE_SAFE_RADIUS).some(reachable)) {
+      this.log("plan_bandage_now_deferred", { reason: "zombie within reach" });
+      await this.flee({ type: "flee", distance: 8, run: true }, signal);
+      return;
+    }
+    if (bleedingParts(state).length === 0) return;
+    let dressed = false;
+    for (let attempt = 0; attempt < 2 && !dressed; attempt++) {
+      try {
+        await this.bridge.bandage();
+        dressed = true;
+      } catch (error) {
+        if (notInGame(error)) throw new AbortedError();
+        if (httpCode(error) !== "missing_supplies" || attempt > 0) break;
+        // a spare garment in the pack can be torn in a second; nothing worn or lying around is touched here
+        const ripped = await this.ripClothing(undefined, signal, { allowEquipped: false }).catch(() => null);
+        if (!ripped?.ok) break;
+      }
+    }
+    if (dressed) {
+      await this.waitIdle(signal, 8_000).catch(() => false);
+      this.log("plan_bandage_now_done", {});
+    } else {
+      this.log("plan_bandage_now_none", {});
     }
   }
 
@@ -1096,7 +1165,7 @@ export class DagExecutor {
 
   // ---- the actions ------------------------------------------------------------------------------------------------
 
-  private async runAction(action: DagAction, signal: AbortSignal): Promise<ActionOutcome> {
+  private async runAction(action: DagAction, signal: AbortSignal, scope: NodeScope): Promise<ActionOutcome> {
     switch (action.type) {
       case "move_to":
         return this.moveTo(action, signal);
@@ -1126,7 +1195,108 @@ export class DagExecutor {
         return this.watchTv(action.tvKey, signal);
       case "wait":
         return this.wait(action, signal);
+      case "interact":
+        return this.interact(action, signal, scope);
+      case "craft":
+        return this.craft(action, signal);
     }
+  }
+
+  /** Closes the windows of these tokens (and only these). Best effort: a window that is already gone is not an error. */
+  private async closeTokens(tokens: Set<string>): Promise<void> {
+    // a token that was already closed (the plan was replaced, then the step unwinds) is not closed twice
+    const mine = [...tokens].filter((token) => this.uiTokens.has(token));
+    tokens.clear();
+    for (const token of mine) this.uiTokens.delete(token);
+    await Promise.all(mine.map((token) => this.bridge.interactCloseUi(token).then((reply) => this.log("plan_ui_closed", { token, closed: reply.closed.map((window) => window.className) }), () => undefined)));
+  }
+
+  private async closeAllUi(): Promise<void> {
+    await this.closeTokens(new Set(this.uiTokens));
+  }
+
+  /**
+   * One entry of the game's own right-click menu. The window it opens (a clothing panel, a crafting window, a stove dial) stays
+   * up for as long as the step runs, which is the point of watching it; a panel that opened without any action to wait for is
+   * kept up for a couple of seconds so it can be read. The window goes when the step ends (see `runNode`), never before.
+   */
+  private async interact(action: Extract<DagAction, { type: "interact" }>, signal: AbortSignal, scope: NodeScope): Promise<ActionOutcome> {
+    try {
+      let path = action.path;
+      let reply: InteractInvokeReply | null = null;
+      for (let attempt = 0; attempt < 2 && !reply; attempt++) {
+        try {
+          reply = await this.bridge.interactInvoke({ target: action.target, path, expectFn: action.fn });
+        } catch (error) {
+          if (notInGame(error)) throw new AbortedError();
+          const code = httpCode(error);
+          if (code === "not_available") {
+            const reason = typeof (error as BridgeError).detail?.reason === "string" ? ` ：${(error as BridgeError).detail!.reason}` : "";
+            return { ok: false, note: `现在做不了「${action.label ?? action.fn}」${reason}`, code };
+          }
+          if (code !== "option_changed" || attempt > 0) return outcomeOf(error);
+          // the menu is not the one that was listed (an item moved, a box came into reach): find the same entry again by what it does
+          const found = await this.findOption(action, signal);
+          if (!found) return { ok: false, note: `菜单里已经没有「${action.label ?? action.fn}」了`, code: "option_changed" };
+          this.log("plan_interact_relocated", { fn: action.fn, from: path, to: found.path });
+          path = found.path;
+        }
+      }
+      if (!reply) return { ok: false, note: "游戏没接这一步", code: "interact_failed" };
+      if (reply.uiToken) {
+        scope.tokens.add(reply.uiToken);
+        this.uiTokens.add(reply.uiToken);
+      }
+      this.log("plan_interact_sent", { fn: reply.fn, class: reply.class, queue: reply.queue.length, windows: reply.openedUi.map((window) => window.className), uiToken: reply.uiToken });
+      if (signal.aborted) throw new AbortedError();
+      const shownName = reply.label || action.label || "这一项";
+      if (!reply.instant) {
+        const idle = await this.waitIdle(signal, INTERACT_WAIT_MS);
+        if (!idle) return { ok: false, note: `「${shownName}」一直没做完`, code: "interact_stalled" };
+      }
+      // a display / work panel is read for a moment even when it opened without any action behind it
+      if (reply.class === "panel" || reply.openedUi.length > 0) await this.clock.sleep(PANEL_DWELL_MS, signal);
+      return { ok: true, note: `做了「${shownName}」` };
+    } finally {
+      // cut or replaced while the call was in flight: the windows it opened must not outlive the step
+      if (signal.aborted) await this.closeTokens(scope.tokens);
+    }
+  }
+
+  /** The entry that runs `action.fn` in the menu as it is now: the one with the same label if several, else the first available. */
+  private async findOption(action: Extract<DagAction, { type: "interact" }>, signal: AbortSignal): Promise<InteractOption | null> {
+    const listed = await this.bridge.interactOptions({ target: action.target, maxDepth: 6, includeUnavailable: true }).catch((error: unknown) => {
+      if (notInGame(error)) throw new AbortedError();
+      return null;
+    });
+    if (signal.aborted) throw new AbortedError();
+    if (!listed) return null;
+    const matches: InteractOption[] = [];
+    const walk = (options: InteractOption[]): void => {
+      for (const option of options) {
+        if (option.fn === action.fn) matches.push(option);
+        walk(option.children);
+      }
+    };
+    walk(listed.options);
+    return matches.find((option) => action.label !== undefined && option.label === action.label && option.available) ?? matches.find((option) => option.available) ?? null;
+  }
+
+  /** One B42 craft recipe, queued the way the handcraft window does, then waited out. */
+  private async craft(action: Extract<DagAction, { type: "craft" }>, signal: AbortSignal): Promise<ActionOutcome> {
+    const shownName = action.label ?? "这件东西";
+    let reply;
+    try {
+      reply = await this.bridge.craftStart(action.recipe, action.keyItemId);
+    } catch (error) {
+      if (notInGame(error)) throw new AbortedError();
+      return outcomeOf(error);
+    }
+    if (!reply.accepted) return { ok: false, note: `游戏没接「制作${shownName}」`, code: "craft_refused" };
+    if (signal.aborted) throw new AbortedError();
+    const idle = await this.waitIdle(signal, CRAFT_WAIT_MS);
+    if (!idle) return { ok: false, note: `制作${shownName}一直没做完`, code: "craft_stalled" };
+    return { ok: true, note: `做完了「制作${shownName}」` };
   }
 
   private async state(signal: AbortSignal): Promise<PlayerState> {

@@ -611,6 +611,109 @@ export interface ClickToStartReply {
   note?: string;
 }
 
+// ---- bridge 0.6.0: generic native interaction + the B42 craft system ------------------------------------------------
+
+export type InteractTarget = { kind: "item"; itemId: number } | { kind: "world"; x: number; y: number; z?: number };
+
+/** What a menu entry does: `direct` queues an action, `panel` opens a display / work window, `destructive` breaks something for real, `needs_cursor` / `needs_input` wait for the mouse or the keyboard (not clicked), `group` is a submenu header. */
+export type InteractClass = "direct" | "panel" | "destructive" | "needs_cursor" | "needs_input" | "group";
+
+export interface InteractOption {
+  /** 1-based index of the entry at each menu level, from the root down. */
+  path: number[];
+  label: string;
+  /** The game function the entry runs (null for a submenu header). */
+  fn: string | null;
+  class: InteractClass;
+  available: boolean;
+  /** Why an unavailable entry is greyed out (the game's own tooltip). */
+  reason: string | null;
+  truncated?: boolean;
+  children: InteractOption[];
+}
+
+export interface InteractOptionsReply {
+  ok: true;
+  ms: number;
+  floorZ: number;
+  digest: string;
+  count: number;
+  options: InteractOption[];
+}
+
+export interface InteractOptionsRequest {
+  target: InteractTarget;
+  maxDepth?: number;
+  includeUnavailable?: boolean;
+}
+
+export interface InteractInvokeRequest {
+  target: InteractTarget;
+  path: number[];
+  expectFn: string;
+  digest?: string;
+}
+
+export interface OpenedUi {
+  className: string;
+  title: string;
+}
+
+export interface InteractInvokeReply {
+  ok: true;
+  accepted: boolean;
+  fn: string | null;
+  label: string;
+  class: InteractClass;
+  /** The game's action queue right after the click. */
+  queue: string[];
+  /** Nothing was queued: the effect (if any) already happened. */
+  instant: boolean;
+  /** Names the windows THIS click opened (and the actions it queued, which may open one later); null when there is nothing to close. */
+  uiToken: string | null;
+  openedUi: OpenedUi[];
+  ms?: number;
+}
+
+export interface InteractCloseUiReply {
+  ok: true;
+  token: string;
+  found: boolean;
+  closed: OpenedUi[];
+}
+
+export type CraftScope = "available" | "canPerform";
+
+export interface CraftRecipeEntry {
+  name: string;
+  displayName: string;
+  category: string;
+  timeTicks: number;
+  canPerform: boolean;
+  inputsSummary: string;
+  outputsSummary: string;
+}
+
+export interface CraftRecipesReply {
+  ok: true;
+  scope: CraftScope;
+  total: number;
+  valid: number;
+  canPerform: number;
+  available: number;
+  count: number;
+  truncated: boolean;
+  ms: number;
+  recipes: CraftRecipeEntry[];
+}
+
+export interface CraftStartReply {
+  ok: true;
+  recipe: string;
+  accepted: boolean;
+  queue: string[];
+  keyItem: string | null;
+}
 /** The perception + action surface the L1 engine and skills depend on (implemented by BridgeClient and test fakes). */
 export interface BridgeApi {
   health(): Promise<BridgeHealth>;
@@ -662,4 +765,13 @@ export interface BridgeApi {
   uiWindows(): Promise<UiWindowsReply>;
   /** White-listed: closes the Survival Guide tutorial window and turns its show-at-start option off. Nothing else. */
   uiDismiss(target: DismissTarget, options?: { persist?: boolean }): Promise<UiDismissReply>;
-}
+  /** Menu entries the game itself offers for one item or one square (`/interact/options`, bridge 0.6.0). */
+  interactOptions(request: InteractOptionsRequest): Promise<InteractOptionsReply>;
+  /** Presses one entry of that menu (`/interact/invoke`); a refusal is a BridgeError with the bridge's code (`option_changed`, `not_available`, `unsupported_interactive_input`, …). */
+  interactInvoke(request: InteractInvokeRequest): Promise<InteractInvokeReply>;
+  /** Closes only the windows the operation behind `token` opened (`/interact/close_ui`); an unknown token closes nothing. */
+  interactCloseUi(token: string): Promise<InteractCloseUiReply>;
+  /** B42 craft recipes the character has learned and can make (or nearly) right now (`/craft/recipes`). */
+  craftRecipes(scope?: CraftScope, limit?: number): Promise<CraftRecipesReply>;
+  /** Queues one craft recipe by name, the way the handcraft window does (`/craft/start`). */
+  craftStart(recipe: string, keyItemId?: number): Promise<CraftStartReply>;}

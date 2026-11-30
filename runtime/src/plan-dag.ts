@@ -14,7 +14,7 @@
  * missing required field, a door/container/item key that is nowhere in the situation).
  */
 
-export type WhileThinkingAction = "kite_away" | "kite_sprint" | "shove_or_fight" | "close_nearest_door" | "climb_escape_window" | "hold_and_finish" | "stand_still";
+export type WhileThinkingAction = "kite_away" | "kite_sprint" | "shove_or_fight" | "close_nearest_door" | "climb_escape_window" | "hold_and_finish" | "bandage_now" | "stand_still";
 
 export const WHILE_THINKING_ACTIONS: readonly WhileThinkingAction[] = [
   "kite_away",
@@ -23,11 +23,13 @@ export const WHILE_THINKING_ACTIONS: readonly WhileThinkingAction[] = [
   "close_nearest_door",
   "climb_escape_window",
   "hold_and_finish",
+  "bandage_now",
   "stand_still",
 ];
 
 /** What the body does for the one to three seconds the thinking layer is busy. */
 export const WHILE_THINKING_LABELS: Record<WhileThinkingAction, string> = {
+  bandage_now: "先原地止血",
   kite_away: "背向拉开",
   kite_sprint: "快步脱离",
   shove_or_fight: "迎战推击",
@@ -96,6 +98,9 @@ export const EVENT_LABELS: Record<DagEvent, string> = {
   low_endurance: "耐力见底",
 };
 
+/** An item the character reaches (carried, in a box in reach, on the floor) or one square of the floor it stands on. */
+export type InteractTarget = { kind: "item"; itemId: number } | { kind: "world"; x: number; y: number; z?: number };
+
 export type DoorOperation = "open" | "close" | "lock" | "unlock" | "curtain_close" | "curtain_open";
 /** What the step asks the body to do. Every one of these is a single player-level action, nothing scripted. */
 export type DagAction =
@@ -112,7 +117,11 @@ export type DagAction =
   | { type: "maintain_needs"; eat?: boolean; drink?: boolean; bandage?: boolean }
   | { type: "sleep"; bedKey?: string }
   | { type: "watch_tv"; tvKey?: string }
-  | { type: "wait"; seconds?: number; sit?: boolean };
+  | { type: "wait"; seconds?: number; sit?: boolean }
+  /** Any entry of the game's own right-click menu of one item or one square (found with `discover_interactions`). */
+  | { type: "interact"; target: InteractTarget; path: number[]; fn: string; label?: string }
+  /** One B42 craft recipe (found with `list_craft_recipes`); `label` is the recipe's display name. */
+  | { type: "craft"; recipe: string; keyItemId?: number; label?: string };
 
 export type DagActionType = DagAction["type"];
 
@@ -131,6 +140,8 @@ export const DAG_ACTION_TYPES: readonly DagActionType[] = [
   "sleep",
   "watch_tv",
   "wait",
+  "interact",
+  "craft",
 ];
 
 /** One step: what to do, and where to go when a named event happens. `branches` is the filled-in table. */
@@ -209,6 +220,9 @@ const WHILE_THINKING_ALIASES: Record<string, WhileThinkingAction> = {
   climb: "climb_escape_window",
   climb_window: "climb_escape_window",
   window: "climb_escape_window",
+  bandage: "bandage_now",
+  stop_bleeding: "bandage_now",
+  dress_wound: "bandage_now",
   hold: "hold_and_finish",
   finish: "hold_and_finish",
   continue: "hold_and_finish",
@@ -270,8 +284,14 @@ const trimLabel = (value: unknown): string | null => {
   return text.length > MAX_LABEL_CHARS ? `${text.slice(0, MAX_LABEL_CHARS - 1)}…` : text;
 };
 
+/** Engine names (a Lua function, a recipe id) that the screen must never show as a step. */
+const DEV_WORDS = /(?:^|[^A-Za-z])(?:IS|on)[A-Z][A-Za-z]+|[a-z][A-Z][a-z]|\w\.\w|_\w/;
+export const hasDevWords = (text: string): boolean => DEV_WORDS.test(text);
+
 /** How a step reads in the viewer's words, used when the author left the label out. */
 export function actionLabel(action: DagAction): string {
+  if (action.type === "interact" && action.label && hasDevWords(action.label)) return "动手操作一下";
+  if (action.type === "craft" && action.label && hasDevWords(action.label)) return "动手制作";
   switch (action.type) {
     case "move_to":
       return "走到指定位置";
@@ -303,6 +323,12 @@ export function actionLabel(action: DagAction): string {
       return "看电视";
     case "wait":
       return action.sit ? "坐下缓一缓" : "原地等一会";
+    case "interact":
+      return trimLabel(action.label) ?? "动手操作一下";
+    case "craft": {
+      const name = trimLabel(action.label);
+      return name ? trimLabel(`制作${name}`) ?? "动手制作" : "动手制作";
+    }
   }
 }
 
@@ -482,6 +508,40 @@ export function parseAction(raw: unknown, step: number): ActionParse {
       if (sit !== null) action.sit = sit;
       return { action, issues, notes };
     }
+    case "interact": {
+      const rawTarget = isObject(body.target) ? body.target : body;
+      const itemId = toNumber(rawTarget.itemId ?? rawTarget.item_id);
+      const x = toNumber(rawTarget.x);
+      const y = toNumber(rawTarget.y);
+      let target: InteractTarget;
+      if (itemId !== null) target = { kind: "item", itemId: Math.round(itemId) };
+      else if (x !== null && y !== null) {
+        target = { kind: "world", x: Math.floor(x), y: Math.floor(y) };
+        const z = toNumber(rawTarget.z);
+        if (z !== null) target.z = Math.round(z);
+      } else return { action: null, issues: [`${at}的 interact 需要 target：{"itemId":物品编号} 或 {"x":格子x,"y":格子y,"z":楼层}（用 discover_interactions 查到的那个）`], notes };
+      const rawPath = Array.isArray(body.path) ? body.path : typeof body.path === "string" ? body.path.split(/[\s,./>]+/).filter((part) => part !== "") : null;
+      const path = rawPath ? rawPath.map((entry) => toNumber(entry)) : [];
+      if (!rawPath || path.length === 0 || path.some((entry) => entry === null || !Number.isInteger(entry) || entry < 1)) {
+        return { action: null, issues: [`${at}的 interact.path 要写成正整数数组，照抄 discover_interactions 返回的 path，例如 [2,1]`], notes };
+      }
+      const fn = str("fn") ?? str("expectFn");
+      if (!fn) return { action: null, issues: [`${at}的 interact 需要 fn（discover_interactions 返回的那条选项的 fn）`], notes };
+      const action: DagAction = { type: "interact", target, path: path as number[], fn };
+      const label = str("label") ?? (typeof body.optionLabel === "string" ? body.optionLabel.trim() : null);
+      if (label) action.label = label;
+      return { action, issues, notes };
+    }
+    case "craft": {
+      const recipe = str("recipe") ?? str("name");
+      if (!recipe) return { action: null, issues: [`${at}的 craft 需要 recipe（list_craft_recipes 返回的 name）`], notes };
+      const action: DagAction = { type: "craft", recipe };
+      const keyItemId = num("keyItemId");
+      if (keyItemId !== null) action.keyItemId = Math.round(keyItemId);
+      const label = str("label") ?? str("displayName");
+      if (label) action.label = label;
+      return { action, issues, notes };
+    }
   }
   return { action: null, issues: [`${at}的动作“${type}”不认识；可用：${DAG_ACTION_TYPES.join("、")}`], notes };
 }
@@ -583,8 +643,11 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
     issues.push(...parsed.issues);
     notes.push(...parsed.notes);
     actions.push(parsed.action);
-    const label = trimLabel(node.label) ?? (parsed.action ? actionLabel(parsed.action) : null);
-    labels.push(label ?? `第 ${step} 步`);
+    const written = trimLabel(node.label);
+    // a menu entry or recipe is named by the game; whatever the author wrote that reads like an engine name (a function, a recipe id) never reaches the screen
+    const label = written && parsed.action && (parsed.action.type === "interact" || parsed.action.type === "craft") && hasDevWords(written) ? null : written;
+    const shown = label ?? (parsed.action ? actionLabel(parsed.action) : null);
+    labels.push(shown ?? `第 ${step} 步`);
     ons.push(isObject(node.on) ? node.on : isObject(node.branches) ? node.branches : {});
   }
 
@@ -712,11 +775,14 @@ export interface PlanView {
   dmnNote?: string | null;
 }
 
+/** "先" + what the body does meanwhile, without saying 先 twice (the label of bandage_now already starts with it). */
+export const firstLabel = (action: WhileThinkingAction): string => (WHILE_THINKING_LABELS[action].startsWith("先") ? WHILE_THINKING_LABELS[action] : `先${WHILE_THINKING_LABELS[action]}`);
+
 /** The destination in the viewer's words: a later step's label, or what the body does while the thinking layer works. */
 function targetLabel(plan: CompiledPlan, target: string): string {
   if (isAskTarget(target)) {
     const action = askTargetAction(target);
-    return action ? `先${WHILE_THINKING_LABELS[action]}再决定` : "先停一下再决定";
+    return action ? `${firstLabel(action)}再决定` : "先停一下再决定";
   }
   return plan.nodes.find((node) => node.id === target)?.label ?? "后面的步骤";
 }

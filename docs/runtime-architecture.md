@@ -237,6 +237,28 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
   `loot_nearby` stops at 85 % of the carry limit and never takes an item that would exceed the limit. A walk that ended `aborted_stuck` is
   retried twice before the thinking layer is told (not when the pack is over the limit), and the note carries the bridge's `diagnosis`.
 
+* **Native interaction layer (bridge 0.6.0).** The plan is no longer limited to the fixed actions: any item (a can, medicine, a book, a flashlight, a wet
+  garment, a bottle, a watch) or world object (sink, stove, light, curtain, furniture, a car) can be looked up with `discover_interactions` and done with a plan
+  step `interact`; any B42 recipe the character can make is looked up with `list_craft_recipes` and done with a step `craft`. Both look-ups are read-only and
+  on demand (nothing is pushed every wake: a menu costs 2–10 ms on the game thread, a whole recipe scan 4–9 ms).
+  * `discover_interactions {itemId} | {x,y,z?}` → the bridge's `/interact/options`, flattened and denoised by `src/interact-view.ts`: submenu headers become a
+    `窗户 > 关闭窗帘` style label, walk-to / sit-on-ground / put-into-box / the crafting-window shortcut and the entries that need the mouse or the keyboard
+    (`needs_cursor`, `needs_input`) are left out (counted as `skippedNeedingMouseOrKeyboard`), at most 14 entries, unavailable ones last and few with the game's `reason`;
+    `kind: panel | destructive` is said on the entries that open a window or really break something.
+  * `list_craft_recipes {scope?: canPerform|available, limit?}` → `/craft/recipes`: `name` (for the plan), `displayName`, `category`, `timeTicks`, `needs`, `makes`.
+  * Plan steps: `interact{target:{itemId}|{x,y,z?}, path:[…], fn, label?}` and `craft{recipe, keyItemId?, label?}` (`plan-dag.ts`; the model writes them in the
+    nested or flat shape, a path may be text like `"1.3"`). The step label on the screen is the game's own word for the entry (`关闭窗帘`) or `制作<recipe's display name>`; anything that
+    reads like an engine name (`ISWorld…`, `onToggle…`, `MakeNewspaperHat`, a dotted or snake_case word) is replaced by `动手操作一下` / `动手制作`, so `/overlay` never shows it.
+  * Execution (`dag-executor.ts`): `interact` calls `/interact/invoke` with `target, path, expectFn: fn`. A menu that moved on (`option_changed`) is searched again by `fn` (the entry with
+    the same label first) and pressed once more at its new path; `not_available` blocks the step with the game's `reason` in the wake note; `unsupported_interactive_input` is a plain-words block.
+    A queued action is waited out (`currentActions` empty); a panel entry keeps its window up for `PANEL_DWELL_MS` (2 s) after the step's own work so it can be read. `craft` calls `/craft/start` and waits the queue out.
+  * **UI lifecycle.** The bridge's `uiToken` of a step is kept in the step's scope; the windows it names are closed with `/interact/close_ui` when the step ends, when an event cuts it, when a new plan replaces
+    it (`load`) and on `stop` — and only those tokens: the HUD and anything another step or a person opened are never touched.
+* **`bandage_now`** (「先原地止血」, a seventh word for `ask_l2:<while-thinking>`; aliases `bandage`, `stop_bleeding`, `dress_wound`): the thinking gap of a bleeding character. With no standing, reachable zombie
+  within 2.5 tiles (`BANDAGE_SAFE_RADIUS`; a knocked-down one does not count) and a dressing in the pack it calls `/action/bandage` at once, without waiting the ~10 s the model needs (one carried spare garment is torn
+  first when there is no dressing; nothing worn or lying around is touched). With a zombie inside 2.5 tiles it turns into a short sprint (`kite_sprint`) instead and does not bandage. The prompt tells the model to
+  keep 2 rags in the pocket from early on and to hang `bleeding: ask_l2:bandage_now` on any step that can get the character bitten or scratched.
+
 ## Control surface (`0.0.0.0:18899`, `Authorization: Bearer <PZ_CONTROL_TOKEN>`)
 
 | route | effect |

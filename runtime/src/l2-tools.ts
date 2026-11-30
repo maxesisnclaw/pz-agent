@@ -8,6 +8,9 @@ import type { L1Engine } from "./l1-engine";
 import { FieldLockedError, PolicyError, type PolicyChange, type PolicyStore, type WishlistEntry } from "./policy";
 import type { BridgeApi } from "./bridge-types";
 import { plainWords } from "./plain";
+import { BridgeError } from "./bridge-client";
+import { listOptions, listRecipes } from "./interact-view";
+import type { InteractTarget } from "./plan-dag";
 
 export interface ToolDeps {
   engine: L1Engine;
@@ -30,6 +33,8 @@ export interface ToolDeps {
  */
 export const GAME_TOOL_NAMES = [
   "submit_plan",
+  "discover_interactions",
+  "list_craft_recipes",
   "inspect_surroundings",
   "get_world_snapshot",
   "say_chat",
@@ -59,6 +64,8 @@ const ACTION_GRAMMAR = [
   "rip_clothing{itemId?} 把棉质衣物/床单撕成碎布条（Ripped Sheets，能直接当绷带用；不填=自动挑最不要紧的那件；穿在身上的会先自己脱下来再撕，鞋和背包不撕）；",
   "maintain_needs{eat?,drink?,bandage?} 吃喝包扎，不填=按体征判断；流血而身上没绷带时它会自己凑敷料再包：先撕背包里多余的布，没有就拿脚边两格内的现成敷料/尸体和箱子里的衣服，再没有就脱下身上最不要紧的棉布衣服（袜子/内衣/T恤/衬衫，不脱鞋）撕了包。",
   "sleep{bedKey?} 上床睡觉；watch_tv{tvKey?} 开电视；wait{seconds?,sit?} 原地等，sit=坐下。",
+  "interact{target,path,fn,label?} 做游戏右键菜单里的某一项（先用 discover_interactions 查）：target 是 {itemId} 或 {x,y,z?}，path 和 fn 原样照抄查到的那条，label 写这一步的中文短句；",
+  "craft{recipe,keyItemId?,label?} 做一个 B42 制作配方（先用 list_craft_recipes 查）：recipe 照抄 name，label 写游戏里的中文名。",
 ].join("\n");
 
 /** The description the model reads for `submit_plan`; the benchmark sends the same text. */
@@ -94,7 +101,7 @@ export const SUBMIT_PLAN_PARAMETERS = Type.Object({
         {
           type: Type.String({
             description:
-              "动作类型：move_to / flee / door / climb_window / fight_nearest / loot_nearby / store_loot / equip_weapon / wear_clothing / rip_clothing / maintain_needs / sleep / watch_tv / wait",
+              "动作类型：move_to / flee / door / climb_window / fight_nearest / loot_nearby / store_loot / equip_weapon / wear_clothing / rip_clothing / maintain_needs / sleep / watch_tv / wait / interact / craft",
           }),
           x: Type.Optional(numberish),
           y: Type.Optional(numberish),
@@ -119,6 +126,12 @@ export const SUBMIT_PLAN_PARAMETERS = Type.Object({
           tvKey: Type.Optional(Type.String()),
           seconds: Type.Optional(numberish),
           sit: Type.Optional(boolish),
+          target: Type.Optional(Type.Object({ itemId: Type.Optional(numberish), x: Type.Optional(numberish), y: Type.Optional(numberish), z: Type.Optional(numberish) }, { description: "interact 的对象：一件物品 {itemId}，或一格地面 {x,y,z?}" })),
+          path: Type.Optional(Type.Array(numberish, { description: "interact 的菜单路径，照抄 discover_interactions 返回的 path" })),
+          fn: Type.Optional(Type.String({ description: "interact 的 fn，照抄 discover_interactions 返回的那条" })),
+          label: Type.Optional(Type.String({ description: "interact / craft 这一步在干什么，纯中文短句（直播画面会显示），写游戏里的中文名，不要写函数名或配方 id" })),
+          recipe: Type.Optional(Type.String({ description: "craft 的配方 name，照抄 list_craft_recipes 返回的" })),
+          keyItemId: Type.Optional(numberish),
         },
         { description: ACTION_GRAMMAR },
       ),
@@ -166,6 +179,69 @@ export function createGameTools(deps: ToolDeps): ToolDefinition[] {
         // reads (measured live 2026-11-29: llmCalls=2 on every run). `terminate` ends the run after this batch; a
         // refused plan keeps the run going so the model can fix it.
         return { ...text(result), terminate: result.ok === true };
+      },
+    }),
+    defineTool({
+      name: "discover_interactions",
+      label: "What can be done with this",
+      description:
+        "点名一件东西或一格地面，看游戏自己的右键菜单现在能做什么：罐头/药品/书/手电/湿衣/水瓶/手表这类物品传 itemId（物品编号照现场和背包清单里的）；水槽、灶、电灯、窗帘、家具、车这类世界物体传它所在格的 x、y（z 不写就是脚下这一层）。只读，不动角色。返回精简后的可选项，每条有 path、label（游戏原文）、fn、available、reason（做不了的原因）；kind=panel 表示会弹出一个展示窗口，kind=destructive 表示会真的拆/砸/摘/倒掉。想用哪一条，就在计划里写一步 interact：target 照抄、path 和 fn 原样照抄、label 写中文短句。需要鼠标放置或键盘输入的选项不会列出。",
+      parameters: Type.Object({
+        itemId: Type.Optional(numberish),
+        x: Type.Optional(numberish),
+        y: Type.Optional(numberish),
+        z: Type.Optional(numberish),
+      }),
+      async execute(_id, params) {
+        const toNumber = (value: unknown): number | null => {
+          if (value === undefined || value === null || value === "") return null;
+          const parsed = Number(value);
+          return Number.isFinite(parsed) ? parsed : null;
+        };
+        const itemId = toNumber(params.itemId);
+        const x = toNumber(params.x);
+        const y = toNumber(params.y);
+        const z = toNumber(params.z);
+        let target: InteractTarget;
+        if (itemId !== null) target = { kind: "item", itemId: Math.round(itemId) };
+        else if (x !== null && y !== null) target = z !== null ? { kind: "world", x: Math.floor(x), y: Math.floor(y), z: Math.round(z) } : { kind: "world", x: Math.floor(x), y: Math.floor(y) };
+        else return text({ ok: false, error: "target_required", message: "要么给 itemId（一件物品），要么给 x 和 y（一格地面）" });
+        try {
+          const reply = await bridge.interactOptions({ target, maxDepth: 4, includeUnavailable: true });
+          const view = listOptions(reply.options);
+          return text({
+            ok: true,
+            target,
+            count: view.options.length,
+            options: view.options,
+            ...(view.skippedInteractive > 0 ? { skippedNeedingMouseOrKeyboard: view.skippedInteractive } : {}),
+            ...(view.truncated ? { truncated: true } : {}),
+            ...(view.options.length === 0 ? { note: "游戏菜单里没有能直接做的事" } : {}),
+          });
+        } catch (error) {
+          if (error instanceof BridgeError && error.kind === "http") return text({ ok: false, error: error.code ?? "http_error", message: error.message.replace(/^\/[\w/]+: /, "") });
+          throw error;
+        }
+      },
+    }),
+    defineTool({
+      name: "list_craft_recipes",
+      label: "What can be crafted",
+      description:
+        "查当前手头和身边材料够做的 B42 制作配方（已学会的）。只读，不动角色。每条有 name（交给计划用）、displayName（游戏里的中文名）、category、timeTicks（耗时，游戏刻）、needs（要什么材料/工具）、makes（做出什么）。想做哪个，就在计划里写一步 craft：recipe 填 name，label 填 displayName；材料有多种可选时可以用 keyItemId 指定先用哪件。scope 默认 canPerform（现在就能做的），available 会把差一点的也列出来。",
+      parameters: Type.Object({
+        scope: Type.Optional(Type.Union([Type.Literal("canPerform"), Type.Literal("available")])),
+        limit: Type.Optional(numberish),
+      }),
+      async execute(_id, params) {
+        const limit = Number(params.limit);
+        try {
+          const reply = await bridge.craftRecipes(params.scope ?? "canPerform", Number.isFinite(limit) && limit > 0 ? limit : 20);
+          return text({ ok: true, scope: reply.scope, count: reply.count, canPerformNow: reply.canPerform, ...(reply.truncated ? { truncated: true } : {}), recipes: listRecipes(reply.recipes) });
+        } catch (error) {
+          if (error instanceof BridgeError && error.kind === "http") return text({ ok: false, error: error.code ?? "http_error", message: error.message.replace(/^\/[\w/]+: /, "") });
+          throw error;
+        }
       },
     }),
     defineTool({

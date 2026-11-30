@@ -8,7 +8,9 @@ import pzagent.action.ClickToStart;
 import pzagent.action.ConsumeActions;
 import pzagent.action.DevControls;
 import pzagent.action.DoorAction;
+import pzagent.action.CraftActions;
 import pzagent.action.EquipWeaponAction;
+import pzagent.action.GenericInteract;
 import pzagent.action.LogoutAction;
 import pzagent.action.NewGameAction;
 import pzagent.action.PostureAction;
@@ -48,7 +50,7 @@ import java.util.concurrent.Callable;
 
 /** Wires the tick pump, walk supervisor and chat log to the HTTP routes. */
 final class Bridge {
-    static final String VERSION = "0.5.3";
+    static final String VERSION = "0.6.0";
     private static final int CONTAINERS_MAX_RADIUS = 24;
     private static final int BEDS_MAX_RADIUS = 24;
     private static final int BUILDINGS_MAX_RADIUS = 120;
@@ -95,6 +97,7 @@ final class Bridge {
         server.get("/nearby/beds", request -> onPlayer(player ->
                 BedsReport.build(player, radius(request, 16, BEDS_MAX_RADIUS), buildingDefId(request))));
         server.get("/ui/windows", request -> onMain(UiWindows::list));
+        server.get("/craft/recipes", request -> onPlayer(player -> CraftActions.recipes(player, request)));
         server.get("/chat/recent", request -> onMain(() -> chat.since(request.queryLong("since", 0))));
     }
 
@@ -120,6 +123,10 @@ final class Bridge {
         server.post("/action/tv", request -> onPlayer(player -> TvAction.run(player, request)));
         server.post("/action/read_book", request -> onPlayer(player -> ReadBookAction.run(player, request)));
         server.post("/action/safe_logout", request -> onMain(() -> LogoutAction.run(walk)));
+        server.post("/interact/options", request -> onPlayer(player -> GenericInteract.options(player, request)));
+        server.post("/interact/invoke", request -> onPlayer(player -> GenericInteract.invoke(player, request)));
+        server.post("/interact/close_ui", request -> onMain(() -> GenericInteract.closeUi(request)));
+        server.post("/craft/start", request -> onPlayer(player -> CraftActions.start(player, request)));
         server.post("/ui/dismiss", request -> onMain(() -> UiWindows.dismiss(request)));
         server.post("/debug/skip_tos", request -> onMain(DevControls::skipTermsOfService));
         server.post("/debug/connect", request -> onMain(() -> DevControls.connect(request)));
