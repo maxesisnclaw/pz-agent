@@ -6,7 +6,7 @@ import type { BuildingEntry, SectorEntry, TopologyBuilding, TopologyOpening } fr
 import { MapLedger, VISIT_GAP_MS } from "../src/map-ledger";
 import { compilePlan } from "../src/plan-dag";
 import { readSituation } from "../src/situation";
-import { chooseFence, fenceAnchors, fenceLine, pickOpenDirection, sectorLines, topologyLines } from "../src/terrain";
+import { chooseFence, fenceAnchors, fenceLine, floorLabel, pickOpenDirection, sectorLines, topologyLines } from "../src/terrain";
 import { container, door, FakeBridge, HOME, item } from "./fake-bridge";
 import { FakeCerebellum } from "./fake-cerebellum";
 
@@ -190,6 +190,50 @@ describe("[现场]: topology, eight sectors, fences and the buildings around, fu
     expect(text).toContain("出口：窗(98,101，2 米)关着，能翻（先开再翻）、门(103,99，3 米)关着，能推开");
     expect(text).toContain("另有 1 扇门锁死或封死");
     expect(text).not.toContain("outside");
+  });
+
+  test("a house of two floors: every room carries its floor, the upstairs ones say they are reached by the stairs, the flight is listed (bridge 0.7.0 /topology)", async () => {
+    const downstairs = rig();
+    downstairs.cerebellum.topologyData = {
+      ...downstairs.cerebellum.topologyData,
+      reachableRooms: [
+        { roomDefId: "1", name: "kitchen", buildingDefId: "4151", floor: 0, z: 0, viaStairs: false, areaSquares: 12, dist: 0, zombies: 0 },
+        { roomDefId: "2", name: "livingroom", buildingDefId: "4151", floor: 0, z: 0, viaStairs: false, areaSquares: 30, dist: 4, zombies: 0 },
+        { roomDefId: "5", name: "bedroom", buildingDefId: "4151", floor: 1, z: 1, viaStairs: true, areaSquares: 11, dist: 14, zombies: 0 },
+        { roomDefId: "6", name: "bathroom", buildingDefId: "4151", floor: 1, z: 1, viaStairs: true, areaSquares: 6, dist: 19, zombies: 1 },
+        { roomDefId: null, name: "outside", buildingDefId: null, floor: 0, z: 0, viaStairs: false, areaSquares: 200, dist: 6, zombies: 0 },
+      ],
+      stairs: [{ axis: "N", foot: { x: 2149, y: 6090, z: 0 }, landing: { x: 2149, y: 6086, z: 1 }, bottomTile: { x: 2149, y: 6089, z: 0 }, lowerRoom: "hall", upperRoom: "hall" }],
+    };
+    const text = (await readSituation(downstairs, { radius: 8 })).text;
+    expect(text).toContain("位置拓扑：在 kitchen（厨房）（1楼），本栋编号 4151");
+    expect(text).toContain("本栋可达房间：kitchen（厨房）(1楼)（脚下）、livingroom（客厅）(1楼) 4 步、bedroom（卧室）(2楼，走楼梯) 14 步、bathroom（浴室）(2楼，走楼梯) 19 步，里面 1 只怪");
+    expect(text).toContain("楼梯：(2149,6090) 1楼 hall（过道）↔2楼 hall（过道）");
+    expect(text).not.toContain("可走到的房间（含经未锁门）");
+  });
+
+  test("upstairs the same house reads the other way round: the ground-floor rooms are the ones reached by the stairs", () => {
+    const lines = topologyLines({
+      origin: { x: 2151, y: 6090, z: 1, roomDefId: "5", room: "bedroom", buildingDefId: "4151", inside: true },
+      radius: 20, bfsRadius: 20, bfsSquares: 300,
+      reachableRooms: [
+        { roomDefId: "5", name: "bedroom", buildingDefId: "4151", floor: 1, z: 1, viaStairs: false, areaSquares: 11, dist: 0, zombies: 0 },
+        { roomDefId: "1", name: "kitchen", buildingDefId: "4151", floor: 0, z: 0, viaStairs: true, areaSquares: 15, dist: 16, zombies: 0 },
+        { roomDefId: "2", name: "livingroom", buildingDefId: "4151", floor: 0, z: 0, viaStairs: true, areaSquares: 30, dist: 9, zombies: 0 },
+      ],
+      openings: [], fences: [], cached: false, computeMs: 1,
+    });
+    expect(lines[0]).toContain("在 bedroom（卧室）（2楼）");
+    expect(lines[0]).toContain("本栋可达房间：bedroom（卧室）(2楼)（脚下）、livingroom（客厅）(1楼，走楼梯) 9 步、kitchen（厨房）(1楼，走楼梯) 16 步");
+    expect(floorLabel(0)).toBe("1楼");
+    expect(floorLabel(1)).toBe("2楼");
+    expect(floorLabel(-1)).toBe("地下1层");
+  });
+
+  test("a one-floor house reads exactly as before (no floor labels, no stairs line)", async () => {
+    const text = (await readSituation(rig(), { radius: 8 })).text;
+    expect(text).not.toContain("楼梯：");
+    expect(text).not.toContain("走楼梯");
   });
 
   test("the eight sectors: open ones best first, zombies, and what is shut right beside the character — in one or two lines", async () => {

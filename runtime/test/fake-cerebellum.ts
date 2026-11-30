@@ -92,6 +92,8 @@ export class FakeCerebellum {
   navPlan: ((intent: CtlIntentView) => NavPlan | null) | null = null;
   /** Buildings with no way in: `enter_building` answers `no_entrance`. */
   noEntrance = new Set<string>();
+  /** `go_room` ends on this floor for a room named here (a building of several floors; the real navigator walks the stairs). */
+  roomFloors: Record<string, number> = {};
   /** The bridge is a 0.6.2 one: `/ctl/*`, `/topology`, `/sectors`, `/fences` answer 404. */
   missing = false;
 
@@ -221,7 +223,7 @@ export class FakeCerebellum {
     const player = this.world.player;
     const a = view.anchor as Record<string, unknown>;
     const p = view.params as Record<string, unknown>;
-    const goto = (x: number, y: number, extra: () => void = () => undefined): NavPlan => ({ status: "arrived", reason: "reached", effect: () => { player.x = x; player.y = y; extra(); } });
+    const goto = (x: number, y: number, extra: () => void = () => undefined): NavPlan => ({ status: "arrived", reason: "reached", effect: () => { player.x = x; player.y = y; if (typeof a.z === "number") player.z = a.z; extra(); } });
     switch (view.stance) {
       case "enter_building": {
         const id = String(a.buildingDefId ?? "");
@@ -231,7 +233,7 @@ export class FakeCerebellum {
         return { status: "arrived", reason: "entered_building", effect: () => { player.x = building.centerX; player.y = building.centerY; player.isOutside = false; player.buildingDefId = id; } };
       }
       case "go_room":
-        return { status: "arrived", reason: "reached", effect: () => { player.roomName = String(a.roomName ?? player.roomName); } };
+        return { status: "arrived", reason: "reached", effect: () => { player.roomName = String(a.roomName ?? player.roomName); const floor = this.roomFloors[String(a.roomName ?? "")]; if (floor !== undefined) player.z = floor; } };
       case "head": {
         const dir = String(a.dir ?? "N");
         const dist = Number(a.dist ?? 6);

@@ -4,7 +4,7 @@
  * which fence a lure goes to, which side of it to stand on). No I/O here.
  */
 
-import type { Compass, FenceEntry, FencesReply, SectorEntry, SectorsReply, TopologyBuilding, TopologyOpening, TopologyReply } from "./bridge-types";
+import type { Compass, FenceEntry, FencesReply, SectorEntry, SectorsReply, TopologyBuilding, TopologyOpening, TopologyReply, TopologyRoom } from "./bridge-types";
 import { DIRECTION_WORDS } from "./plan-dag";
 
 export const compassWordOf = (dir: string): string => DIRECTION_WORDS[dir as Compass] ?? dir;
@@ -151,6 +151,9 @@ const ROOM_WORDS: Record<string, string> = {
   outside: "室外",
 };
 
+/** A floor in the words a player uses: z 0 is the ground floor (1楼), z -1 the first basement level. */
+export const floorLabel = (z: number): string => (z >= 0 ? `${Math.round(z) + 1}楼` : `地下${Math.round(-z)}层`);
+
 /** The game's own room name with a Chinese gloss when we know one: `kitchen（厨房）`. The English one is what `go_room` takes. */
 export const roomText = (name: string | null | undefined): string => {
   if (!name) return "室内";
@@ -196,8 +199,24 @@ export function topologyLines(topology: TopologyReply | null | undefined): strin
     return lines;
   }
   const mine = topology.reachableRooms.filter((room) => room.buildingDefId === origin.buildingDefId && room.name !== "outside").sort((a, b) => a.dist - b.dist);
-  const rooms = mine.slice(0, 7).map((room) => `${roomText(room.name)}${room.dist > 0 ? ` ${room.dist} 步` : "（脚下）"}${room.zombies > 0 ? `，里面 ${room.zombies} 只怪` : ""}`);
-  lines.push(`位置拓扑：在 ${roomText(origin.room)}${origin.buildingDefId ? `，本栋编号 ${origin.buildingDefId}` : ""}；可走到的房间（含经未锁门）：${rooms.length > 0 ? rooms.join("、") : "只有脚下这间"}`);
+  const floorOf = (room: TopologyRoom): number => room.z ?? room.floor;
+  const floors = new Set(mine.map(floorOf));
+  if (floors.size <= 1) {
+    const rooms = mine.slice(0, 7).map((room) => `${roomText(room.name)}${room.dist > 0 ? ` ${room.dist} 步` : "（脚下）"}${room.zombies > 0 ? `，里面 ${room.zombies} 只怪` : ""}`);
+    lines.push(`位置拓扑：在 ${roomText(origin.room)}${origin.buildingDefId ? `，本栋编号 ${origin.buildingDefId}` : ""}；可走到的房间（含经未锁门）：${rooms.length > 0 ? rooms.join("、") : "只有脚下这间"}`);
+  } else {
+    // a building of several floors: every room carries its floor, the ones on another floor say they are reached by the stairs
+    // (go_room takes the room name and walks the stairs itself)
+    const here = mine.filter((room) => floorOf(room) === origin.z).slice(0, 6);
+    const elsewhere = mine.filter((room) => floorOf(room) !== origin.z).sort((a, b) => floorOf(a) - floorOf(b) || a.dist - b.dist).slice(0, 8);
+    const rooms = [...here, ...elsewhere].map((room) => {
+      const where = floorOf(room) === origin.z ? floorLabel(floorOf(room)) : `${floorLabel(floorOf(room))}，走楼梯`;
+      return `${roomText(room.name)}(${where})${room.dist > 0 ? ` ${room.dist} 步` : "（脚下）"}${room.zombies > 0 ? `，里面 ${room.zombies} 只怪` : ""}`;
+    });
+    lines.push(`位置拓扑：在 ${roomText(origin.room)}（${floorLabel(origin.z)}）${origin.buildingDefId ? `，本栋编号 ${origin.buildingDefId}` : ""}；本栋可达房间：${rooms.join("、")}`);
+    const stairs = (topology.stairs ?? []).slice(0, 3).map((stair) => `(${stair.foot.x},${stair.foot.y}) ${floorLabel(stair.foot.z)}${stair.lowerRoom ? ` ${roomText(stair.lowerRoom)}` : ""}↔${floorLabel(stair.landing.z)}${stair.upperRoom ? ` ${roomText(stair.upperRoom)}` : ""}`);
+    if (stairs.length > 0) lines.push(`  楼梯：${stairs.join("、")}（go_room / approach / move_to 的目标在别的楼层时，小脑自己走楼梯，不用拆成上楼、下楼两步）`);
+  }
   const exits = exitsOf(topology)
     .map((opening) => ({ opening, distance: Math.hypot(opening.x - origin.x, opening.y - origin.y) }))
     .sort((a, b) => a.distance - b.distance)

@@ -164,7 +164,7 @@ final class Telemetry {
     // ---------------- per-frame trace ----------------
     static final String[] TRACE_COLS = {
         "frame", "tMs", "px", "py", "fx", "fy", "aimErrDeg", "tgtId", "tgtDist", "tgtDot", "phase", "flags",
-        "mvx", "mvy", "nStand", "nProne", "nearStand", "hp", "endu", "kills", "veto", "lead", "wpx", "wpy", "wpIdx", "fwdCos"
+        "mvx", "mvy", "nStand", "nProne", "nearStand", "hp", "endu", "kills", "veto", "lead", "wpx", "wpy", "wpIdx", "fwdCos", "pz", "wpz"
     };
     private static final int TRACE_CAP = 9000;
     private final float[][] trace = new float[TRACE_COLS.length][TRACE_CAP];

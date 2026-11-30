@@ -27,10 +27,12 @@ final class Edges {
     static final int WALL = 8;
     static final int NO_SQUARE = 9;
     static final int SQUARE_BLOCKED = 10;
+    /** A step along a staircase axis: onto the bottom tile, between tiles, off the top tile onto the landing of the next floor (or the way back down). */
+    static final int STAIRS = 11;
 
     private static final String[] NAMES = {
         "open", "door_open", "door_openable", "door_locked", "door_blocked", "window_climb", "window_blocked",
-        "hop_low", "wall", "unloaded", "square_blocked"
+        "hop_low", "wall", "unloaded", "square_blocked", "stairs"
     };
 
     /** The door / window / fence object found by the last classify() call, or null. */

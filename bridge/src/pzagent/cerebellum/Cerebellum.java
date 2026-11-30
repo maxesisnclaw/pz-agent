@@ -606,6 +606,8 @@ public final class Cerebellum {
         } else {
             r[25] = 0f;
         }
+        r[26] = player.getZ();
+        r[27] = navOn ? nav.curWz : 0f;
         tel.traceCommit();
     }
 

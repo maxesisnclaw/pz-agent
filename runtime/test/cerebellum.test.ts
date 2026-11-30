@@ -309,18 +309,37 @@ describe("semantic navigation: every verb is a navigate order to the cerebellum,
     }
   });
 
-  test("approach to a key that is not there is a plain-words block; another floor is refused", async () => {
+  test("approach to a key that is not there is a plain-words block", async () => {
     const { bridge, exec, wakes } = rig();
     exec.load(plan({ nodes: [{ id: "n1", action: { type: "approach", target: { kind: "door", key: "door:gone" } } }] }));
     await until(() => wakes.length > 0, 2_000, "the wake");
     expect(wakes[0]).toMatchObject({ event: "blocked" });
     expect(wakes[0]!.note).toContain("现场找不到");
     expect(adopted(bridge, "approach")).toHaveLength(0);
+  });
 
+  test("a target on another floor of the building is no longer refused: the order carries the floor and the cerebellum takes the stairs (bridge 0.7.0 3D A*)", async () => {
     const upstairs = rig();
-    upstairs.exec.load(plan({ nodes: [{ id: "n1", action: { type: "move_to", x: HOME.x, y: HOME.y, z: 1 } }] }));
-    await until(() => upstairs.wakes.length > 0, 2_000, "the wake");
-    expect(upstairs.wakes[0]!.note).toContain("不在这一层");
+    upstairs.bridge.player.isOutside = false;
+    upstairs.bridge.player.buildingDefId = "4151";
+    upstairs.bridge.cerebellum.roomFloors.bedroom = 1;
+    upstairs.exec.load(plan({ nodes: [
+      { id: "n1", action: { type: "move_to", x: HOME.x + 2, y: HOME.y, z: 1 } },
+      { id: "n2", action: { type: "approach", target: { kind: "point", x: HOME.x + 3, y: HOME.y + 1, z: 2 } } },
+      { id: "n3", action: { type: "go_room", room: "bedroom" } },
+    ] }));
+    await until(() => settled(upstairs.exec), 3_000, "the three legs");
+    expect(upstairs.wakes.filter((wake) => wake.note.includes("不在这一层"))).toHaveLength(0);
+    expect(adopted(upstairs.bridge, "goto")[0]).toMatchObject({ kind: "navigate", anchor: { x: HOME.x + 2, y: HOME.y, z: 1 } });
+    expect(adopted(upstairs.bridge, "approach")[0]).toMatchObject({ anchor: { x: HOME.x + 3, y: HOME.y + 1, z: 2 } });
+    expect(adopted(upstairs.bridge, "go_room")[0]).toMatchObject({ anchor: { roomName: "bedroom" } });
+  });
+
+  test("a target on the floor the character already stands on carries no z (the navigator's default is this floor)", async () => {
+    const { bridge, exec } = rig();
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "move_to", x: HOME.x + 2, y: HOME.y, z: 0 } }] }));
+    await until(() => settled(exec), 3_000, "the walk");
+    expect(adopted(bridge, "goto")[0]!.anchor).toEqual({ x: HOME.x + 2, y: HOME.y });
   });
 
   test("head goes along the compass direction for the distance (default 6), walking or running", async () => {

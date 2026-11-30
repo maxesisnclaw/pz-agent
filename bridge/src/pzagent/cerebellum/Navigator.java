@@ -34,9 +34,15 @@ final class Navigator {
     static final String FAILED = "failed";
 
     private static final int SIDE = 192;
-    private static final int NODES = SIDE * SIDE;
+    /** Floors a search can span: z -2 (a basement) .. 7; a node is (x, y, z) and a flight of stairs is a chain of ordinary nodes. */
+    private static final int Z_MIN = -2;
+    private static final int LEVELS = 10;
+    private static final int PLANE = SIDE * SIDE;
+    private static final int NODES = PLANE * LEVELS;
     private static final int NODE_LIMIT = 4000;
     private static final float INF = 1e9f;
+    private static final float STAIR_TILE_COST = 1.2f;
+    private static final float STAIR_LEVEL_COST = 2.4f;
     private static final int[] DX = {1, -1, 0, 0, 1, 1, -1, -1};
     private static final int[] DY = {0, 0, 1, -1, 1, -1, 1, -1};
     private static final int MAX_PATH = 600;
@@ -56,6 +62,9 @@ final class Navigator {
     private int originX;
     private int originY;
     private int originZ;
+    private int goalZ;
+    /** Stairs are walked by the order stances that go somewhere (rooms, buildings, points); a heading or a combat retreat stays on its floor. */
+    private boolean stairsOk;
 
     // ---- goal ----
     private static final int GOAL_BUILDING = 1;
@@ -81,6 +90,12 @@ final class Navigator {
     // ---- plan ----
     private final int[] pathX = new int[MAX_PATH];
     private final int[] pathY = new int[MAX_PATH];
+    private final int[] pathZ = new int[MAX_PATH];
+    private final boolean[] pathOnStairs = new boolean[MAX_PATH];
+    /** Waypoints beside a hole in the floor (the open well above a flight of stairs): taken exactly, never by cutting the corner. */
+    private final boolean[] pathTight = new boolean[MAX_PATH];
+    /** The waypoint itself is beside a hole (pathTight also holds for the one after it). */
+    private final boolean[] pathHole = new boolean[MAX_PATH];
     private final int[] pathKind = new int[MAX_PATH];
     private final IsoObject[] pathObj = new IsoObject[MAX_PATH];
     private int pathLen;
@@ -115,11 +130,13 @@ final class Navigator {
     private String headBlockedBy = "";
     private final float[] trailX = new float[TRAIL];
     private final float[] trailY = new float[TRAIL];
+    private final float[] trailZ = new float[TRAIL];
     private int trailLen;
     private long trailNs;
     long moveId;
     float curWx;
     float curWy;
+    float curWz;
     int curIdx = -1;
     private int pathHistoryEdges;
     private final StringBuilder pathText = new StringBuilder();
@@ -176,6 +193,9 @@ final class Navigator {
         float px = player.getX();
         float py = player.getY();
         IsoCell cell = IsoWorld.instance.currentCell;
+        int playerZ = (int) Math.floor(player.getZ());
+        goalZ = playerZ;
+        stairsOk = !Intent.HEAD.equals(in.stance);
         switch (in.stance) {
             case Intent.ENTER_BUILDING -> {
                 goalBuilding = resolveBuilding(a, p, player);
@@ -191,6 +211,7 @@ final class Navigator {
                 }
                 goalKind = GOAL_ROOM;
                 goalRoomId = room.getID();
+                goalZ = room.getZ();
                 goalBuilding = room.getBuilding();
                 goalX = room.getX() + room.getW() * 0.5f;
                 goalY = room.getY() + room.getH() * 0.5f;
@@ -202,6 +223,7 @@ final class Navigator {
                 goalKind = GOAL_APPROACH;
                 goalX = (float) Intent.num(a, "x", px);
                 goalY = (float) Intent.num(a, "y", py);
+                goalZ = (int) Math.round(Intent.num(a, "z", playerZ));
             }
             case Intent.HEAD -> {
                 double deg = headingDegrees(Intent.text(a, "dir", Intent.text(p, "dir", "N")));
@@ -214,6 +236,7 @@ final class Navigator {
                 goalKind = GOAL_POINT;
                 goalX = (float) Intent.num(a, "x", px);
                 goalY = (float) Intent.num(a, "y", py);
+                goalZ = (int) Math.round(Intent.num(a, "z", playerZ));
             }
         }
         if (cell == null) {
@@ -231,7 +254,7 @@ final class Navigator {
     /** A point goal that is not a free square (a car, a tree, furniture) is moved to the nearest square that is, within 3 tiles. */
     private boolean adjustGoal(IsoPlayer player) {
         IsoCell cell = IsoWorld.instance.currentCell;
-        int z = (int) Math.floor(player.getZ());
+        int z = goalZ;
         int gx = (int) Math.floor(goalX);
         int gy = (int) Math.floor(goalY);
         if (Edges.standable(cell.getGridSquare(gx, gy, z))) {
@@ -273,6 +296,8 @@ final class Navigator {
         clearance = 0;
         timeoutMs = 30_000;
         verb = Intent.GOTO;
+        stairsOk = false;
+        goalZ = (int) Math.floor(player.getZ());
         moveId++;
         startedNs = nowNs;
         replans = 0;
@@ -379,11 +404,34 @@ final class Navigator {
         if (def == null) {
             return null;
         }
+        // any floor of the building: the nearest room of that name on the character's own floor wins, a room on another
+        // floor costs 12 tiles per floor of difference (so "bedroom" upstairs is found from the hall when there is none here);
+        // anchor.z (or params.z) names the floor outright
+        int playerZ = (int) Math.floor(player.getZ());
+        boolean pinned = Intent.has(anchor, "z") || Intent.has(params, "z");
+        int pinZ = (int) Math.round(Intent.num(anchor, "z", Intent.num(params, "z", playerZ)));
         RoomDef best = null;
         double bestDist = Double.MAX_VALUE;
-        for (RoomDef room : def.getRooms()) {
-            if (name.equalsIgnoreCase(room.getName()) && room.getZ() == (int) Math.floor(player.getZ())) {
-                double d = Math.hypot(room.getX() + room.getW() * 0.5 - player.getX(), room.getY() + room.getH() * 0.5 - player.getY());
+        // the building's own rooms, then the basements under it (a BuildingDef of their own in B42)
+        List<RoomDef> candidates = new ArrayList<>(def.getRooms());
+        boolean defIsBasement = !candidates.isEmpty();
+        for (RoomDef room : candidates) {
+            defIsBasement &= room.getZ() < 0;
+        }
+        for (BuildingDef other : meta.getBuildings()) {
+            if (other != def && footprintsOverlap(other, def)) {
+                for (RoomDef room : other.getRooms()) {
+                    // from above the basements under the house, from the basement the floors above it
+                    if (defIsBasement ? room.getZ() >= 0 : room.getZ() < 0) {
+                        candidates.add(room);
+                    }
+                }
+            }
+        }
+        for (RoomDef room : candidates) {
+            if (name.equalsIgnoreCase(room.getName()) && (!pinned || room.getZ() == pinZ)) {
+                double d = Math.hypot(room.getX() + room.getW() * 0.5 - player.getX(), room.getY() + room.getH() * 0.5 - player.getY())
+                        + 12.0 * Math.abs(room.getZ() - playerZ);
                 if (d < bestDist) {
                     bestDist = d;
                     best = room;
@@ -391,6 +439,11 @@ final class Navigator {
             }
         }
         return best;
+    }
+
+    /** True when the two buildings' bounding boxes share at least one square (a basement lies under its house). */
+    static boolean footprintsOverlap(BuildingDef a, BuildingDef b) {
+        return a.getX() <= b.getX2() && a.getX2() >= b.getX() && a.getY() <= b.getY2() && a.getY2() >= b.getY();
     }
 
     // ------------------------------------------------------------------------------------------------------
@@ -410,21 +463,45 @@ final class Navigator {
         return true;
     }
 
-    private IsoGridSquare squareAt(IsoCell cell, int x, int y) {
+    /** The node index of (x, y, z), or -1 outside the search box / the floors a search spans. */
+    private int nodeOf(int x, int y, int z) {
         int lx = x - originX;
         int ly = y - originY;
-        if (lx < 0 || ly < 0 || lx >= SIDE || ly >= SIDE) {
+        int lz = z - Z_MIN;
+        if (lx < 0 || ly < 0 || lx >= SIDE || ly >= SIDE || lz < 0 || lz >= LEVELS) {
+            return -1;
+        }
+        return lz * PLANE + ly * SIDE + lx;
+    }
+
+    private int nodeX(int node) {
+        return originX + (node % PLANE) % SIDE;
+    }
+
+    private int nodeY(int node) {
+        return originY + (node % PLANE) / SIDE;
+    }
+
+    private static int nodeZ(int node) {
+        return Z_MIN + node / PLANE;
+    }
+
+    private IsoGridSquare squareAt(IsoCell cell, int x, int y, int z) {
+        int node = nodeOf(x, y, z);
+        if (node < 0) {
             return null;
         }
-        int node = ly * SIDE + lx;
         if (squareGen[node] != gen) {
             squareGen[node] = gen;
-            squareCache[node] = cell.getGridSquare(x, y, originZ);
+            squareCache[node] = cell.getGridSquare(x, y, z);
         }
         return squareCache[node];
     }
 
     private boolean isGoal(IsoGridSquare sq, int x, int y) {
+        if (sq.getZ() != goalZ && goalKind != GOAL_BUILDING || Stairs.part(sq) != Stairs.NONE) {
+            return false;
+        }
         switch (goalKind) {
             case GOAL_BUILDING: {
                 RoomDef room = sq.getRoomDef();
@@ -463,13 +540,13 @@ final class Navigator {
             return true;
         }
         IsoCell cell = IsoWorld.instance.currentCell;
-        IsoGridSquare target = cell.getGridSquare(tx, ty, originZ);
+        IsoGridSquare target = cell.getGridSquare(tx, ty, goalZ);
         if (target == null) {
             return false;
         }
         if (ddx != 0 && ddy != 0) {
-            IsoGridSquare s1 = cell.getGridSquare(x + ddx, y, originZ);
-            IsoGridSquare s2 = cell.getGridSquare(x, y + ddy, originZ);
+            IsoGridSquare s1 = cell.getGridSquare(x + ddx, y, goalZ);
+            IsoGridSquare s2 = cell.getGridSquare(x, y + ddy, goalZ);
             return s1 != null && s2 != null && (sq.getRoomID() == target.getRoomID());
         }
         IsoGridSquare t = target;
@@ -563,8 +640,8 @@ final class Navigator {
         return top;
     }
 
-    private boolean blacklisted(int ax, int ay, int bx, int by, long nowNs) {
-        long key = edgeKey(ax, ay, bx, by);
+    private boolean blacklisted(int ax, int ay, int az, int bx, int by, int bz, long nowNs) {
+        long key = edgeKey(ax, ay, az, bx, by, bz);
         for (int i = 0; i < blackCount; i++) {
             if (blackKey[i] == key && blackUntil[i] > nowNs) {
                 return true;
@@ -573,16 +650,21 @@ final class Navigator {
         return false;
     }
 
-    private static long edgeKey(int ax, int ay, int bx, int by) {
-        long a = ((long) (ax & 0xFFFF) << 16) | (ay & 0xFFFF);
-        long b = ((long) (bx & 0xFFFF) << 16) | (by & 0xFFFF);
+    private static long edgeKey(int ax, int ay, int az, int bx, int by, int bz) {
+        long a = ((long) (ax & 0x3FFF) << 18) | ((long) (ay & 0x3FFF) << 4) | ((az - Z_MIN) & 0xF);
+        long b = ((long) (bx & 0x3FFF) << 18) | ((long) (by & 0x3FFF) << 4) | ((bz - Z_MIN) & 0xF);
         return (a << 32) | b;
     }
 
-    private void blacklist(int ax, int ay, int bx, int by, long nowNs) {
+    /** Blacklists the leg path[i-1] -> path[i] (both ways) for 30 s. */
+    private void blacklistLeg(int i, long nowNs) {
+        blacklist(pathX[i - 1], pathY[i - 1], pathZ[i - 1], pathX[i], pathY[i], pathZ[i], nowNs);
+    }
+
+    private void blacklist(int ax, int ay, int az, int bx, int by, int bz, long nowNs) {
         long until = nowNs + 30_000_000_000L;
-        long key = edgeKey(ax, ay, bx, by);
-        long key2 = edgeKey(bx, by, ax, ay);
+        long key = edgeKey(ax, ay, az, bx, by, bz);
+        long key2 = edgeKey(bx, by, bz, ax, ay, az);
         for (long k : new long[] {key, key2}) {
             if (blackCount < blackKey.length) {
                 blackKey[blackCount] = k;
@@ -651,7 +733,10 @@ final class Navigator {
         blockedSeen.clear();
         planNodes = 0;
         planNanos = 0;
-        sStart = (sStartY - originY) * SIDE + (sStartX - originX);
+        sStart = nodeOf(sStartX, sStartY, originZ);
+        if (sStart < 0) {
+            return fail("player_unloaded");
+        }
         visitGen[sStart] = gen;
         closed[sStart] = false;
         gCost[sStart] = 0f;
@@ -663,6 +748,21 @@ final class Navigator {
         sCostCap = goalKind == GOAL_HEAD
                 ? Math.max(8f, 2.2f * octile(Math.abs(goalX - player.getX()), Math.abs(goalY - player.getY())) + 6f) : INF;
         return true;
+    }
+
+    /** Relaxes the edge node -> nnode (cost already includes the step); pushes the target when it improved. */
+    private void relax(int node, float gHere, int nnode, float cost, int nx, int ny) {
+        float ng = gHere + cost;
+        if (ng > sCostCap) {
+            return;
+        }
+        if (visitGen[nnode] != gen || ng < gCost[nnode]) {
+            visitGen[nnode] = gen;
+            closed[nnode] = false;
+            gCost[nnode] = ng;
+            parent[nnode] = node;
+            heapPush(nnode, ng + heuristic(nx, ny));
+        }
     }
 
     /** Expands nodes for at most budgetNs; true when the search has ended (goal found, exhausted or node limit). */
@@ -683,9 +783,10 @@ final class Navigator {
             }
             closed[node] = true;
             planNodes++;
-            int cx = originX + node % SIDE;
-            int cy = originY + node / SIDE;
-            IsoGridSquare cur = squareAt(cell, cx, cy);
+            int cx = nodeX(node);
+            int cy = nodeY(node);
+            int cz = nodeZ(node);
+            IsoGridSquare cur = squareAt(cell, cx, cy, cz);
             if (cur == null) {
                 continue;
             }
@@ -709,19 +810,38 @@ final class Navigator {
                 }
             }
             float gHere = gCost[node];
+            boolean onStairs = Stairs.part(cur) != Stairs.NONE;
+            if (onStairs || stairsOk) {
+                // a flight is entered and left along its axis only; standing on one, the axis is the only way
+                for (int d = 0; d < 4; d++) {
+                    IsoGridSquare nb = Stairs.step(cell, cur, d);
+                    if (nb == null) {
+                        continue;
+                    }
+                    int nx = nb.getX();
+                    int ny = nb.getY();
+                    int nz = nb.getZ();
+                    int nnode = nodeOf(nx, ny, nz);
+                    if (nnode < 0 || visitGen[nnode] == gen && closed[nnode] || blacklisted(cx, cy, cz, nx, ny, nz, sNowNs)) {
+                        continue;
+                    }
+                    relax(node, gHere, nnode, nz != cz ? STAIR_LEVEL_COST : STAIR_TILE_COST, nx, ny);
+                }
+                if (onStairs) {
+                    continue;
+                }
+            }
             for (int d = 0; d < 8; d++) {
                 int nx = cx + DX[d];
                 int ny = cy + DY[d];
-                int lx = nx - originX;
-                int ly = ny - originY;
-                if (lx < 0 || ly < 0 || lx >= SIDE || ly >= SIDE) {
+                int nnode = nodeOf(nx, ny, cz);
+                if (nnode < 0) {
                     continue;
                 }
-                int nnode = ly * SIDE + lx;
                 if (visitGen[nnode] == gen && closed[nnode]) {
                     continue;
                 }
-                IsoGridSquare nb = squareAt(cell, nx, ny);
+                IsoGridSquare nb = squareAt(cell, nx, ny, cz);
                 if (nb == null) {
                     continue;
                 }
@@ -733,7 +853,7 @@ final class Navigator {
                         noteBlocked(cur, kind, nx, ny);
                         continue;
                     }
-                    if (blacklisted(cx, cy, nx, ny, sNowNs)) {
+                    if (blacklisted(cx, cy, cz, nx, ny, cz, sNowNs)) {
                         continue;
                     }
                 } else {
@@ -742,17 +862,7 @@ final class Navigator {
                         continue;
                     }
                 }
-                float ng = gHere + cost;
-                if (ng > sCostCap) {
-                    continue;
-                }
-                if (visitGen[nnode] != gen || ng < gCost[nnode]) {
-                    visitGen[nnode] = gen;
-                    closed[nnode] = false;
-                    gCost[nnode] = ng;
-                    parent[nnode] = node;
-                    heapPush(nnode, ng + heuristic(nx, ny));
-                }
+                relax(node, gHere, nnode, cost, nx, ny);
             }
         }
         return true;
@@ -774,6 +884,10 @@ final class Navigator {
             pathLen = 1;
             pathX[0] = sStartX;
             pathY[0] = sStartY;
+            pathZ[0] = originZ;
+            pathOnStairs[0] = false;
+            pathTight[0] = false;
+            pathHole[0] = false;
             pathKind[0] = Edges.OPEN;
             pathObj[0] = null;
             planCost = 0f;
@@ -781,8 +895,9 @@ final class Navigator {
         }
         int len = 0;
         for (int n = goalNode; n >= 0 && len < MAX_PATH; n = parent[n]) {
-            pathX[len] = originX + n % SIDE;
-            pathY[len] = originY + n / SIDE;
+            pathX[len] = nodeX(n);
+            pathY[len] = nodeY(n);
+            pathZ[len] = nodeZ(n);
             len++;
             if (n == sStart) {
                 break;
@@ -795,15 +910,28 @@ final class Navigator {
             int ty = pathY[i];
             pathY[i] = pathY[j];
             pathY[j] = ty;
+            int tz = pathZ[i];
+            pathZ[i] = pathZ[j];
+            pathZ[j] = tz;
         }
         pathLen = len;
         planCost = gCost[goalNode];
         pathKind[0] = Edges.OPEN;
         pathObj[0] = null;
+        pathOnStairs[0] = Stairs.part(squareAt(cell, pathX[0], pathY[0], pathZ[0])) != Stairs.NONE;
+        pathHole[0] = besideHole(cell, pathX[0], pathY[0], pathZ[0]);
+        pathTight[0] = pathHole[0];
         for (int i = 1; i < len; i++) {
-            IsoGridSquare a = squareAt(cell, pathX[i - 1], pathY[i - 1]);
-            IsoGridSquare b = squareAt(cell, pathX[i], pathY[i]);
-            if (pathX[i] != pathX[i - 1] && pathY[i] != pathY[i - 1]) {
+            IsoGridSquare a = squareAt(cell, pathX[i - 1], pathY[i - 1], pathZ[i - 1]);
+            IsoGridSquare b = squareAt(cell, pathX[i], pathY[i], pathZ[i]);
+            pathOnStairs[i] = Stairs.part(b) != Stairs.NONE;
+            // a waypoint beside a hole, or the first one after such a waypoint (the turn out of a landing): taken exactly
+            pathHole[i] = besideHole(cell, pathX[i], pathY[i], pathZ[i]);
+            pathTight[i] = pathHole[i] || pathHole[i - 1];
+            if (pathZ[i] != pathZ[i - 1] || Stairs.part(a) != Stairs.NONE || Stairs.part(b) != Stairs.NONE) {
+                pathKind[i] = Edges.STAIRS;
+                pathObj[i] = null;
+            } else if (pathX[i] != pathX[i - 1] && pathY[i] != pathY[i - 1]) {
                 pathKind[i] = Edges.OPEN;
                 pathObj[i] = null;
             } else {
@@ -812,6 +940,16 @@ final class Navigator {
             }
         }
         return true;
+    }
+    /** A loaded neighbour without a floor: on an upper floor that is the well above a flight (open on the landing side, a step into it is a step down the stairs). */
+    private static boolean besideHole(IsoCell cell, int x, int y, int z) {
+        for (int d = 0; d < 4; d++) {
+            IsoGridSquare n = cell.getGridSquare(x + DX[d], y + DY[d], z);
+            if (n != null && !n.TreatAsSolidFloor()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** One frame of planning; leaves status PLANNING until the search has ended. */
@@ -836,8 +974,8 @@ final class Navigator {
         if (!Edges.standable(b)) {
             return INF;
         }
-        IsoGridSquare s1 = squareAt(cell, x + dx, y);
-        IsoGridSquare s2 = squareAt(cell, x, y + dy);
+        IsoGridSquare s1 = squareAt(cell, x + dx, y, a.getZ());
+        IsoGridSquare s2 = squareAt(cell, x, y + dy, a.getZ());
         if (s1 == null || s2 == null) {
             return INF;
         }
@@ -874,6 +1012,7 @@ final class Navigator {
         if (nowNs - trailNs > 250_000_000L && trailLen < TRAIL) {
             trailX[trailLen] = px;
             trailY[trailLen] = py;
+            trailZ[trailLen] = player.getZ();
             trailLen++;
             trailNs = nowNs;
         }
@@ -888,22 +1027,36 @@ final class Navigator {
             float wy = pathY[idx] + 0.5f;
             float d = (float) Math.hypot(wx - px, wy - py);
             float reach = last ? Math.max(0.28f, Math.min(arrivalRadius, 0.45f)) : 0.34f;
-            boolean plain = pathKind[idx] == Edges.OPEN || pathKind[idx] == Edges.DOOR_OPEN;
+            boolean plain = pathKind[idx] == Edges.OPEN || pathKind[idx] == Edges.DOOR_OPEN || pathKind[idx] == Edges.STAIRS;
+            // the foot / the landing in front of a flight is taken tighter (the flight is entered along its axis, the side is a wall)
+            boolean mouth = !last && pathOnStairs[idx + 1] && !pathOnStairs[idx];
+            boolean tight = mouth || pathTight[idx] && !pathOnStairs[idx];
+            if (mouth) {
+                reach = 0.22f;
+            } else if (tight) {
+                reach = Math.min(reach, 0.28f);
+            }
+            // a waypoint of another floor does not count while the character is still on this one (the way back under a landing)
+            float level = pathOnStairs[idx] ? 1.1f : 0.45f;
+            boolean sameLevel = player.getZ() >= pathZ[idx] - 0.45f && player.getZ() <= pathZ[idx] + level;
             boolean passed = false;
             if (plain) {
                 // the body turns slowly and can orbit a waypoint it never gets within 0.34 of: grow the capture radius the
                 // longer it has been the target, and accept a waypoint the character has already passed
                 float waited = (nowNs - idxSinceNs) * 1e-9f;
-                if (waited > 0.7f) {
-                    reach += Math.min(0.8f, (waited - 0.7f) * 0.5f);
+                if (waited > (tight ? 1.6f : 0.7f)) {
+                    reach += Math.min(tight ? 0.18f : 0.8f, (waited - (tight ? 1.6f : 0.7f)) * 0.5f);
                 }
-                if (!last && d < 1.1f) {
+                if (!last && d < 1.1f && !tight) {
                     float ux = pathX[idx + 1] - pathX[idx];
                     float uy = pathY[idx + 1] - pathY[idx];
-                    passed = (px - wx) * ux + (py - wy) * uy > 0.08f * (float) Math.sqrt(ux * ux + uy * uy);
+                    float ul = (float) Math.sqrt(ux * ux + uy * uy);
+                    // beyond the waypoint along the next leg AND still near that leg's line: the body that swung wide round a
+                    // corner has not passed it (on an upper floor wide means over the stairwell)
+                    passed = (px - wx) * ux + (py - wy) * uy > 0.08f * ul && Math.abs((px - wx) * uy - (py - wy) * ux) < 0.7f * ul;
                 }
             }
-            if (d < reach || passed) {
+            if ((d < reach || passed) && sameLevel) {
                 idx++;
                 idxSinceNs = nowNs;
             } else {
@@ -927,7 +1080,7 @@ final class Navigator {
                 if (!doorOpen(obj)) {
                     if (nowNs - lastToggleNs > 700_000_000L) {
                         if (toggles >= 3) {
-                            blacklist(pathX[idx - 1], pathY[idx - 1], pathX[idx], pathY[idx], nowNs);
+                            blacklistLeg(idx, nowNs);
                             toggles = 0;
                             replanOrFail(player, nowNs, frame, telemetry, "door_would_not_open");
                             return;
@@ -953,13 +1106,24 @@ final class Navigator {
         }
         curWx = wx;
         curWy = wy;
+        curWz = pathZ[idx];
         curIdx = idx;
         stuckCheck(player, nowNs, frame, telemetry);
         if (!MOVING.equals(status)) {
             return;
         }
         hand.setWorldMove(wx - px, wy - py);
-        hand.run = run && straightAhead(px, py);
+        hand.run = run && straightAhead(px, py) && !stairsAhead();
+    }
+
+    /** A flight within the next three waypoints: walked, not run (the mouth is a turn and the sides are walls). */
+    private boolean stairsAhead() {
+        for (int k = Math.max(0, idx - 1); k < Math.min(pathLen, idx + 3); k++) {
+            if (pathKind[k] == Edges.STAIRS) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Running only while the next legs are nearly straight: the body turns slowly and overshoots corners at full speed. */
@@ -1047,7 +1211,7 @@ final class Navigator {
             // moving, but not getting any closer to the waypoint (orbiting): treat it as stuck
             idxSinceNs = nowNs;
             stuckStrikes++;
-            blacklist(pathX[idx - 1], pathY[idx - 1], pathX[idx], pathY[idx], nowNs);
+            blacklistLeg(idx, nowNs);
             telemetry.event(frame, "nav_stall", "waypoint " + pathX[idx] + "," + pathY[idx] + " not reached for 6 s");
             if (stuckStrikes >= 3) {
                 finish(FAILED, "stalled");
@@ -1069,10 +1233,10 @@ final class Navigator {
         }
         stuckStrikes++;
         if (idx > 0 && idx < pathLen) {
-            blacklist(pathX[idx - 1], pathY[idx - 1], pathX[idx], pathY[idx], nowNs);
+            blacklistLeg(idx, nowNs);
             telemetry.event(frame, "nav_stuck_at", "player " + Math.round(player.getX() * 100) / 100.0 + "," + Math.round(player.getY() * 100) / 100.0
                     + " leg " + pathX[idx - 1] + "," + pathY[idx - 1] + "->" + pathX[idx] + "," + pathY[idx] + " kind=" + Edges.name(pathKind[idx])
-                    + " target square: " + describeSquare(IsoWorld.instance.currentCell.getGridSquare(pathX[idx], pathY[idx], originZ)));
+                    + " target square: " + describeSquare(IsoWorld.instance.currentCell.getGridSquare(pathX[idx], pathY[idx], pathZ[idx])));
         }
         if (stuckStrikes >= 2) {
             finish(FAILED, "stuck");
@@ -1121,6 +1285,7 @@ final class Navigator {
                     phase2 = true;
                     goalKind = GOAL_ROOM;
                     goalRoomId = room.getID();
+                    goalZ = own.getZ();
                     goalX = rx;
                     goalY = ry;
                     // a room-centre goal: aim for the free square nearest the centre of the room
@@ -1175,6 +1340,7 @@ final class Navigator {
         out.put("planNodes", planNodes);
         out.put("planCost", Math.round(planCost * 100.0) / 100.0);
         out.put("pathNodes", pathLen);
+        out.put("goalZ", goalZ);
         out.put("waypointIndex", idx);
         if (goalKind == GOAL_HEAD) {
             out.put("headShortfall", Math.round(headShortfall * 100.0) / 100.0);
@@ -1191,9 +1357,9 @@ final class Navigator {
         List<Object> nodes = new ArrayList<>();
         List<Object> edges = new ArrayList<>();
         for (int i = 0; i < pathLen && i < 200; i++) {
-            nodes.add(List.of(pathX[i], pathY[i]));
+            nodes.add(List.of(pathX[i], pathY[i], pathZ[i]));
             if (pathKind[i] != Edges.OPEN) {
-                edges.add(Json.obj("at", i, "x", pathX[i], "y", pathY[i], "kind", Edges.name(pathKind[i])));
+                edges.add(Json.obj("at", i, "x", pathX[i], "y", pathY[i], "z", pathZ[i], "kind", Edges.name(pathKind[i])));
             }
         }
         out.put("nodes", nodes);
@@ -1201,11 +1367,11 @@ final class Navigator {
         return out;
     }
 
-    /** Positions walked since the order began, one every 250 ms. */
+    /** Positions walked since the order began, one every 250 ms: [x, y, z] (z is fractional on a flight of stairs). */
     List<Object> trail() {
         List<Object> out = new ArrayList<>();
         for (int i = 0; i < trailLen; i++) {
-            out.add(List.of(Math.round(trailX[i] * 100.0) / 100.0, Math.round(trailY[i] * 100.0) / 100.0));
+            out.add(List.of(Math.round(trailX[i] * 100.0) / 100.0, Math.round(trailY[i] * 100.0) / 100.0, Math.round(trailZ[i] * 100.0) / 100.0));
         }
         return out;
     }

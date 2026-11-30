@@ -55,6 +55,8 @@ public final class CerebellumApi {
             return Reports.fences(player, radius);
         }));
 
+        server.get("/debug/stairs", request -> GameThread.call(() -> Reports.stairs(GameSession.requirePlayer(),
+                (int) Math.max(2, Math.min(30, request.queryDouble("radius", 12))))));
         server.post("/debug/give", request -> GameThread.call(() -> give(request)));
         server.post("/debug/spawn_zombies", request -> GameThread.call(() -> spawn(request)));
         server.post("/debug/teleport", request -> GameThread.call(() -> teleport(request)));

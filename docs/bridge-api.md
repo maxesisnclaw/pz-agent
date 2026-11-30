@@ -818,6 +818,8 @@ renew it (the running state machine is kept); a different body replaces the orde
 8000 for navigate, clamped to 100‒600000; the runtime always sends 12000 and renews every 4 s. `POST /ctl/release {"reason":"..."}` drops the hand at once. `POST /ctl/install` / `/ctl/uninstall` swap the component
 explicitly (an intent installs it on demand); a faulted component stays out until the game restarts.
 
+Short forms (0.7.0 stairs): `"mode"` is accepted for `"stance"`, and a top-level `"room":"bedroom"` for `anchor.roomName`, so `{"kind":"navigate","mode":"go_room","room":"bedroom"}` is a complete order.
+
 | stance | anchor | params (all optional) |
 |---|---|---|
 | `clear_pocket` | – | `engageRange` 9, `maxEngaged` 3, `staminaFloor` 0.15, `useWeapon` true, `predict` true, `boneOffset` 0.2, `swingMargin` 0.08, `windupWeapon` 0.22, `windupShove` 0.14, `lockWeapon` 0.62, `lockShove` 0.52, `biteRadius` 0.95, `leadMax` 0.25, `shoveBelow` 0.95, `dangerGap` 1.15, `finishSafe` 3.5 (all read in `Combat.configure`) |
@@ -825,8 +827,9 @@ explicitly (an intent installs it on demand); a faulted component stays out unti
 | `hold_doorway` | `{x,y}` the doorway square | the pocket params; `leash` 1.6 = how far from the frame square it may give ground |
 | `peel_retreat` | – (`dir` may be given in the anchor instead) | `dir` (compass or degrees, else away from the horde), `distance` 25 |
 | `enter_building` | `{buildingDefId}` or `{x,y}` inside it | `run`, `allowWindow`, `allowHop`, `clearance`, `timeoutMs`, `arrivalRadius` |
-| `go_room` | `{roomDefId}` or `{roomName,[buildingDefId]}` | same |
-| `approach` | `{x,y}` of the object / container / door | `standoff` 1.0 + same |
+| `go_room` | `{roomDefId}` or `{roomName,[buildingDefId],[z]}` – any floor of the building (and a basement under it): the nearest room of that name on the character's own floor wins, a room on another floor costs 12 tiles per floor, `z` (anchor or params) pins the floor | same |
+| `approach` | `{x,y,[z]}` of the object / container / door; `z` = the floor it stands on (omitted: the character's own) | `standoff` 1.0 + same |
+| `goto` | `{x,y,[z]}` | same |
 | `head` | `{dir,dist}` (`N/NE/E/SE/S/SW/W/NW` or degrees) | same |
 
 Combat stances (all frames on the main thread, no allocation in the hot path):
@@ -882,7 +885,45 @@ with `allowHop`, otherwise infinite - the old "hop, step, hop back" loop cannot 
 opens from the inside (the engine's `canBeOpenFromInside`). A plan that fails answers `no_entrance` / `unreachable` with the blocked
 edges it met; a stuck step (2.5 s without 0.15 tiles) blacklists the edge for 30 s and replans once.
 
-### Space: `GET /topology`, `GET /sectors`, `GET /fences`, `GET /debug/perf`
+### Stairs: 3D A*, cross-floor `go_room` / `approach` / `goto` (0.7.0, B42.22.2)
+
+Facts read from the game jar (`javap -c` + a Vineflower decompile of `IsoGridSquare` / `IsoMovingObject` / `SpriteDetails.IsoObjectType`, not guessed). The
+task text names `isStairsTN()`, `IsoFlagType.StairsBN` and the like; **B42.22.2 has none of them**: a stair tile is an `IsoObjectType` (`stairsBN, stairsMN, stairsTN,
+stairsBW, stairsMW, stairsTW`) and the only `IsoGridSquare` accessors are `HasStairs() = HasStairsNorth() || HasStairsWest()` (`TN|MN|BN` / `TW|MW|BW`), `HasStairTop()`
+(`HasStairTopNorth` = `has(stairsTN)`, `HasStairTopWest` = `has(stairsTW)`), `HasStairsBelow()` (the square below, same x y, has stairs), `getStairs()`,
+`getStairsDirection()` (`N` or `W`), `getStairsHeightMin/Max()`, `isStairsEdgeBlocked(dir)`, `isSameStaircase(x,y,z)`; `IsoObject` has `isStairsNorth/West/Object()`; the only
+stair flag in `IsoFlagType` is `attachtostairs`.
+
+* **A flight = 3 squares of the lower floor in a line** (`isSameStaircase`): a north flight whose top tile `TN` is at `(x, y)` has `MN` at `(x, y+1)` and `BN` at `(x, y+2)`
+  (the character climbs toward **-y**); a west flight: `TW (x, y)`, `MW (x+1, y)`, `BW (x+2, y)` (climbs toward **-x**).
+* **Foot** (where a character steps onto the bottom tile): `(x, y+3, z)` / `(x+3, y, z)`. **Landing** (where the top tile lets out): the square beyond the top tile **on the floor
+  above**, `(x, y-1, z+1)` / `(x-1, y, z+1)` (`CalculateCollide`: from `stairsTN` a move to `y-1, z+1` is not a collision; from `(x, y-1, z+1)` a move to `(x, y, z)` that `has(stairsTN)` is not one
+  either). The three squares above the flight on `z+1` are a **well with no floor** (`/debug/stairs` shows them `standable:false`, flags `WallW` on the wall side only): a character that
+  steps from the landing into the well simply walks down the flight, so the navigator takes the landing and the turn after it exactly (see below).
+* **The engine carries z**: every tick `IsoMovingObject.doStairs()` sets `z = current.getApparentZ(x - sx, y - sy)` while the character is on a stair tile: bottom `0.01 -> 0.3333`, middle
+  `0.3333 -> 0.6666`, top `0.6666 -> 1.0` along the axis (`fy`/`fx` of the tile, the top end is `y = top.y`); on leaving a top tile `z` is rounded to the floor above
+  (`setZ(Math.round(z))`), and stacked flights (a basement flight under a ground-floor flight) give the lower one priority at `z - floor(z) < 0.1`. The synthetic input of the 60 Hz
+  `BridgeInputComponent` goes through the very same `updateMovementFromInput` as the keyboard, so **walking the axis is all it takes**: no z is written by the bridge.
+* **Sideways is a wall**: `CalculateCollide` answers "collide" for a step into / out of `MN`, `BN`, `MW`, `BW`, `TN`, `TW` that is not along the flight's axis, and a flight's sides carry
+  `collideW` / `WallW` (`/debug/stairs` flags): cutting the corner into a flight, or off its side, is a stuck body, never a way up.
+* **A basement is a `BuildingDef` of its own** under the house (B42): from the house `/topology` and `go_room` follow the basement stairs, the rooms come back with
+  `buildingDefId` = the house and `ownBuildingDefId` = the basement's.
+* Not in the game: `getStairsHeightMax` answers `0` for a bottom tile (the second `MN/MW` test where `BN/BW` was meant, an engine quirk); `getApparentZ` is the truth the physics uses.
+
+Navigator (`Navigator` / `Stairs` / `Edges.STAIRS`): the A* state is **`(x, y, z)`**, `z` in `-2..7` (`LEVELS` = 10 planes of the 192 x 192 box, indexed `((z+2)*192 + ly)*192 + lx`, all arrays
+allocated once; 8-neighbour moves stay on one floor). A flight is a chain of ordinary nodes joined by strict axis edges, `Stairs.step(cur, dir)`: foot -> bottom tile -> middle -> top
+-> landing (cost 1.2 per tile, 2.4 for the floor change) and the reverse; **stepping onto, off or between flight tiles any other way does not exist** (a stair tile is not `standable`, so no
+8-neighbour move, no diagonal, can touch one). `go_room` / `approach` / `goto` / `enter_building` use stairs; `head` and the combat retreats stay on their floor. A path node carries `z`;
+`/ctl/plan.nodes` is `[x, y, z]`, `specialEdges` has `kind:"stairs"` (+ `z`), `/ctl/plan.trail` is `[x, y, z]` with the fractional z of a flight, `/ctl/state.navigator.goalZ`. Steering:
+
+* the foot / the landing in front of a flight (**mouth**) is captured within 0.22 tiles (growing only after 1.6 s), the tiles are taken at their centres, the flight is walked not run;
+* a waypoint beside a hole in the floor (the well above a flight) and the first one after it are **tight**: reach <= 0.28, and the "already passed" shortcut is off;
+* the "already passed" shortcut (beyond the waypoint along the next leg) now also needs the body within 0.7 tiles of that leg's line (before: a body that swung wide over a stairwell counted as past);
+* a waypoint of another floor is not captured while the body is on this one (`|z|` window 0.45 floor, 1.1 on a flight tile), so no step is "reached" from the wrong floor and no `other_floor` exists in the navigator.
+
+`/ctl/trace` has two more columns, `pz` (player z) and `wpz` (waypoint z).
+
+### Space: `GET /topology`, `GET /sectors`, `GET /fences`, `GET /debug/perf`, `GET /debug/stairs`
 
 * `/topology?radius=20&buildingRadius=40&bfsRadius=<radius>&buildings=true&fresh=false` - current building/room, the rooms reachable by
   passable edges (area, BFS distance, zombies), every door/window/fence edge seen with its two sides (`from`/`to` squares + rooms),
@@ -890,13 +931,18 @@ edges it met; a stuck step (2.5 s without 0.15 tiles) blacklists the edge for 30
   `buildingRadius` with their entrances classified from the outside (`usableEntrances` = open or openable doors/open walls whose
   outside square the BFS reached, `usableEntrancesBeyondScan` = those beyond the BFS box, `lockedOrBlockedDoors`, `climbableWindows`,
   per-entrance `bearing`). Identical calls from the same square within 1 s come from a cache (`cached:true`); `computeMs` is the real
-  cost, `costMs` what this call took.
+  cost, `costMs` what this call took. **Floors (0.7.0 stairs):** every room carries `floor` and `z`, `viaStairs` and `dist`; when the character stands **inside a building** a second search over the
+  building's own squares (plus its basements, see above) follows every flight and appends the rooms of the other floors (`viaStairs:true`, `dist` counts the 4 steps of a flight, zombies
+  counted per floor); `stairs` lists each flight once: `{axis:"N"|"W", foot:{x,y,z}, landing:{x,y,z}, bottomTile:{x,y,z}, lowerRoom, upperRoom}`; `floorsMs` is what that search cost. Outdoors nothing
+  above or below is scanned (`stairs: []`).
 * `/sectors?range=20` - for N, NE, ... NW: `clearDist` (walkable squares), `blockedBy` (`wall, solid, door_locked, door_blocked, window,
   low_fence, unloaded, range, none`), `lowFenceDist`, `doorDist`/`doorState`, `windowDist`, `indoorOutdoorToggleDist`, zombies in the
   45-degree sector and the nearest one.
 * `/fences?radius=16` - low fences and climbable windows as lure anchors: `x,y,side` (the owning square and its N/W edge), both sides `S1`
   (south / east) and `S2` (north / west) with their standable squares one and two tiles deep, the zombies on each side and a
   `suggestedStand`.
+* `/debug/stairs?radius=12` (dev) - every flight within the radius on floors -2..7, tile by tile (part `BN/MN/TN/BW/MW/TW`, `standable`, the flag names `collideN, collideW, WallN, WallW, solid, solidtrans, floor, free`),
+  the foot, the landing, the three squares above the flight, and `exitUp` / `exitDown` as `Stairs.exitOf` resolves them.
 * `/debug/perf` - `frameUs` / `combatUs` / `navUs` (avg, p50, p99, max over the last 4096 frames), slow-frame counter, fault count,
   `queries` (calls, last/avg/p99/max ms of the three reports above) and `allocBytesPerFrame` (main-thread allocation sampled every 8th frame
   with HotSpot's ThreadMXBean; absent on a JRE without jdk.management).
@@ -909,7 +955,7 @@ Development only (the vanilla game has no cheat for these; they only add vanilla
 The bridge calls the game's own classes directly, so a game update can break it at compile time — or worse, at runtime
 without a compile error. When you move to another Build 42 patch: rebuild (`bridge\build.ps1`) and fix whatever `javac`
 rejects, then re-check the few behaviours no compiler covers — `LosUtil.lineClear` (wall-aware zombies), `BuildingDef`
-ids (`/nearby/doors`, `/nearby/beds`), the `ISClimbThroughWindow` landing tiles and the `ISRadioAction` TV sequence.
+ids (`/nearby/doors`, `/nearby/beds`), the `ISClimbThroughWindow` landing tiles, the `ISRadioAction` TV sequence and the stair geometry (`IsoGridSquare.isSameStaircase` / `getApparentZ`, `IsoMovingObject.doStairs`: `GET /debug/stairs` in a two-storey house must still show foot / bottom-middle-top tiles / landing as described under "Stairs").
 Every game class the bridge touches is imported at the top of `bridge/src/pzagent/**`; `javap -p -classpath
 projectzomboid.jar <class>` prints the same members from your own jar.
 

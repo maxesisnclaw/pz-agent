@@ -900,9 +900,26 @@ export interface TopologyRoom {
   name: string;
   buildingDefId: string | null;
   floor: number;
+  /** The floor again, the way the bridge 0.7.0 writes it (0 = ground floor, 1 = the floor above, -1 = a basement). */
+  z?: number;
+  /** A room of another floor of the character's own building, reached along a staircase (`dist` counts the 4 steps of the flight). */
+  viaStairs?: boolean;
   areaSquares: number;
   dist: number;
   zombies: number;
+}
+
+/** One flight of stairs of the building the character stands in (`/topology.stairs`, bridge 0.7.0). */
+export interface TopologyStairs {
+  /** The climbing direction: N = toward -y, W = toward -x. */
+  axis: "N" | "W";
+  /** The square behind the bottom tile, on the lower floor. */
+  foot: { x: number; y: number; z: number };
+  /** The square beyond the top tile, on the floor above. */
+  landing: { x: number; y: number; z: number };
+  bottomTile: { x: number; y: number; z: number };
+  lowerRoom: string | null;
+  upperRoom: string | null;
 }
 
 export interface TopologySquare {
@@ -954,6 +971,8 @@ export interface TopologyReply {
   bfsRadius: number;
   bfsSquares: number;
   reachableRooms: TopologyRoom[];
+  /** The flights of stairs of the building the character stands in (empty outdoors); bridge 0.7.0. */
+  stairs?: TopologyStairs[];
   openings: TopologyOpening[];
   fences: TopologyOpening[];
   buildings?: TopologyBuilding[];

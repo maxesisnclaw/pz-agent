@@ -51,7 +51,8 @@ public final class Intent {
 
     static Intent parse(Request request, long seq) {
         String kind = request.requireString("kind");
-        String stance = request.string("stance", "");
+        // "mode" is accepted for "stance" and a top-level "room" for anchor.roomName (the short form of a go_room order)
+        String stance = request.string("stance", request.string("mode", ""));
         switch (kind) {
             case COMBAT -> {
                 if (stance.isEmpty()) {
@@ -73,6 +74,11 @@ public final class Intent {
             default -> throw ApiException.badRequest("'kind' must be combat, navigate or idle");
         }
         Map<String, Object> anchor = request.has("anchor") ? request.requireObject("anchor") : Map.of();
+        if (request.has("room") && !anchor.containsKey("roomName")) {
+            Map<String, Object> merged = new LinkedHashMap<>(anchor);
+            merged.put("roomName", request.string("room", ""));
+            anchor = merged;
+        }
         Map<String, Object> params = request.has("params") ? request.requireObject("params") : Map.of();
         long fallback = kind.equals(NAVIGATE) ? DEFAULT_NAV_TTL_MS : DEFAULT_COMBAT_TTL_MS;
         long ttl = (long) Math.max(100, Math.min(MAX_TTL_MS, request.number("ttlMs", fallback)));

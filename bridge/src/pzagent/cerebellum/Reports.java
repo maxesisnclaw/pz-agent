@@ -348,11 +348,18 @@ final class Reports {
             r.put("name", room == null ? "outside" : room.getName());
             r.put("buildingDefId", idText(defId(roomFirst[s])));
             r.put("floor", z);
+            r.put("z", z);
+            r.put("viaStairs", false);
             r.put("areaSquares", roomAgg[s][0]);
             r.put("dist", roomAgg[s][1]);
             r.put("zombies", roomAgg[s][2]);
             rooms.add(r);
         }
+        // the rest of the building the character stands in: its other floors, reached along the stairs
+        List<Object> stairs = new ArrayList<>();
+        long tFloors = System.nanoTime();
+        otherFloors(cell, player, origin, rooms, stairs);
+        double floorsMs = Math.round((System.nanoTime() - tFloors) / 1e3) / 1000.0;
 
         Map<String, Object> out = new LinkedHashMap<>();
         RoomDef here = origin.getRoomDef();
@@ -369,6 +376,8 @@ final class Reports {
         out.put("bfsRadius", bfsRadius);
         out.put("bfsSquares", visited);
         out.put("reachableRooms", rooms);
+        out.put("stairs", stairs);
+        out.put("floorsMs", floorsMs);
         out.put("openings", openings);
         out.put("fences", fences);
         long t1 = System.nanoTime();
@@ -379,6 +388,271 @@ final class Reports {
         }
         return out;
     }
+    private static final int FLOOR_MIN = -2;
+    private static final int FLOOR_LEVELS = 10;
+
+    /**
+     * The other floors of the building the character stands in (only then: outdoors nothing above or below is scanned): a
+     * second search over the building's own squares, 4-neighbour over the same passable edges as the main one, that also takes
+     * the flights of stairs (foot -> landing and back, see {@link Stairs}). Rooms found on a floor other than the character's
+     * are appended to {@code rooms} (floor / z, viaStairs=true, dist = steps from the character including the 4 of a flight),
+     * and every flight met is listed once in {@code stairsOut} with its foot, landing, axis and the rooms at both ends.
+     */
+    private static void otherFloors(IsoCell cell, IsoPlayer player, IsoGridSquare origin, List<Map<String, Object>> rooms,
+                                    List<Object> stairsOut) {
+        RoomDef home = origin.getRoomDef();
+        if (home == null || origin.isOutside() || home.getBuilding() == null) {
+            return;
+        }
+        BuildingDef building = home.getBuilding();
+        int minX = building.getX() - 1;
+        int minY = building.getY() - 1;
+        int w = building.getX2() - building.getX() + 3;
+        int h = building.getY2() - building.getY() + 3;
+        int oz = origin.getZ();
+        if (w <= 0 || h <= 0 || w > 90 || h > 90 || oz < FLOOR_MIN || oz >= FLOOR_MIN + FLOOR_LEVELS
+                || origin.getX() < minX || origin.getY() < minY || origin.getX() >= minX + w || origin.getY() >= minY + h) {
+            return;
+        }
+        boolean homeBelow = oz < 0;
+        int plane = w * h;
+        boolean[] seen = new boolean[plane * FLOOR_LEVELS];
+        short[] dist = new short[plane * FLOOR_LEVELS];
+        int[] queue = new int[plane * FLOOR_LEVELS];
+        java.util.HashMap<Long, int[]> agg = new java.util.HashMap<>();
+        java.util.HashMap<Long, RoomDef> defs = new java.util.HashMap<>();
+        java.util.HashSet<Long> links = new java.util.HashSet<>();
+        int head = 0;
+        int tail = 0;
+        int start = (oz - FLOOR_MIN) * plane + (origin.getY() - minY) * w + (origin.getX() - minX);
+        seen[start] = true;
+        queue[tail++] = start;
+        while (head < tail) {
+            int node = queue[head++];
+            int cz = FLOOR_MIN + node / plane;
+            int rem = node % plane;
+            int cx = minX + rem % w;
+            int cy = minY + rem / w;
+            IsoGridSquare cur = cell.getGridSquare(cx, cy, cz);
+            if (cur == null) {
+                continue;
+            }
+            int d = dist[node];
+            if (cz != oz) {
+                RoomDef rd = cur.getRoomDef();
+                if (rd != null) {
+                    int[] a = agg.get(rd.getID());
+                    if (a == null) {
+                        a = new int[] {0, Integer.MAX_VALUE, 0, cz};
+                        agg.put(rd.getID(), a);
+                        defs.put(rd.getID(), rd);
+                    }
+                    a[0]++;
+                    a[1] = Math.min(a[1], d);
+                }
+            }
+            for (int k = 0; k < 4; k++) {
+                int nx = cx + Stairs.DX[k];
+                int ny = cy + Stairs.DY[k];
+                if (nx >= minX && ny >= minY && nx < minX + w && ny < minY + h) {
+                    IsoGridSquare nb = cell.getGridSquare(nx, ny, cz);
+                    int nnode = (cz - FLOOR_MIN) * plane + (ny - minY) * w + (nx - minX);
+                    if (nb != null && !seen[nnode] && sameComplex(nb, building, homeBelow) && Edges.standable(nb)
+                            && Edges.isPassableKind(Edges.classifyEdge(cur, nb, player))) {
+                        seen[nnode] = true;
+                        dist[nnode] = (short) (d + 1);
+                        queue[tail++] = nnode;
+                    }
+                }
+                IsoGridSquare first = Stairs.step(cell, cur, k);
+                if (first == null || Stairs.part(first) == Stairs.NONE) {
+                    continue;
+                }
+                IsoGridSquare exit = Stairs.exitOf(cell, first);
+                if (exit == null || !sameComplex(exit, building, homeBelow) || exit.getZ() < FLOOR_MIN || exit.getZ() >= FLOOR_MIN + FLOOR_LEVELS
+                        || exit.getX() < minX || exit.getY() < minY || exit.getX() >= minX + w || exit.getY() >= minY + h) {
+                    continue;
+                }
+                boolean up = exit.getZ() > cz;
+                IsoGridSquare foot = up ? cur : exit;
+                IsoGridSquare landing = up ? exit : cur;
+                if (links.add(((long) foot.getX() << 24) ^ ((long) foot.getY() << 4) ^ (foot.getZ() - FLOOR_MIN))) {
+                    stairsOut.add(stairLink(foot, landing, Stairs.north(Stairs.part(first))));
+                }
+                int nnode = (exit.getZ() - FLOOR_MIN) * plane + (exit.getY() - minY) * w + (exit.getX() - minX);
+                if (!seen[nnode]) {
+                    seen[nnode] = true;
+                    dist[nnode] = (short) (d + 4);
+                    queue[tail++] = nnode;
+                }
+            }
+        }
+        if (agg.isEmpty()) {
+            return;
+        }
+        ArrayList<IsoZombie> zlist = cell.getZombieList();
+        for (int i = 0; i < zlist.size(); i++) {
+            IsoZombie zed = zlist.get(i);
+            if (zed == null || zed.isDead()) {
+                continue;
+            }
+            IsoGridSquare zs = zed.getCurrentSquare();
+            int[] a = zs == null ? null : agg.get(zs.getRoomID());
+            if (a != null && Math.abs(zed.getZ() - a[3]) <= 0.9f) {
+                a[2]++;
+            }
+        }
+        List<Map.Entry<Long, int[]>> ordered = new ArrayList<>(agg.entrySet());
+        ordered.sort(Comparator.<Map.Entry<Long, int[]>>comparingInt(e -> e.getValue()[1]).thenComparingLong(Map.Entry::getKey));
+        for (Map.Entry<Long, int[]> e : ordered) {
+            RoomDef room = defs.get(e.getKey());
+            int[] a = e.getValue();
+            Map<String, Object> r = new LinkedHashMap<>();
+            r.put("roomDefId", Long.toString(room.getID()));
+            r.put("name", room.getName());
+            // a basement is a BuildingDef of its own under the house: it is reported as part of the house (own id on the side)
+            r.put("buildingDefId", Long.toString(building.getID()));
+            if (room.getBuilding() != null && room.getBuilding() != building) {
+                r.put("ownBuildingDefId", Long.toString(room.getBuilding().getID()));
+            }
+            r.put("floor", a[3]);
+            r.put("z", a[3]);
+            r.put("viaStairs", true);
+            r.put("areaSquares", a[0]);
+            r.put("dist", a[1]);
+            r.put("zombies", a[2]);
+            rooms.add(r);
+        }
+    }
+
+    private static List<String> flagNames(IsoGridSquare s) {
+        List<String> out = new ArrayList<>();
+        if (s == null) {
+            out.add("null");
+            return out;
+        }
+        if (s.has(IsoFlagType.collideN)) {
+            out.add("collideN");
+        }
+        if (s.has(IsoFlagType.collideW)) {
+            out.add("collideW");
+        }
+        if (s.has(IsoFlagType.WallN)) {
+            out.add("WallN");
+        }
+        if (s.has(IsoFlagType.WallW)) {
+            out.add("WallW");
+        }
+        if (s.has(IsoFlagType.solid)) {
+            out.add("solid");
+        }
+        if (s.has(IsoFlagType.solidtrans)) {
+            out.add("solidtrans");
+        }
+        if (s.TreatAsSolidFloor()) {
+            out.add("floor");
+        }
+        if (s.isFree(false)) {
+            out.add("free");
+        }
+        return out;
+    }
+
+    private static Map<String, Object> squareDump(IsoCell cell, int x, int y, int z) {
+        IsoGridSquare s = cell.getGridSquare(x, y, z);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("x", x);
+        out.put("y", y);
+        out.put("z", z);
+        int p = Stairs.part(s);
+        out.put("stairs", p == Stairs.NONE ? null : Stairs.partName(p));
+        out.put("room", s == null || s.getRoomDef() == null ? null : s.getRoomDef().getName());
+        out.put("standable", Edges.standable(s));
+        out.put("flags", flagNames(s));
+        return out;
+    }
+
+    /** GET /debug/stairs?radius=12: every flight within the radius (all floors -2..7), tile by tile, with what the engine says about each square. */
+    static Map<String, Object> stairs(IsoPlayer player, int radius) {
+        IsoCell cell = IsoWorld.instance.currentCell;
+        IsoGridSquare origin = player.getCurrentSquare();
+        if (origin == null) {
+            throw new ApiException(409, "player_unloaded", "the player's square is not loaded");
+        }
+        List<Object> flights = new ArrayList<>();
+        for (int z = FLOOR_MIN; z < FLOOR_MIN + FLOOR_LEVELS; z++) {
+            for (int x = origin.getX() - radius; x <= origin.getX() + radius; x++) {
+                for (int y = origin.getY() - radius; y <= origin.getY() + radius; y++) {
+                    IsoGridSquare s = cell.getGridSquare(x, y, z);
+                    int p = Stairs.part(s);
+                    if (p != Stairs.BN && p != Stairs.BW) {
+                        continue;
+                    }
+                    boolean n = p == Stairs.BN;
+                    Map<String, Object> f = new LinkedHashMap<>();
+                    f.put("axis", n ? "N" : "W");
+                    List<Object> tiles = new ArrayList<>();
+                    for (int i = 0; i < 3; i++) {
+                        tiles.add(squareDump(cell, n ? x : x - i, n ? y - i : y, z));
+                    }
+                    f.put("tiles", tiles);
+                    f.put("foot", squareDump(cell, n ? x : x + 1, n ? y + 1 : y, z));
+                    int lx = n ? x : x - 3;
+                    int ly = n ? y - 3 : y;
+                    f.put("landing", squareDump(cell, lx, ly, z + 1));
+                    List<Object> above = new ArrayList<>();
+                    for (int i = 0; i < 3; i++) {
+                        above.add(squareDump(cell, n ? x : x - i, n ? y - i : y, z + 1));
+                    }
+                    f.put("aboveTiles", above);
+                    IsoGridSquare exit = Stairs.exitOf(cell, s);
+                    f.put("exitUp", exit == null ? null : Json.obj("x", exit.getX(), "y", exit.getY(), "z", exit.getZ()));
+                    IsoGridSquare top = cell.getGridSquare(n ? x : x - 2, n ? y - 2 : y, z);
+                    IsoGridSquare back = Stairs.exitOf(cell, top);
+                    f.put("exitDown", back == null ? null : Json.obj("x", back.getX(), "y", back.getY(), "z", back.getZ()));
+                    flights.add(f);
+                }
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("origin", Json.obj("x", origin.getX(), "y", origin.getY(), "z", origin.getZ()));
+        out.put("playerZ", Math.round(player.getZ() * 1000.0) / 1000.0);
+        out.put("flights", flights);
+        return out;
+    }
+
+    private static boolean sameBuilding(IsoGridSquare sq, BuildingDef building) {
+        RoomDef room = sq.getRoomDef();
+        return room != null && room.getBuilding() == building;
+    }
+
+    /** The building itself, or (see {@code homeBelow}) a basement under it / the house above a basement: B42 makes a basement a BuildingDef of its own. */
+    private static boolean sameComplex(IsoGridSquare sq, BuildingDef building, boolean homeBelow) {
+        RoomDef room = sq.getRoomDef();
+        if (room == null || room.getBuilding() == null) {
+            return false;
+        }
+        BuildingDef other = room.getBuilding();
+        // from the house its basements, from a basement the floors of the house above it
+        return other == building || (homeBelow ? room.getZ() >= 0 : room.getZ() < 0) && Navigator.footprintsOverlap(other, building);
+    }
+
+    private static Map<String, Object> stairLink(IsoGridSquare foot, IsoGridSquare landing, boolean north) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        // foot = the square behind the bottom tile on the lower floor, landing = the square beyond the top tile on the upper one
+        out.put("axis", north ? "N" : "W");
+        out.put("foot", Json.obj("x", foot.getX(), "y", foot.getY(), "z", foot.getZ()));
+        out.put("landing", Json.obj("x", landing.getX(), "y", landing.getY(), "z", landing.getZ()));
+        int tx = north ? foot.getX() : foot.getX() - 1;
+        int ty = north ? foot.getY() - 1 : foot.getY();
+        out.put("bottomTile", Json.obj("x", tx, "y", ty, "z", foot.getZ()));
+        RoomDef lower = foot.getRoomDef();
+        RoomDef upper = landing.getRoomDef();
+        out.put("lowerRoom", lower == null ? null : lower.getName());
+        out.put("upperRoom", upper == null ? null : upper.getName());
+        return out;
+    }
+
     private static long edgeKey(IsoGridSquare a, IsoGridSquare b) {
         int minX = Math.min(a.getX(), b.getX());
         int minY = Math.min(a.getY(), b.getY());

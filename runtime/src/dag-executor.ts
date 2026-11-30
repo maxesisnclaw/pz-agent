@@ -1497,16 +1497,17 @@ export class DagExecutor {
   }
 
   /** Where a thing the plan names stands, from the bridge's own lists. */
-  private async resolveApproach(target: ApproachTarget, state: PlayerState): Promise<{ x: number; y: number } | { blocked: ActionOutcome }> {
+  private async resolveApproach(target: ApproachTarget, state: PlayerState): Promise<{ x: number; y: number; z?: number } | { blocked: ActionOutcome }> {
     const gone = (what: string, code = "object_not_found"): { blocked: ActionOutcome } => ({ blocked: { ok: false, event: "blocked", code, note: `现场找不到${what}` } });
     const withX = target.x !== undefined && target.y !== undefined;
-    if (target.z !== undefined && Math.round(target.z) !== state.z) return { blocked: { ok: false, event: "blocked", code: "other_floor", note: "目标不在这一层，先走楼梯" } };
-    if (target.kind === "point" || (withX && !target.key)) return { x: target.x!, y: target.y! };
+    // a target of another floor of the same building is fine: the cerebellum's navigator takes the stairs (bridge 0.7.0 3D A*)
+    const floor = target.z !== undefined && Math.round(target.z) !== state.z ? { z: Math.round(target.z) } : {};
+    if (target.kind === "point" || (withX && !target.key)) return { x: target.x!, y: target.y!, ...floor };
     const key = target.key!;
     switch (target.kind) {
       case "container": {
         const found = (await this.bridge.containers(24, { includeFloor: true, includeVehicles: true }).catch(() => null))?.containers.find((container) => container.containerKey === key);
-        return found ? { x: found.x, y: found.y } : gone(`${key} 这个容器`, "container_not_found");
+        return found ? { x: found.x, y: found.y, ...(found.z !== state.z ? { z: found.z } : {}) } : gone(`${key} 这个容器`, "container_not_found");
       }
       case "door": {
         const found = (await this.bridge.doors(24).catch(() => null))?.doors.find((door) => door.objectKey === key);
@@ -1528,7 +1529,7 @@ export class DagExecutor {
     const state = await this.state(signal);
     const spot = await this.resolveApproach(action.target, state);
     if ("blocked" in spot) return spot.blocked;
-    const result = await this.navigate("approach", { x: spot.x, y: spot.y }, { standoff: 1.0 }, signal, { arrived: "走到了跟前", what: "走过去" });
+    const result = await this.navigate("approach", { x: spot.x, y: spot.y, ...(spot.z !== undefined ? { z: spot.z } : {}) }, { standoff: 1.0 }, signal, { arrived: "走到了跟前", what: "走过去" });
     return { ok: result.ok, note: result.note, code: result.code, event: result.event };
   }
 
@@ -1572,7 +1573,7 @@ export class DagExecutor {
       state = await this.state(signal);
     }
     if (Math.hypot(home.x - state.x, home.y - state.y) > HOME_SPOT_RADIUS) {
-      const walked = await this.navigate("goto", { x: Math.floor(home.x), y: Math.floor(home.y) }, { arrivalRadius: 1.5, timeoutMs: 45_000 }, signal, { arrived: "回到安全屋了", what: "回安全屋" });
+      const walked = await this.navigate("goto", { x: Math.floor(home.x), y: Math.floor(home.y), ...(Number.isFinite(home.z) && home.z !== state.z ? { z: home.z } : {}) }, { arrivalRadius: 1.5, timeoutMs: 45_000 }, signal, { arrived: "回到安全屋了", what: "回安全屋" });
       return { ok: walked.ok, note: walked.note, code: walked.code, event: walked.event };
     }
     return { ok: true, note: "回到安全屋了" };
@@ -1588,9 +1589,9 @@ export class DagExecutor {
     const sneakBefore = state.sneaking;
     if (action.sneak === true && state.sneaking !== true) await this.bridge.sneak(true).catch(() => undefined);
     try {
-      if (action.z !== undefined && Math.round(action.z) !== state.z) return { ok: false, event: "blocked", code: "other_floor", note: "目标不在这一层，先走楼梯" };
       const params: Record<string, unknown> = { run: action.run === true, timeoutMs: 60_000, ...(action.arrivalRadius !== undefined ? { arrivalRadius: action.arrivalRadius } : {}) };
-      const result = await this.navigate("goto", { x: Math.floor(action.x), y: Math.floor(action.y) }, params, signal, { arrived: `走到了 ${action.x},${action.y}`, what: "走过去" });
+      const anchor = { x: Math.floor(action.x), y: Math.floor(action.y), ...(action.z !== undefined && Math.round(action.z) !== state.z ? { z: Math.round(action.z) } : {}) };
+      const result = await this.navigate("goto", anchor, params, signal, { arrived: `走到了 ${action.x},${action.y}`, what: "走过去" });
       return { ok: result.ok, note: result.note, code: result.code, event: result.event };
     } finally {
       if (action.sneak === true && sneakBefore === false) await this.bridge.sneak(false).catch(() => undefined);
