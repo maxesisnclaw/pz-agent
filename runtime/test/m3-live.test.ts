@@ -505,7 +505,9 @@ describe("stream page files", () => {
     expect(read("live.css")).toMatch(/html\s*{\s*font-size:\s*min\(1\.25vw,\s*2\.2222vh\)/);
     const sizes = [...css.matchAll(/font-size:\s*([\d.]+)rem/g)].map((match) => Number(match[1]));
     expect(Math.min(...sizes)).toBeGreaterThanOrEqual(0.7); // only the preview-only HUD labels are this small
-    expect(Math.max(...sizes)).toBeLessThanOrEqual(1.25);
+    // the biggest type on the page is the danmaku reply (25 px at 1920, 1.6667rem); everything else stays at or under 1.25rem
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(1.6667);
+    expect(sizes.filter((size) => size > 1.25)).toEqual([1.6667]);
     // top right: 290 px wide at 15 px type, 8 px from the top, 200 px from the right edge (10.4167% of 1920): right of it
     // the game's own speed strip (x 1750..1910, y 6..40) keeps every pixel; never anchored on the left
     expect(css).toMatch(/\.topbar\s*{[^}]*top:\s*0\.5333rem[^}]*right:\s*10\.4167%[^}]*width:\s*19\.3333rem/);
@@ -514,8 +516,10 @@ describe("stream page files", () => {
     expect(css).not.toMatch(/\.topbar\s*{[^}]*left:/);
     expect(css).not.toMatch(/\.topbar\s*{[^}]*grid-template-columns/);
     expect(css).not.toMatch(/\.topbar \.name\s*{[^}]*(text-overflow|overflow:\s*hidden)/); // the whole name is shown
-    // bottom right: 760 px wide (50.6667rem), right edge 40 px in (2.0833%), bottom edge 48 px up (4.4444% of 1080): x 1120..1880
-    expect(css).toMatch(/\.panel\s*{[^}]*right:\s*2\.0833%[^}]*bottom:\s*4\.4444%/);
+    // bottom right: 760 px wide (50.6667rem), right edge 40 px in (2.0833%), bottom edge 48 px up (4.4444% of 1080): x 1120..1880;
+    // the corner anchor is the one column `.br-stack` (the danmaku reply card above, the AI card under it)
+    expect(css).toMatch(/\.br-stack\s*{[^}]*right:\s*2\.0833%[^}]*bottom:\s*4\.4444%/);
+    expect(css).not.toMatch(/\.panel\s*{[^}]*(right|bottom):/);
     expect(0.044444 * 1080).toBeCloseTo(48, 0);
     expect(css).toMatch(/body\[data-mode="ai"\]\s+\.panel\.ai\s*{[^}]*width:\s*50\.6667rem/);
     expect(50.6667 * 15).toBeCloseTo(760, 0);

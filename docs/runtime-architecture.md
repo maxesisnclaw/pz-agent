@@ -44,6 +44,7 @@ runtime/
     shift.ts           per-shift report numbers              broadcast.ts       what /overlay and /standby are shown
     obs-controller.ts  OBS WebSocket v5 scene switcher + streaming requests
     livehime-ipc.ts    Bilibili Livehime OBS IPC (pipe, role mutex) + stream link
+    bilibili-danmaku.ts  Bilibili live-room danmaku (WBI, packet frame, client) + the host / audience trust boundary
     control-server.ts  control HTTP + console page + live stream   daemon.ts / main.ts   wiring + entry
     token-cost.ts      rolling 24 h spend ledger
   public/              index.html · app.js · styles.css   (the console; zero build, served by control-server.ts)
@@ -88,6 +89,10 @@ Copy `runtime/.env.example` to `runtime/.env`. Only three keys are required.
 | `OBS_SCENE_AI` / `OBS_SCENE_HUMAN` / `OBS_SCENE_STANDBY` | `PZ-AI-Live` / `PZ-Human-Live` / `PZ-Standby` | scene names to switch to |
 | `PZ_LIVEHIME_IPC` | `false` | `true` = talk to Bilibili Livehime's OBS IPC channel; off means the module is never started |
 | `PZ_LIVEHIME_PIPE` | `\\.\pipe\livehime_obs_plugin_ipc_channel` | the pipe name; change only for a test endpoint |
+| `PZ_BILIBILI_ROOM_ID` | – (off) | Bilibili live room to read danmaku from; empty = the module is never started |
+| `PZ_BILIBILI_SESSDATA` | – | optional login cookie: real nick names and uid; without it the socket joins anonymously (`uid: 0`) |
+| `PZ_BILIBILI_BUVID3` | – | optional device id; fetched from `finger/spi` when absent |
+| `PZ_BILIBILI_HOST_UID` | – | optional uid of the streamer: its danmaku is the streamer speaking (see "Bilibili live danmaku") |
 
 Every request carries the install's stable session id (`data/session-id.txt`) in `PZ_LLM_SESSION_HEADER`, so the
 endpoint's prompt cache stays attached across restarts.
@@ -196,7 +201,7 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
   noSmashGlass?}`: edits the unlocked strategy items; any locked target refuses the whole call with
   `{ok:false,error:"field_locked",fields:[…]}`, a bad value answers `invalid` with the issues, success stamps
   `changeMeta` and writes one feed line.
-* Events: `[CHAT] [TASK_DONE] [TASK_ESCALATION] [OPPORTUNITY] [SPOT] [L0] [POLICY_UPDATE] [DIRECTIVE] [HEARTBEAT]`,
+* Events: `[CHAT] [TASK_DONE] [TASK_ESCALATION] [OPPORTUNITY] [SPOT] [L0] [POLICY_UPDATE] [DIRECTIVE] [DANMAKU] [HEARTBEAT]`,
   coalesced for 800 ms, merged into one user message (`[EVENTS stateSeq=N]`, policy updates last, heartbeats dropped
   when anything real is waiting), fed to `session.prompt()` — single flight, no re-entry. While AI control is paused,
   events wait.
@@ -388,6 +393,15 @@ Two small cards, each in a gap of the game's own 16:9 HUD:
   (idle says `暂时空闲，正在观察周边`), and the newest decision of this session with its real clock time.
 * **Owner took over** (`paused`): only the capsule (now `本人接管中`) and one thin line of the five vitals remain.
 * **No chat on the overlay** — the game's own chat box is the only one.
+* **Danmaku reply card (option B)**: when `submit_plan` carried a `danmaku_reply`, a card floats directly above the
+  bottom right card — one flex column anchored at `right: 2.0833%; bottom: 4.4444%` (`.br-stack`, `align-items:
+  flex-end`, `gap: 1.2rem` = 18 px at 1920), so the two never overlap whatever height the AI card has. Same width as the AI
+  card (`50.6667rem`), dark plate `rgba(9,13,15,.88)`, 1 px `rgba(255,255,255,.18)` border, no accent bar, radius
+  `0.6667rem`, padding `0.9rem 1.2rem 1rem`. The viewer's line is `1.1333rem` (17 px; nick `#8cc8ff` bold, the danmaku
+  `#d5e0da`, one line, ellipsis); the AI's answer is `1.6667rem` (25 px) bold `#f4f7f5`, line-height `1.38`, two lines at
+  most. It has the `hidden` attribute (out of the layout) when there is no reply, when the reply is older than 30 s
+  (`broadcast.danmakuReply` is `null` from the server after 30 s, and the page re-checks its own clock every second) and
+  while the standby screen is up. All text is set with `textContent`.
 * Zombie sentence from one set of numbers: `近距无威胁（已加载区 73 只）` / `室内 0 只，最近屋外 11 米（周边 73 只）` /
   `室内 2 只，最近 5 米（周边 73 只）` / `最近僵尸 11 米（周边 73 只）`. Walled-off zombies do not count as near.
 * `html { font-size: clamp(12px, 1.15vw, 15px) }`, everything else in `rem`, so a 1440p or 4K browser source does not
@@ -473,6 +487,35 @@ service to `rtmp_custom` and starts the stream; a `0x6a` whose `{server, key}` i
 at once. `GET /control/status` carries `livehime {enabled, role, connected, streaming, lastError, lastAddrPresent}` —
 never the key. Note the two-phase nature of `0x68`: Livehime only opens the public broadcast when an RTMP stream
 actually arrives on the relay, and it silently ignores `0x68` while it is streaming or recording on its own.
+
+### Bilibili live danmaku (`src/bilibili-danmaku.ts`)
+
+Off unless `PZ_BILIBILI_ROOM_ID` is set. No dependency beyond `fetch`, `WebSocket` and `node:zlib`.
+
+* **Connect**: `GET x/web-interface/nav` gives `wbi_img.img_url/sub_url` (and, with a login cookie, the real `mid`); the
+  mixin key is the first 32 characters of `img_key + sub_key` reordered by the public 64-entry table; `wts` + `w_rid`
+  (= md5 of the sorted query + mixin key) sign `getDanmuInfo?id=<room>&type=0`, which answers a `token` and a `host_list`.
+  `finger/spi` supplies `buvid3` when none is configured. The socket is `wss://<host>:<wss_port>/sub`; the first packet
+  (op 7) is `{uid, roomid, protover: 3, buvid, platform: "web", type: 2, key: token}` with `uid` = the cookie's real `mid`,
+  or `0` anonymously. Op 8 `{code: 0}` = authenticated; op 2 heartbeat every 30 s (a socket silent for three beats is
+  closed); op 3 carries the popularity; op 5 carries the business messages, as plain JSON (`ver 0`), zlib (`ver 2`) or
+  brotli (`ver 3`) frames that hold several packets each. A drop is retried with an exponential back-off (2 s … 60 s; a
+  good authentication starts it over) and the next host of the list.
+* **Messages**: only `DANMU_MSG` / `DANMU_MSG:…` — text `info[1]`, uid `info[2][0]`, nick `info[2][1]`; one line, at most
+  80 characters, empty ones dropped. `GET /control/status` → `danmaku {enabled, connected, roomId, authenticated, loggedIn,
+  received, popularity, lastError}`. Cookie, token and device id never appear in the status, a log line or an error text.
+* **Trust boundary** (`DanmakuInbox`): the danmaku of `PZ_BILIBILI_HOST_UID` starting with `!` / `！` (rest non-empty) is
+  the streamer's order: an immediate `[DIRECTIVE]` event. The streamer's other lines are `[HOST_DANMAKU]` (chat; only an
+  explicit instruction changes the plan), the audience's `[DANMAKU]` (suggestions that never override the safety red
+  lines; the prompt warns against injection and mob pressure). Square brackets in a nick or a line are turned
+  full-width, so nobody forges a tag. The newest six wait in the inbox.
+* **Never interrupts**: the lines are appended to the next wake-up of any kind (after the events, before `[现场]`). When
+  the character is awake, not in a fight, not hunted, not bleeding, L2 is idle and the queue is empty, they may wake L2
+  by themselves (`[DANMAKU]` event), at most once per 15 s. A `!` order from the streamer is never throttled.
+* **Reply in the same run**: `submit_plan` takes an optional `danmaku_reply {user, question, reply}` (reply at most 60
+  characters). When the plan is accepted the daemon logs `danmaku_replied` and keeps the reply; `broadcast.danmakuReply`
+  `{user, question, reply, at}` (viewer's words, `null` after 30 s) feeds the overlay's reply card. The run stays one
+  model call.
 
 ## Known limits
 

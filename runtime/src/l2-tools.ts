@@ -24,6 +24,8 @@ export interface ToolDeps {
   viewSeq: () => number;
   /** True only while the batch that woke L2 carried a teammate's message or an owner directive (public chat stays silent otherwise). */
   chatAllowed?: () => boolean;
+  /** `submit_plan` carried a `danmaku_reply`: the live screen shows it (the callback cleans, stores and logs it). Returns what was stored. */
+  onDanmakuReply?: (raw: unknown) => unknown;
 }
 
 /**
@@ -75,6 +77,16 @@ export const SUBMIT_PLAN_DESCRIPTION = [
   ACTION_GRAMMAR,
 ].join("\n");
 
+/** `danmaku_reply` of `submit_plan`: one short spoken answer to one danmaku, shown big above the AI card. */
+const DANMAKU_REPLY_SCHEMA = Type.Object(
+  {
+    user: Type.String({ description: "弹幕发送者的昵称，照抄弹幕行里的" }),
+    question: Type.String({ description: "你回的那条弹幕原话，照抄，最多 80 字" }),
+    reply: Type.String({ description: "你的回复：简短口语中文，最多 60 个字，像玩家说话，不要工程术语" }),
+  },
+  { description: "可选。这次叫醒附了 [DANMAKU] 或 [HOST_DANMAKU] 弹幕、而且有一条值得顺口回一句时才填；没有要回的弹幕就整个省略。一次最多回一条" },
+);
+
 /** The exact schema the model sees for `submit_plan`; the benchmark sends this same object verbatim. */
 export const SUBMIT_PLAN_PARAMETERS = Type.Object({
   title: Type.String({ description: "这张图要做什么，一句中文，最多 12 个字（会显示在直播画面上）" }),
@@ -90,6 +102,7 @@ export const SUBMIT_PLAN_PARAMETERS = Type.Object({
         "这张图走完后、等你下一张图的那几秒，身体顺手做什么（不填=按所在位置自动：室内 tidy_home，室外 cautious_drift）：loot_more 在室内顺手继续翻身边没翻过的容器、把缺的衣鞋和更好的背包穿上 / tidy_home 在室内顺手关上敞开的门窗、在安全屋把多余战利品归箱 / cautious_drift 在室外贴边远离最近的僵尸慢步戒备（别在街心罚站）/ sit_rest 在室内坐下回耐力 / stand_still 原地警戒。新图一到立刻停手；僵尸贴身或流血会自动打断。",
     }),
   ),
+  danmaku_reply: Type.Optional(DANMAKU_REPLY_SCHEMA),
   nodes: Type.Array(
     Type.Object({
       id: Type.Optional(Type.String({ description: "这一步的 id，例如 n1；不写会自动按顺序补" })),
@@ -173,6 +186,8 @@ export function createGameTools(deps: ToolDeps): ToolDefinition[] {
       parameters: SUBMIT_PLAN_PARAMETERS,
       async execute(_id, params) {
         const result = await engine.submitPlan(params);
+        // the danmaku answered in passing goes to the live screen only once the plan itself went through (a refused plan is re-sent whole)
+        if (result.ok === true && params.danmaku_reply !== undefined) deps.onDanmakuReply?.(params.danmaku_reply);
         // An accepted plan is the whole answer of this run: the body is already walking it. Letting pi feed the tool
         // result back for a closing model call only buys one sentence of chatter, doubles the run's latency and cache
         // reads (measured live 2026-11-29: llmCalls=2 on every run). `terminate` ends the run after this batch; a

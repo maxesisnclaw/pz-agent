@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AlertLog } from "./alerts";
+import { BilibiliDanmaku, DanmakuInbox, danmakuWakeAllowed } from "./bilibili-danmaku";
 import { BridgeClient } from "./bridge-client";
 import { ChatOutbox } from "./chat";
 import type { RuntimeConfig } from "./config";
@@ -135,6 +136,7 @@ export async function startDaemon(config: RuntimeConfig) {
       onUsage: (model, usage) => tokenCost.record(model, usage),
       situation: () => engine.situationText(),
       vision: () => vision(),
+      danmaku: () => inbox.take(),
     });
     brainGeneration = generation;
     log("system_prompt_fingerprint", { generation, chars: session.systemPrompt.length, sha256: new Bun.CryptoHasher("sha256").update(session.systemPrompt).digest("hex") });
@@ -152,6 +154,16 @@ export async function startDaemon(config: RuntimeConfig) {
   });
   const outbox = new ChatOutbox(bridge, () => engine.actionBlock());
 
+  // live-room danmaku: the inbox is the trust boundary (host orders vs host chatter vs audience), the client only delivers lines to it
+  const inbox = new DanmakuInbox({
+    hostUid: config.bilibili.hostUid,
+    events,
+    stateSeq: () => engine.stateSeq,
+    canWake: () => danmakuWakeAllowed(engine.status(), engine.latestState(), { brainBusy: brain.isBusy, queued: events.size }),
+    log,
+  });
+  const danmaku = new BilibiliDanmaku({ config: config.bilibili, onMessage: (message) => inbox.ingest(message), log });
+
   // L2 is told about policy changes as an event at the end of its next batch; its own edits need no echo
   policy.onChange((change) => {
     log("policy_changed", { version: change.next.version, changedKeys: change.changedKeys, source: change.source });
@@ -167,6 +179,7 @@ export async function startDaemon(config: RuntimeConfig) {
     feed: engine.feed,
     viewSeq: () => brain.viewSeq,
     chatAllowed: () => brain.chatAllowedForRun,
+    onDanmakuReply: (raw) => inbox.recordReply(raw),
   });
 
   brain = await startBrain(ledger.generation);
@@ -186,6 +199,8 @@ export async function startDaemon(config: RuntimeConfig) {
     server.stop(true);
     clearInterval(obsTimer);
     clearInterval(cycleTimer);
+    clearInterval(danmakuTimer);
+    danmaku.stop();
     livehimeIpc.stop();
     obs.stop();
     await engine.stop();
@@ -294,12 +309,16 @@ export async function startDaemon(config: RuntimeConfig) {
     shift: engine.shift,
     obs,
     livehime,
+    danmaku: { status: () => danmaku.status(), reply: () => inbox.currentReply() },
     log,
     cost24h: () => tokenCost.window24h(),
     generation: () => cycle.status() as GenerationStatus,
     shutdown: () => void shutdown(),
   });
   const cycleTimer = setInterval(() => void cycle.tick(), 1_000);
+  // a safe, idle moment with danmaku waiting may wake L2 on its own (throttled inside the inbox); a room-less config opens nothing
+  const danmakuTimer = setInterval(() => inbox.tick(), 2_000);
+  danmaku.start();
   engine.start();
   brain.start();
   log("daemon_started", { control: `${config.controlHost}:${config.controlPort}`, bridge: config.bridgeUrl, model: config.llm.model, tickMs: config.tickMs, generation: brainGeneration });

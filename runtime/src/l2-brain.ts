@@ -237,6 +237,11 @@ export class L2Brain {
        * than its own timeout; the wake-up goes out without a picture when it has none.
        */
       vision?: () => Promise<PromptImage[] | undefined>;
+      /**
+       * Live-room danmaku waiting for this wake-up (`[HOST_DANMAKU]` / `[DANMAKU]` lines), taken and emptied. It rides along
+       * with whatever woke the brain and never wakes it on its own here (the inbox decides when a safe moment may).
+       */
+      danmaku?: () => string | null;
     },
   ) {
     this.options = { ...DEFAULT_BRAIN_OPTIONS, ...deps.options };
@@ -340,10 +345,15 @@ export class L2Brain {
     this.log("l2_run_start", { kinds: batch.kinds, stateSeq: batch.stateSeq, text: batch.text });
     let error: string | undefined;
     let promptText = batch.text;
+    const danmaku = this.deps.danmaku?.();
+    if (danmaku) {
+      promptText = `${batch.text}\n\n${danmaku}`;
+      this.log("danmaku_attached", { lines: danmaku.split("\n").length - 1 });
+    }
     if (this.deps.situation) {
       try {
         const picture = await this.deps.situation();
-        if (picture) promptText = `${batch.text}\n\n[现场]\n${picture}`;
+        if (picture) promptText = `${promptText}\n\n[现场]\n${picture}`;
       } catch (caught) {
         this.log("situation_failed", { error: (caught as Error).message });
       }

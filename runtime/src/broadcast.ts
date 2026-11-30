@@ -139,6 +139,16 @@ export interface BroadcastView {
   /** Model spend of the last 24 h, and which generation is running (with its respawn countdown once dead). */
   cost24h: CostWindow | null;
   generation: GenerationStatus | null;
+  /** The danmaku the model answered most recently, null once it has been up for 30 s (or when there is none). */
+  danmakuReply: DanmakuReplyView | null;
+}
+
+/** A live-room danmaku the model answered: shown big above the AI card for 30 s, in the viewer's words. `at` is the real time it was written. */
+export interface DanmakuReplyView {
+  user: string;
+  question: string;
+  reply: string;
+  at: number;
 }
 
 const GOAL_LABELS = { scavenge: "搜刮周边民宅", organize: "整理基地仓库", rest: "在家休息恢复" } as const;
@@ -194,6 +204,8 @@ export interface BroadcastInput {
   cost24h?: CostWindow | null;
   /** Generation, respawn countdown and the four-column brief. */
   generation?: GenerationStatus | null;
+  /** The newest danmaku the model answered (see `DanmakuInbox.currentReply`); dropped here too once it is older than 30 s. */
+  danmakuReply?: DanmakuReplyView | null;
   now?: number;
 }
 
@@ -271,5 +283,14 @@ export function buildBroadcast(input: BroadcastInput): BroadcastView {
     shift,
     cost24h: input.cost24h ?? null,
     generation: input.generation ?? null,
+    danmakuReply: shownReply(input.danmakuReply ?? null, now),
   };
+}
+
+/** The reply card's text in the viewer's words (no engine terms, metres), or null once it is older than 30 s. */
+export const DANMAKU_REPLY_SHOWN_MS = 30_000;
+function shownReply(reply: DanmakuReplyView | null, now: number): DanmakuReplyView | null {
+  if (!reply || now - reply.at > DANMAKU_REPLY_SHOWN_MS) return null;
+  const words = scrubTerms(viewerText(reply.reply));
+  return words ? { user: reply.user, question: reply.question, reply: words, at: reply.at } : null;
 }

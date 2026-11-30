@@ -10,7 +10,8 @@ import type { ExploredBuildings } from "./explored";
 import type { FeedLog } from "./feed";
 import type { L1Engine } from "./l1-engine";
 import type { BrainSurface } from "./l2-brain";
-import { buildBroadcast } from "./broadcast";
+import { buildBroadcast, type DanmakuReplyView } from "./broadcast";
+import type { DanmakuStatus } from "./bilibili-danmaku";
 import type { GenerationStatus } from "./generations";
 import { silentLog, type LogFn } from "./infra";
 import type { ObsController } from "./obs-controller";
@@ -44,6 +45,8 @@ export interface ControlDeps {
   obs?: ObsController;
   /** Livehime IPC and the streaming link behind `/control/stream/*`; absent = those routes answer 501. */
   livehime?: LivehimeLink;
+  /** Bilibili live-room danmaku: the connection's state (`/control/status` → `danmaku`) and the reply card the overlay shows; absent = off. */
+  danmaku?: { status: () => DanmakuStatus; reply: () => DanmakuReplyView | null };
   log?: LogFn;
   /** Called by POST /control/shutdown after the reply has been sent. */
   shutdown?: () => void;
@@ -124,6 +127,7 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
   const publicDir = deps.publicDir ?? join(RUNTIME_ROOT, "public");
   const statusIntervalMs = deps.statusIntervalMs ?? 2_000;
   const livehimeOff: LivehimeStreamStatus = { enabled: false, role: "idle", connected: false, streaming: false, lastError: null, lastAddrPresent: false };
+  const danmakuOff: DanmakuStatus = { enabled: false, connected: false, roomId: null, authenticated: false, loggedIn: false, received: 0, popularity: null, lastError: null };
 
   // ---- nearby houses (cached: the radar and the buildings route share one bridge call) ----------------------------------
   let buildingsCache: { at: number; list: BuildingEntry[]; radius: number } = { at: 0, list: [], radius: 0 };
@@ -154,10 +158,12 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
       radar: buildRadar(state, current, buildingsCache.list, explored),
       task: engineStatus.task ? { kind: engineStatus.task.kind, label: currentActionLabel(engineStatus.task), startedAt: engineStatus.task.startedAt } : null,
       alertsUnread: alerts.unread().length,
-      broadcast: buildBroadcast({ status: engineStatus, state, policy: current, feed: feed.recent(120), explored, shift: shift.summary(), cost24h, generation }),
+      broadcast: buildBroadcast({ status: engineStatus, state, policy: current, feed: feed.recent(120), explored, shift: shift.summary(), cost24h, generation, danmakuReply: deps.danmaku?.reply() ?? null }),
       obs: obs ? obs.status() : { enabled: false, connected: false, currentScene: null, targetScene: null },
       /** Livehime link state; the stream key itself is never part of it. */
       livehime: livehime ? livehime.status() : livehimeOff,
+      /** Live-room danmaku link (no cookie, no token in it). */
+      danmaku: deps.danmaku ? deps.danmaku.status() : danmakuOff,
       /** Model spend of the last 24 h (`token-usage.jsonl`), and the generation/respawn state. */
       cost24h,
       generation,

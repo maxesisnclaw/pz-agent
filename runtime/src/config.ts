@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadBilibiliConfig, type BilibiliConfig } from "./bilibili-danmaku";
 import type { LlmConfig } from "./llm";
 import { loadLivehimeConfig, type LivehimeConfig } from "./livehime-ipc";
 import { loadObsConfig, type ObsConfig } from "./obs-controller";
@@ -56,6 +57,8 @@ export interface RuntimeConfig {
   visionCapture: boolean;
   /** Bilibili Livehime IPC link; `livehime.enabled` false = the module stays idle and touches nothing. */
   livehime: LivehimeConfig;
+  /** Bilibili live-room danmaku (`PZ_BILIBILI_*`); `bilibili.roomId` null = the module stays idle and opens nothing. */
+  bilibili: BilibiliConfig;
 }
 
 const numberOr = (value: string | undefined, fallback: number): number => {
@@ -111,5 +114,6 @@ export function loadConfig(envOverrides: Record<string, string | undefined> = {}
     obs: loadObsConfig(read),
     visionCapture: trimmed("PZ_VISION_CAPTURE") !== "false",
     livehime: loadLivehimeConfig(read),
+    bilibili: loadBilibiliConfig(read),
   };
 }

@@ -180,8 +180,34 @@ export function capsuleText(broadcast) {
   return Number.isFinite(generation) && generation >= 1 ? `第 ${generation} 代 · ${broadcast.header.statusLabel}` : broadcast.header.statusLabel;
 }
 
+/** A danmaku reply stays up this long after the model wrote it (the server drops it at the same age). */
+export const DANMAKU_SHOWN_MS = 30000;
+
+/**
+ * The danmaku reply card's content, or null when there is nothing to show: no reply, an unreadable one, or one older than
+ * 30 seconds. `now` is the viewer's clock (the page and the daemon run on the same machine).
+ */
+export function danmakuCard(broadcast, now = Date.now()) {
+  const card = broadcast?.danmakuReply;
+  if (!card || typeof card.reply !== "string" || card.reply.trim() === "") return null;
+  if (typeof card.at === "number" && now - card.at > DANMAKU_SHOWN_MS) return null;
+  return { user: String(card.user ?? "观众"), question: String(card.question ?? ""), reply: card.reply.trim() };
+}
+
+/** Fills the card above the AI card, or hides it (`hidden`: it leaves the layout, the AI card stays where it is). Text only, never parsed as HTML. */
+export function renderDanmakuCard(doc, broadcast, now = Date.now()) {
+  const box = doc.getElementById("dm-card");
+  if (!box) return;
+  const card = danmakuCard(broadcast, now);
+  box.hidden = card === null;
+  if (!card) return;
+  doc.getElementById("dm-user").textContent = card.user;
+  doc.getElementById("dm-text").textContent = card.question;
+  doc.getElementById("dm-reply").textContent = card.reply;
+}
+
 /** Paints one broadcast picture. `root` is the document; everything is plain text, nothing from the server is parsed as HTML. */
-export function renderOverlay(doc, broadcast) {
+export function renderOverlay(doc, broadcast, now = Date.now()) {
   const body = doc.body;
   const hidden = broadcast.mode === "standby"; // the standby screen is up: nothing of the game may linger here
   body.dataset.mode = hidden ? "hidden" : broadcast.header.paused ? "human" : "ai";
@@ -191,8 +217,12 @@ export function renderOverlay(doc, broadcast) {
   $("ov-status").textContent = capsuleText(broadcast);
   $("ov-clock").textContent = gameClockText(broadcast.header.gameDay, broadcast.header.clock);
   $("ov-region").textContent = broadcast.header.region || "未知";
-  if (hidden) return;
+  if (hidden) {
+    renderDanmakuCard(doc, { danmakuReply: null }, now);
+    return;
+  }
 
+  renderDanmakuCard(doc, broadcast, now);
   renderVitals(doc, $("ov-vitals"), broadcast.vitals);
   renderVitals(doc, $("hm-vitals"), broadcast.vitals);
   renderCost(doc, broadcast.cost24h);
@@ -211,6 +241,7 @@ function start() {
   if (new URLSearchParams(location.search).get("preview") === "1") doc.body.classList.add("preview");
   const token = tokenFromLocation(location.search, localStorage.getItem(TOKEN_KEY) || "");
   let lastAt = 0;
+  let lastBroadcast = null;
   const problem = (text) => {
     note.textContent = text;
     note.hidden = false;
@@ -221,6 +252,7 @@ function start() {
     onStatus: (data) => {
       lastAt = Date.now();
       note.hidden = true;
+      lastBroadcast = data.broadcast;
       renderOverlay(doc, data.broadcast);
     },
     onProblem: problem,
@@ -229,6 +261,10 @@ function start() {
   setInterval(() => {
     if (lastAt && Date.now() - lastAt > STALE_MS) doc.body.dataset.mode = "hidden";
   }, 2000);
+  // the danmaku reply goes away 30 s after it was written even when no new picture arrives to say so
+  setInterval(() => {
+    if (lastBroadcast) renderDanmakuCard(doc, lastBroadcast);
+  }, 1000);
   // the little line under the active step follows the real box: a window resize moves it
   globalThis.addEventListener?.("resize", () => alignAnchor(doc));
 }

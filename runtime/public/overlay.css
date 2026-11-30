@@ -143,12 +143,22 @@ body[data-mode="hidden"] .topbar {
   display: none;
 }
 
-/* ---- bottom right: the cards ---- */
-.panel {
+/* ---- bottom right: one column anchored in the corner. The danmaku reply card (when there is one) floats above the AI card
+   with an 18 px gap (1.2rem at 15 px type): the stack grows upwards from the corner, so the two never overlap, whatever
+   height the AI card has ---- */
+.br-stack {
   position: absolute;
-  display: none;
   right: 2.0833%;
   bottom: 4.4444%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1.2rem;
+}
+
+.panel {
+  position: relative;
+  display: none;
   background: var(--panel);
   border: 1px solid var(--edge);
   border-radius: 0.6667rem;
@@ -561,4 +571,64 @@ body[data-mode="human"] .panel.human {
   background: rgba(255, 255, 255, 0.16);
   font-size: 0.8rem;
   font-weight: 700;
+}
+
+/* ---- the danmaku reply card (approved v2, option B): right above the AI card, same width, right-aligned. A dark plate
+   with a thin border and no accent bar; the viewer's line is small, the AI's answer is the big one. Hidden (and out of
+   the layout) when there is no reply or it is older than 30 s. ---- */
+.dm-card {
+  display: none;
+  box-sizing: border-box;
+  width: 50.6667rem;
+  padding: 0.9rem 1.2rem 1rem;
+  background: rgba(9, 13, 15, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 0.6667rem;
+  box-shadow: 0 0.5rem 1.4rem rgba(0, 0, 0, 0.38);
+}
+
+body[data-mode="ai"] .dm-card:not([hidden]) {
+  display: block;
+}
+
+.dm-card p {
+  margin: 0;
+}
+
+.dm-q {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  font-size: 1.1333rem;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.dm-q .dm-user {
+  flex: none;
+  max-width: 14rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #8cc8ff;
+  font-weight: 700;
+}
+
+.dm-q .dm-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #d5e0da;
+}
+
+.dm-a {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  margin-top: 0.4rem;
+  overflow: hidden;
+  color: #f4f7f5;
+  font-size: 1.6667rem;
+  font-weight: 700;
+  line-height: 1.38;
+  overflow-wrap: anywhere;
 }

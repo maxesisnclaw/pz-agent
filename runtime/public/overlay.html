@@ -30,6 +30,13 @@
       </div>
     </header>
 
+    <!-- bottom right: one column, anchored in the corner; the danmaku reply card always floats 18 px above the AI card, whatever height that card has -->
+    <div class="br-stack" id="br-stack">
+      <section class="dm-card" id="dm-card" aria-label="弹幕回复" hidden>
+        <p class="dm-q"><b class="dm-user" id="dm-user"></b><span class="dm-text" id="dm-text"></span></p>
+        <p class="dm-a" id="dm-reply"></p>
+      </section>
+
     <section class="panel ai" id="panel-ai" aria-label="AI 操作面板">
       <div class="cost" id="ov-cost">
         <div class="money"><small>AI 近 24h 花费</small><b class="num" id="ov-cny"></b></div>
@@ -65,6 +72,7 @@
     <section class="panel human" id="panel-human" aria-label="本人接管中">
       <div class="vitals" id="hm-vitals"></div>
     </section>
+    </div>
   </main>
   <div class="note" id="ov-note" hidden></div>
   <script type="module" src="/overlay.js"></script>

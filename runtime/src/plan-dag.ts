@@ -189,6 +189,8 @@ export interface PlanSubmission {
   defaultWhileThinking: WhileThinkingAction;
   /** What the body does after the last step while the next plan is being written (`DmnAction`; left out = by where it stands). */
   dmn?: string;
+  /** A viewer's danmaku answered in passing (`[DANMAKU]` / `[HOST_DANMAKU]` wake-ups only; left out otherwise). The plan itself ignores it: the tool hands it to the screen. */
+  danmaku_reply?: { user: string; question: string; reply: string };
   nodes: unknown[];
 }
 
