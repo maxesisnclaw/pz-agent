@@ -47,13 +47,45 @@ export function logLine(event: string, data: Record<string, unknown> = {}): stri
   return JSON.stringify(entry);
 }
 
-/** JSON-lines logger: every entry is appended to `file` and mirrored to the console. */
+/**
+ * JSON-lines logger: every entry is appended to `file` and mirrored to the console. Logging never throws: on Windows an
+ * external reader (tail, an editor, an antivirus scan) can hold the file and `appendFileSync` fails with EBUSY, which
+ * used to surface as an unhandledRejection out of the plan loop / the L2 main loop (soak-061). The write is retried once
+ * and then dropped; the console mirror still carries the line.
+ */
 export function createLogger(file: string | null, mirror = true): LogFn {
-  if (file) mkdirSync(dirname(file), { recursive: true });
+  if (file) {
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+    } catch {
+      /* the appends below are individually guarded */
+    }
+  }
   return (event, data = {}) => {
-    const line = logLine(event, data);
-    if (file) appendFileSync(file, `${line}\n`, "utf8");
-    if (mirror) console.log(line);
+    let line: string;
+    try {
+      line = logLine(event, data);
+    } catch {
+      line = JSON.stringify({ t: new Date().toISOString(), event, log_error: "unserializable payload" });
+    }
+    if (file) {
+      try {
+        appendFileSync(file, `${line}\n`, "utf8");
+      } catch {
+        try {
+          appendFileSync(file, `${line}\n`, "utf8");
+        } catch {
+          /* a log line is never worth a crash */
+        }
+      }
+    }
+    if (mirror) {
+      try {
+        console.log(line);
+      } catch {
+        /* a closed stdout is not a reason to stop either */
+      }
+    }
   };
 }
 
