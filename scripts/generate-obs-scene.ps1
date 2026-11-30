@@ -83,13 +83,18 @@ function New-SceneItem([int]$itemId, $source, [bool]$fitToCanvas) {
 $game = New-Source 'game_capture' 'PZ-Game' ([ordered]@{ capture_mode = 'window'; window = 'Project Zomboid:LWJGL:ProjectZomboid64.exe'; priority = 1; capture_cursor = $false; allow_transparency = $false })
 $overlay = New-Source 'browser_source' 'PZ-Overlay' ([ordered]@{ url = "$BaseUrl/overlay?token=$encodedToken"; width = $Width; height = $Height; fps = 30; css = ''; is_local_file = $false; reroute_audio = $false; restart_when_active = $false; shutdown = $false })
 $standbyPage = New-Source 'browser_source' 'PZ-Standby-Page' ([ordered]@{ url = "$BaseUrl/standby?token=$encodedToken"; width = $Width; height = $Height; fps = 30; css = ''; is_local_file = $false; reroute_audio = $false; restart_when_active = $false; shutdown = $false })
+# the game's own sound and nothing else (never the desktop mix: other programs' notification sounds must not reach the stream);
+# application audio capture bound to the Project Zomboid window, audible, about -4 dB
+$audio = New-Source 'wasapi_process_output_capture' 'PZ-Audio' ([ordered]@{ window = 'Project Zomboid:GLFW30:java.exe'; priority = 2 })
+$audio.mixers = 255
+$audio.volume = 0.6309573650360107
 
 function New-Scene([string]$name, $items) {
   $scene = New-Source 'scene' $name ([ordered]@{ custom_size = $false; id_counter = @($items).Count; items = @($items) })
   $scene.hotkeys = [ordered]@{ 'OBSBasic.SelectScene' = @() }
   return $scene
 }
-$aiScene = New-Scene $sceneAi @((New-SceneItem 1 $game $true), (New-SceneItem 2 $overlay $false))
+$aiScene = New-Scene $sceneAi @((New-SceneItem 1 $game $true), (New-SceneItem 2 $overlay $false), (New-SceneItem 3 $audio $false))
 $humanScene = New-Scene $sceneHuman @((New-SceneItem 1 $game $true), (New-SceneItem 2 $overlay $false))
 $standbyScene = New-Scene $sceneStandby @((New-SceneItem 1 $standbyPage $false))
 
@@ -105,7 +110,7 @@ $collection = [ordered]@{
   saved_projectors = @()
   scaling_enabled = $false
   scene_order = @([ordered]@{ name = $sceneAi }, [ordered]@{ name = $sceneHuman }, [ordered]@{ name = $sceneStandby })
-  sources = @($game, $overlay, $standbyPage, $aiScene, $humanScene, $standbyScene)
+  sources = @($game, $overlay, $standbyPage, $audio, $aiScene, $humanScene, $standbyScene)
   transition_duration = 300
   transitions = @()
   version = 2
