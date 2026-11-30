@@ -1153,12 +1153,16 @@ describe("fixes from the real screenshots", () => {
     await brain.autopsy("facts");
     expect(decisions()).toHaveLength(0); // the answer went into the report parser only
 
+    // the dead life's brain is retired after its autopsy (the next generation starts a new one): a fresh brain closes a run normally
+    await brain.stop();
+    const next = new L2Brain({ session, engine: rig.engine, events: rig.events, policy: rig.policy, feed: rig.engine.feed });
+    next.start();
     reply = "翻完厨房的柜子，回客厅把水补上";
     rig.events.push({ kind: "CHAT", text: "阿狸: 还在吗", stateSeq: 1, at: Date.now() });
-    brain.kick();
+    next.kick();
     await until(() => decisions().length === 1, 3_000, "closing sentence in the feed");
     expect(decisions()[0]!.text).toBe(reply); // an ordinary closing sentence still is one
-    await brain.stop();
+    await next.stop();
   });
 
   test("a new life does not inherit the last one's decision: beginSession cuts the session at the newest feed line", async () => {

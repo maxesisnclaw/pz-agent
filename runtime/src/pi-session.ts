@@ -87,6 +87,7 @@ export async function createPiBrainSession(options: PiSessionOptions): Promise<B
       });
     },
     dispose: () => session.dispose(),
+    abort: () => session.abort(),
   };
 }
 

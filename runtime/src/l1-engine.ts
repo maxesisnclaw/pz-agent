@@ -117,6 +117,8 @@ export interface EngineStatus {
   multiplayer: boolean;
   /** The character is dead; the next generation is the respawn controller's business. */
   dead: boolean;
+  /** The game's own `playerDead` reading from the last health answer (true from the moment of death until the session is torn down). */
+  playerDead: boolean;
   paused: boolean;
   loggedOut: boolean;
   stateSeq: number;
@@ -218,7 +220,7 @@ export class L1Engine {
   }
 
   private emitChange(): void {
-    const key = [this.bridgeReachable, this.lastHealth?.inGame, this.lastHealth?.gameState, this.paused, this.loggedOut, this.online].join("|");
+    const key = [this.bridgeReachable, this.lastHealth?.inGame, this.lastHealth?.gameState, this.paused, this.loggedOut, this.online, this.dead, this.lastHealth?.playerDead === true].join("|");
     if (key === this.lastChangeKey) return;
     this.lastChangeKey = key;
     for (const listener of this.changeListeners) {
@@ -289,6 +291,7 @@ export class L1Engine {
       gameState: this.lastHealth?.gameState ?? "unknown",
       multiplayer: this.multiplayer,
       dead: this.dead,
+      playerDead: this.lastHealth?.playerDead === true,
       paused: this.paused,
       loggedOut: this.loggedOut,
       stateSeq: this.stateSeq,
@@ -878,7 +881,9 @@ export class L1Engine {
       .filter((item) => item.tag === "task" || item.tag === "decision")
       .slice(-8)
       .map((item) => item.text);
-    this.pushEvent("L0", `角色阵亡：${cause}`, "l0:death");
+    // Single player: the cause goes to the autopsy through `onDeath` (one clean call). A "[L0] 角色阵亡" wake-up for the dead
+    // character's old L2 session only made it think for another half minute about a life that was already over.
+    if (this.multiplayer) this.pushEvent("L0", `角色阵亡：${cause}`, "l0:death");
     try {
       await this.deps.onDeath?.({
         name: shift.lastKnown.name,

@@ -35,6 +35,8 @@ export interface BrainSession {
   subscribe(listener: (event: SessionNote) => void): () => void;
   readonly systemPrompt: string;
   dispose(): void;
+  /** Abort the run in flight (the model call and its tool loop) and wait until the session is idle. Optional: tests may omit it. */
+  abort?(): Promise<void>;
 }
 
 export interface BackgroundCompactionRequest {
@@ -199,6 +201,8 @@ export class L2Brain {
   private safePointTimer: ReturnType<typeof setTimeout> | null = null;
   private busy = false;
   private disposed = false;
+  /** The character is dead and the autopsy has taken over: no new wake-ups for this (soon to be replaced) brain. */
+  private dying = false;
   private needRestCompact: { reason: string; since: number; retryAfter?: number } | null = null;
   private viewSeqValue = 0;
   /** True while the batch being handled carries a teammate's chat line or an owner directive. */
@@ -288,7 +292,7 @@ export class L2Brain {
   // ---- event loop ------------------------------------------------------------------------------------------------
 
   private wake(): void {
-    if (this.disposed || this.coalesceTimer) return;
+    if (this.disposed || this.dying || this.coalesceTimer) return;
     this.coalesceTimer = setTimeout(() => {
       this.coalesceTimer = null;
       void this.drain();
@@ -313,7 +317,7 @@ export class L2Brain {
     if (this.busy || this.disposed) return;
     this.busy = true;
     try {
-      while (!this.disposed && this.deps.events.size > 0) {
+      while (!this.disposed && !this.dying && this.deps.events.size > 0) {
         if (this.deps.engine.isPaused) break; // the owner is playing; events wait (heartbeats are stale by then)
         // a run boundary: a finished background summary is swapped in here, before the next wake-up is built on the old context
         this.commitBackground();
@@ -328,7 +332,7 @@ export class L2Brain {
       this.afterRun();
       this.releaseIdleWaiters();
     }
-    if (!this.disposed && this.deps.events.size > 0 && !this.deps.engine.isPaused) this.wake();
+    if (!this.disposed && !this.dying && this.deps.events.size > 0 && !this.deps.engine.isPaused) this.wake();
   }
 
   /** Call after the owner resumes AI control so queued events are processed. */
@@ -371,9 +375,12 @@ export class L2Brain {
       if (images && images.length > 0) await this.deps.session.prompt(promptText, images);
       else await this.deps.session.prompt(promptText);
     } catch (caught) {
-      error = (caught as Error).message;
-      this.lastError = error;
-      this.decisions.push({ at: new Date().toISOString(), kind: "error", text: error });
+      // a run the death aborted is not an error of the model
+      if (!this.dying) {
+        error = (caught as Error).message;
+        this.lastError = error;
+        this.decisions.push({ at: new Date().toISOString(), kind: "error", text: error });
+      }
     }
     const run = this.currentRun;
     this.currentRun = null;
@@ -566,6 +573,24 @@ export class L2Brain {
    * `parseAutopsy` and only a valid report is stored — a failure here never blocks the next generation.
    */
   async autopsy(facts: string): Promise<string> {
+    // The life is over: whatever the old session was still thinking about (a plan, a few more tool calls that all bounce off
+    // a dead character) is worthless and used to cost 70+ s before the autopsy could even start. Stop it, drop what was queued
+    // for it, and let nothing wake it again; the autopsy then runs at once on the same context.
+    this.dying = true;
+    if (this.coalesceTimer) {
+      clearTimeout(this.coalesceTimer);
+      this.coalesceTimer = null;
+    }
+    const dropped = this.deps.events.drain().length;
+    const wasBusy = this.busy;
+    if (wasBusy && this.deps.session.abort) {
+      try {
+        await this.deps.session.abort();
+      } catch (error) {
+        this.log("autopsy_abort_failed", { error: (error as Error).message });
+      }
+    }
+    this.log("autopsy_takeover", { wasBusy, droppedEvents: dropped });
     await this.whenIdle();
     const started = Date.now();
     this.busy = true;

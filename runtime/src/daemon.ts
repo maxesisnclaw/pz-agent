@@ -218,7 +218,9 @@ export async function startDaemon(config: RuntimeConfig) {
   const obs = new ObsController({ config: config.obs, log });
   const pushScene = () => {
     const status = engine.status();
-    obs.update({ bridgeReachable: status.bridgeReachable, inGame: status.inGame, gameState: status.gameState, loggedOut: status.loggedOut, paused: status.paused });
+    // the countdown after a death keeps the game in `IngameState` (`playerDead`): the stream stays on the standby screen all the way to the new character
+    const dead = Boolean(status.dead || cycle.status().dead || status.playerDead);
+    obs.update({ bridgeReachable: status.bridgeReachable, inGame: status.inGame, gameState: status.gameState, loggedOut: status.loggedOut, paused: status.paused, dead });
   };
   obs.update({ bridgeReachable: false, inGame: false, gameState: "unknown", loggedOut: false, paused: false });
   engine.onChange(pushScene);

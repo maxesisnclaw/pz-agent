@@ -45,7 +45,7 @@ export interface RuntimeConfig {
   compactKeepRecentTokens: number;
   heartbeatMs: number;
   tickMs: number;
-  /** Death → new world countdown (`PZ_RESPAWN_DELAY_MS`); the ledger default is five minutes. */
+  /** Death → new world countdown (`PZ_RESPAWN_DELAY_MS`); the default is 30 seconds. */
   respawnDelayMs: number;
   /** Per-million-token prices of the configured model, for the rolling 24 h spend figure. */
   price: TokenPrice;
@@ -105,7 +105,7 @@ export function loadConfig(envOverrides: Record<string, string | undefined> = {}
     compactKeepRecentTokens: numberOr(read("PZ_COMPACT_KEEP_RECENT_TOKENS"), 4000),
     heartbeatMs: numberOr(read("PZ_HEARTBEAT_MS"), 10 * 60_000),
     tickMs: numberOr(read("PZ_TICK_MS"), 350),
-    respawnDelayMs: numberOr(read("PZ_RESPAWN_DELAY_MS"), 300_000),
+    respawnDelayMs: numberOr(read("PZ_RESPAWN_DELAY_MS"), 30_000),
     price: {
       inputPerM: numberOr(read("PZ_PRICE_INPUT_PER_M"), 0),
       outputPerM: numberOr(read("PZ_PRICE_OUTPUT_PER_M"), 0),

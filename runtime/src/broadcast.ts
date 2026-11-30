@@ -212,7 +212,7 @@ export interface BroadcastInput {
 export function buildBroadcast(input: BroadcastInput): BroadcastView {
   const { status, state, policy, feed, shift } = input;
   const now = input.now ?? Date.now();
-  const mode = sceneKindFor({ bridgeReachable: status.bridgeReachable, inGame: status.inGame, gameState: status.gameState, loggedOut: status.loggedOut, paused: status.paused });
+  const mode = sceneKindFor({ bridgeReachable: status.bridgeReachable, inGame: status.inGame, gameState: status.gameState, loggedOut: status.loggedOut, paused: status.paused, dead: status.dead || input.generation?.dead === true });
   const view = buildCharacterView(status, state, policy);
   const name = view.name ?? shift.lastKnown.name;
 

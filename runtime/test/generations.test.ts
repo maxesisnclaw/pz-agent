@@ -226,8 +226,8 @@ describe("the four-column evolution ledger", () => {
   });
 });
 
-describe("death → 5 minute countdown → a brand-new world", () => {
-  test("the countdown is five minutes and only then runs logout → new world → loading → click → in game", async () => {
+describe("death → 30 second countdown → a brand-new world", () => {
+  test("the countdown is 30 s; the logout starts with it and only then comes new world → loading → click → in game", async () => {
     let clock = 1_000_000;
     const ledger = new EvolutionLedger(null);
     ledger.advanceGeneration(1);
@@ -237,10 +237,11 @@ describe("death → 5 minute countdown → a brand-new world", () => {
     const status = await cycle.onDeath(death(1), autopsy);
     expect(status.dead).toBe(true);
     expect(status.countdownEndsAt).toBe(clock + DEFAULT_RESPAWN_DELAY_MS);
-    expect(status.countdownRemainingSec).toBe(300);
+    expect(status.countdownRemainingSec).toBe(30);
     expect(port.steps.filter((step) => step.startsWith("standby"))).toHaveLength(1);
-    // OBS is already on standby; nothing of the respawn has run yet
-    expect(port.steps.some((step) => step.startsWith("safeLogout"))).toBe(false);
+    // the stream is on standby and the game is already on its way to the main menu; nothing of the new world has run yet
+    expect(port.steps.filter((step) => step.startsWith("safeLogout"))).toEqual(["safeLogout:generation 1 is dead"]);
+    expect(port.steps.some((step) => step.startsWith("newSingleplayer"))).toBe(false);
     expect(status.evolution.champions).toHaveLength(1);
     expect(status.evolution.pitfalls[0]).toContain("第 1 代");
 
@@ -251,6 +252,7 @@ describe("death → 5 minute countdown → a brand-new world", () => {
 
     clock += 1;
     await cycle.tick();
+    // one logout only (the early one); the new world starts the moment the countdown is over
     expect(port.steps.filter((step) => !step.startsWith("standby"))).toEqual([
       "safeLogout:generation 1 is dead",
       "newSingleplayer:pz-agent-gen-2",
@@ -269,7 +271,7 @@ describe("death → 5 minute countdown → a brand-new world", () => {
     expect(ledger.state.currentExperiment!.result).toBeNull();
   });
 
-  test("a test run may shorten the countdown; the default stays five minutes", async () => {
+  test("the default countdown is 30 s (PZ_RESPAWN_DELAY_MS overrides it); a test run may shorten it", async () => {
     let clock = 7_000;
     const ledger = new EvolutionLedger(null);
     ledger.advanceGeneration(1);
@@ -279,7 +281,52 @@ describe("death → 5 minute countdown → a brand-new world", () => {
     expect(status.countdownRemainingSec).toBe(20);
     expect(status.countdownEndsAt).toBe(clock + 20_000);
     // the module default is untouched by the override
-    expect(DEFAULT_RESPAWN_DELAY_MS).toBe(300_000);
+    expect(DEFAULT_RESPAWN_DELAY_MS).toBe(30_000);
+  });
+
+  test("the logout that started with the countdown is waited for, not repeated; a slow one holds the new world back", async () => {
+    let clock = 3_000;
+    const ledger = new EvolutionLedger(null);
+    ledger.advanceGeneration(1);
+    const port = fakePort();
+    let finishLogout!: () => void;
+    port.safeLogout = (reason) => {
+      port.steps.push(`safeLogout:${reason}`);
+      return new Promise((resolve) => {
+        finishLogout = () => resolve({ ok: true, finalState: "MainScreenState" });
+      });
+    };
+    const cycle = new GenerationCycle({ ledger, respawn: port, now: () => clock, respawnDelayMs: 10_000 });
+    await cycle.onDeath(death(1), autopsy); // returns at once: the logout runs on
+    clock += 10_000;
+    const ticking = cycle.tick();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(port.steps.some((step) => step.startsWith("newSingleplayer"))).toBe(false); // still at the death screen / logging out
+    finishLogout();
+    await ticking;
+    expect(port.steps.filter((step) => step.startsWith("safeLogout"))).toHaveLength(1);
+    expect(port.steps).toContain("newSingleplayer:pz-agent-gen-2");
+    expect(cycle.status().generation).toBe(2);
+  });
+
+  test("an early logout that did not reach the main menu is tried once more when the countdown is over", async () => {
+    let clock = 4_000;
+    const ledger = new EvolutionLedger(null);
+    ledger.advanceGeneration(1);
+    const port = fakePort();
+    let calls = 0;
+    port.safeLogout = async (reason) => {
+      port.steps.push(`safeLogout:${reason}`);
+      calls += 1;
+      if (calls === 1) throw new Error("bridge hiccup");
+      return { ok: true, finalState: "MainScreenState" };
+    };
+    const cycle = new GenerationCycle({ ledger, respawn: port, now: () => clock, respawnDelayMs: 10_000 });
+    await cycle.onDeath(death(1), autopsy);
+    clock += 10_000;
+    await cycle.tick();
+    expect(calls).toBe(2);
+    expect(cycle.status().generation).toBe(2);
   });
 
   test("the loading-screen click is retried while the world is still generating", async () => {

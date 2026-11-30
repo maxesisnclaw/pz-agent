@@ -84,7 +84,7 @@ Copy `runtime/.env.example` to `runtime/.env`. Only three keys are required.
 | `PZ_COMPACT_KEEP_RECENT_TOKENS` | `4000` | recent conversation kept verbatim by a compaction |
 | `PZ_HEARTBEAT_MS` | `600000` | idle heartbeat event |
 | `PZ_TICK_MS` | `350` | L0/L1 tick |
-| `PZ_RESPAWN_DELAY_MS` | `300000` | death → next generation countdown |
+| `PZ_RESPAWN_DELAY_MS` | `30000` | death → next generation countdown (the safe logout starts with it; the stream stays on `PZ-Standby` throughout) |
 | `OBS_WS_URL` | – (off) | e.g. `ws://127.0.0.1:4455`; unset = scene control does nothing |
 | `OBS_WS_PASSWORD` | – | obs-websocket password (leave unset when OBS has authentication off) |
 | `OBS_SCENE_AI` / `OBS_SCENE_HUMAN` / `OBS_SCENE_STANDBY` | `PZ-AI-Live` / `PZ-Human-Live` / `PZ-Standby` | scene names to switch to |
@@ -450,8 +450,9 @@ scene applied as soon as OBS is identified again. A refused request (scene missi
 unconfigured, a wrong password, a bad URL: one log line, never an exception into the tick, never a wait.
 
 **Hard privacy rule** (`sceneKindFor`): a game scene (`paused ? OBS_SCENE_HUMAN : OBS_SCENE_AI`) is chosen only when the
-last health answer arrived (`bridgeReachable`), `inGame === true`, `gameState === "IngameState"` and no safe logout is
-under way; anything else is `OBS_SCENE_STANDBY`. The engine reports changes at once, so the cut happens before the menu
+last health answer arrived (`bridgeReachable`), `inGame === true`, `gameState === "IngameState"`, no safe logout is
+under way and the character is not dead (`dead`: from the moment of death until the next character stands in the world —
+during the countdown the game itself still reports `IngameState` with `playerDead`); anything else is `OBS_SCENE_STANDBY`. The engine reports changes at once, so the cut happens before the menu
 can appear; a 2 s timer re-evaluates as a backstop. The same scene is never requested twice in a row, and a hand switch
 to a game scene while the rule says standby is undone. `POST /control/obs/scene` refuses a game scene while the rule
 says standby (`409 privacy_blocked`).

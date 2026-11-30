@@ -40,6 +40,11 @@ export interface SceneInput {
   gameState: string;
   loggedOut: boolean;
   paused: boolean;
+  /**
+   * The character is dead (or the generation cycle is between lives). While the death countdown runs the game still reports
+   * `IngameState` with `playerDead: true`; without this flag the next tick cut the stream back to the game scene.
+   */
+  dead?: boolean;
 }
 
 export type SceneKind = "ai" | "human" | "standby";
@@ -47,6 +52,7 @@ export type SceneKind = "ai" | "human" | "standby";
 /** The one rule that decides what the audience may see. */
 export function sceneKindFor(input: SceneInput | null): SceneKind {
   if (!input) return "standby";
+  if (input.dead === true) return "standby";
   if (!input.bridgeReachable || input.inGame !== true || input.gameState !== "IngameState" || input.loggedOut) return "standby";
   return input.paused ? "human" : "ai";
 }

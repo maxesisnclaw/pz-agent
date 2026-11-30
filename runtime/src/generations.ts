@@ -15,7 +15,7 @@ import { silentLog, type LogFn } from "./infra";
  */
 
 export const GENERATIONS_FILE = "generations.json";
-export const DEFAULT_RESPAWN_DELAY_MS = 300_000;
+export const DEFAULT_RESPAWN_DELAY_MS = 30_000;
 export const MAX_CHAMPIONS = 2;
 export const PITFALL_GENERATIONS = 3;
 /** How many of the last generations a bottleneck must appear in to stay on the list. */
@@ -563,6 +563,8 @@ export const saveNameOf = (generation: number): string => `pz-agent-gen-${genera
 export class GenerationCycle {
   private countdownEndsAt: number | null = null;
   private respawning = false;
+  /** The safe logout that starts as soon as the countdown does (the exit itself takes ~20 s); the respawn waits for it instead of starting it. */
+  private preLogout: Promise<{ ok: boolean; finalState?: string }> | null = null;
   private readonly now: () => number;
   private readonly delayMs: number;
   private readonly log: LogFn;
@@ -637,6 +639,18 @@ export class GenerationCycle {
     this.countdownEndsAt = this.now() + this.delayMs;
     await this.options.respawn.standby(`第 ${generation} 代结束：${death.cause}`);
     this.log("generation_countdown", { generation, endsAt: this.countdownEndsAt, delayMs: this.delayMs });
+    // leave the dead world now, while the stream sits on the standby screen: by the time the countdown is over the game is
+    // already at the main menu and the new world can be started at once
+    this.preLogout = this.options.respawn
+      .safeLogout(`generation ${generation} is dead`)
+      .then((result) => {
+        this.log("generation_prelogout", { ok: result.ok, finalState: result.finalState });
+        return result;
+      })
+      .catch((error: Error) => {
+        this.log("generation_prelogout_failed", { error: error.message });
+        return { ok: false } as { ok: boolean; finalState?: string };
+      });
     return this.status();
   }
 
@@ -663,7 +677,11 @@ export class GenerationCycle {
     const saveName = saveNameOf(nextGeneration);
     this.log("generation_respawn_begin", { generation: nextGeneration, saveName });
 
-    const logout = await respawn.safeLogout(`generation ${ledger.generation} is dead`);
+    // the logout normally started with the countdown; one that did not finish cleanly gets one more try here
+    const early = this.preLogout;
+    this.preLogout = null;
+    let logout = early ? await early : await respawn.safeLogout(`generation ${ledger.generation} is dead`);
+    if (early && !logout.ok) logout = await respawn.safeLogout(`generation ${ledger.generation} is dead (retry)`);
     this.log("generation_respawn_logout", { ok: logout.ok, finalState: logout.finalState });
     await respawn.newSingleplayer({ saveName, preset: this.options.preset });
     const loading = await respawn.waitForLoading(this.options.loadingTimeoutMs ?? 180_000);

@@ -116,6 +116,9 @@ describe("the privacy rule", () => {
     ["bridge unreachable (stale in-game answer must not count)", { ...playing, bridgeReachable: false }, "standby"],
     ["safe logout under way", { ...playing, loggedOut: true }, "standby"],
     ["logged out while the owner had paused", { ...playing, loggedOut: true, paused: true }, "standby"],
+    ["the character is dead: the game is still IngameState (playerDead) during the countdown", { ...playing, dead: true }, "standby"],
+    ["dead while the owner had paused", { ...playing, dead: true, paused: true }, "standby"],
+    ["dead explicitly false is a living character", { ...playing, dead: false }, "ai"],
     ["nothing known yet", null, "standby"],
   ];
   for (const [name, input, expected] of cases) {
@@ -322,5 +325,35 @@ describe("manual scene change for testing", () => {
     await until(() => obs.scene === "PZ-AI-Live", 3_000, "AI scene");
     await controller.manualSwitch("human");
     await until(() => obs.scene === "PZ-AI-Live", 2_000, "back to the automatic scene");
+  });
+});
+
+describe("the death countdown stays on the standby scene", () => {
+  test("a manual standby cut during the countdown is not undone by the next tick; the new character brings the game scene back", async () => {
+    const { obs, controller } = live();
+    controller.update(playing);
+    controller.start();
+    await until(() => obs.scene === "PZ-AI-Live", 3_000, "AI scene");
+    // the character dies: the game keeps answering IngameState for the whole countdown
+    const dead: SceneInput = { ...playing, dead: true };
+    controller.update(dead);
+    await until(() => obs.scene === "PZ-Standby", 2_000, "standby at the moment of death");
+    expect(await controller.manualSwitch("standby")).toMatchObject({ ok: true, scene: "PZ-Standby" });
+    const sentBefore = controller.sent.length;
+    for (let tick = 0; tick < 5; tick++) {
+      controller.update(dead); // every 2 s backstop tick and every engine change while the countdown runs
+      await sleep(15);
+    }
+    expect(obs.scene).toBe("PZ-Standby");
+    expect(controller.sent.slice(sentBefore)).not.toContain("PZ-AI-Live");
+    // a game scene cannot be forced on air during the countdown either
+    expect(await controller.manualSwitch("ai")).toMatchObject({ ok: false, error: "privacy_blocked" });
+    // logged out to the main menu, still dead: still standby (no menu on the stream)
+    controller.update({ ...dead, inGame: false, gameState: "MainScreenState", loggedOut: true });
+    await sleep(60);
+    expect(obs.scene).toBe("PZ-Standby");
+    // the new character stands in the world: back to the AI scene
+    controller.update(playing);
+    await until(() => obs.scene === "PZ-AI-Live", 2_000, "AI scene after the respawn");
   });
 });
