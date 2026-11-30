@@ -1,5 +1,8 @@
+param([string]$Output)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'env.ps1')
+# a jar a running game holds open is built beside it (-Output), never over it
+if ($Output) { $AgentJar = $Output }
 
 $classes = Join-Path $BridgeRoot 'build\classes'
 Remove-Item $classes -Recurse -Force -ErrorAction SilentlyContinue

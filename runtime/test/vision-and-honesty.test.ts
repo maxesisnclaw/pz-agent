@@ -254,12 +254,15 @@ describe("a new plan inherits the known threats", () => {
     expect(wakes[0]!.event).toBe("zombie_1");
   });
 
-  test("a plan that walks off with a zombie already on the character is still cut at once (not its answer)", async () => {
+  test("a zombie already on the character when the plan starts is the baseline too: it does not cut the plan, a second one that steps in does", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.setZombies([{ ...chaser(1, 1.4), meleeReachable: true }]);
     exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 2 } }] }));
-    await until(() => wakes.length === 1, 1_500, "the zombie_1 wake");
-    expect(wakes[0]!.event).toBe("zombie_1");
+    await sleep(150);
+    expect(wakes).toHaveLength(0);
+    bridge.setZombies([{ ...chaser(1, 1.4), meleeReachable: true }, { ...chaser(2, 2.6), meleeReachable: true }]);
+    await until(() => wakes.length === 1, 1_500, "the crowd's wake");
+    expect(wakes[0]!.event).toBe("zombie_2plus");
   });
 
   test("a first step that answers the zombie (fight_nearest) is not cut by the one that was already touching", async () => {

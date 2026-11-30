@@ -313,6 +313,28 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
     `get_world_snapshot`, `list_craft_recipes`, or re-sent a plan the key check refused). The last run did 17 `interact` steps (9× wear, hold a weapon, tear a shirt into rags, drink at the sink, wash clothes, apply a bandage, open the television's device panel — closed again by its own token) and one `craft` (a satchel from curtain cloth),
     none of its plans was refused for naming a retired button, and the prefetch cost 0.3 s of wall time per wake (15 menu requests) with the game at 60 FPS in every 5-second sample of all three runs.  * **The prompt** (`prompt.ts`) no longer discourages the native menus ("the fixed actions are faster") and says it the other way round: read the `#numbers` and `可做配方` of the picture and hand in one connected plan of 3–5 steps; a "live like a real player" section
     (lights and curtains when home, a can or a cooked meal with the stove turned off after, the sink for water and dirty dressings, wearing what fits, wringing wet clothes, books / television / hand crafts when idle or at night).
+* **Underlying simplification (bridge 0.6.2): three mechanisms instead of a pile of patches.**
+  * **One seam between two plans: the default-mode action.** There is no pre-wake while the last step still runs, no queue of the next
+    plan behind it, no "tail wake" grace period and no cut of a trailing `wait` by a queued plan (all removed: `tailPlan`, `queuedPlan`,
+    `plan_tail_wake`, `plan_queued`, `plan_queue_started`, `plan_queue_dropped`, `plan_wait_cut_by_queue`, `queueAfter`, `onTail`). When the
+    last step ends `ok` the executor wakes the thinking layer once, with the picture of that moment (state, live game picture), and the body
+    runs the plan's `dmn` while the model thinks; the plan that comes back **always** takes over on the spot (`load` aborts whatever runs,
+    DMN included); a zombie on the character or a new wound ends the DMN first (`plan_dmn_emergency`). `L1Engine.submitPlan` still drops
+    the stale `PLAN` wake-ups from the event queue, so only the present picture is acted on.
+  * **The watch for live conditions is a pure edge detector** (`live-monitor.ts`, `LiveMonitor`): a `LiveSnapshot` (`pairIds`, `touchIds`,
+    `chasingIds`, `seenIds`, `bleedingParts`, `lowEndurance`) is compared with the baseline held by the monitor and only what is **new**
+    fires — `zombie_2plus` (two or more in 3.9 tiles, fewer before or a new id stepped in), `zombie_1` (exactly one inside 2 tiles and it is
+    new), `bleeding` (a part that was not bleeding), `spotted` (a new chasing id), `zombie_unaware` (a new id in view while nobody chases),
+    `low_endurance` (false → true). Every poll moves the baseline on, so a state that was already true can never cut a plan or loop; a loaded
+    plan, a stop, and the start of the DMN `rebase` it (at the DMN's start a zombie already on the character stays news). The executor holds no
+    other bookkeeping (`knownLive`, `liveHandled`, `inheritLive`, the 1.5 s jump dwell are gone). The price of the model: a zombie that is
+    already on the character when a plan loads is not an edge of that plan — the plan was written for that picture.
+  * **A step ends on the engine's verdict, not on an empty queue** (`/state.actionSeq` / `recentActions`, `docs/bridge-api.md`, "Bridge 0.6.2").
+    `waitActionOutcome(sinceSeq, signal, timeoutMs)` reads the cursor before a step queues something and, while it waits, every action that
+    ended `cancelled`/`invalid` since then makes the step `blocked / action_cancelled` (never for the step's own abort); `interact`, `craft`,
+    `door`, `climb_window`, `loot_nearby`, `store_loot` and `bandage` all use it, and keep their semantic read-backs (door state, crossed window,
+    pack after a craft/transfer, wounds after a dressing). Against a bridge older than 0.6.2 the cursor is `undefined` and they behave as before.
+
 ## Control surface (`0.0.0.0:18899`, `Authorization: Bearer <PZ_CONTROL_TOKEN>`)
 
 | route | effect |

@@ -137,7 +137,21 @@ export interface PlayerState {
   nearestZombies: ZombieSighting[];
   nearbyPlayers: Array<{ username: string; name: string; x: number; y: number; z: number; distance: number }>;
   currentActions: QueuedAction[];
+  /** Bridge 0.6.2: how many timed actions the game's queue has taken from the local player since the bridge started (monotonic cursor). Absent on older bridges. */
+  actionSeq?: number;
+  /** Bridge 0.6.2: how the last (up to 10) queued actions really ended, oldest first. Absent on older bridges. */
+  recentActions?: ActionEnd[];
   activeMove: ActiveMove;
+}
+
+/** One entry of `/state.recentActions`: the engine's own verdict on a timed action (`perform` ran / `stop` ran / it left the queue silently). */
+export interface ActionEnd {
+  /** The `actionSeq` the action was given when it entered the queue. */
+  seq: number;
+  type: string;
+  /** `completed`: `perform()` ran. `cancelled`: it was stopped, or dropped from the queue unfinished. `invalid`: the engine stopped it because `isValid()` is false. */
+  outcome: "completed" | "cancelled" | "invalid";
+  tick: number;
 }
 
 export interface BridgeHealth {

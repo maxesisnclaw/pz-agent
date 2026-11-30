@@ -7,10 +7,10 @@ import { ExploredBuildings } from "./explored";
 import { FeedLog } from "./feed";
 import type { TelemetrySample } from "./generations";
 import { evaluateIntent, type GuardVerdict, type Intent, type RejectReason } from "./guard";
-import { DagExecutor, type PlanTail, type PlanWake } from "./dag-executor";
+import { DagExecutor, type PlanWake } from "./dag-executor";
 import { AbortedError, CooldownLedger, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import { describeOpportunity, describeSpot, OpportunisticScanner } from "./opportunistic";
-import { compilePlan, DMN_LABELS, EVENT_LABELS, planView, type CompiledPlan, type InteractionRef, type PlanView, type WhileThinkingAction } from "./plan-dag";
+import { compilePlan, DMN_LABELS, EVENT_LABELS, type CompiledPlan, type InteractionRef, type PlanView, type WhileThinkingAction } from "./plan-dag";
 import { plainWords } from "./plain";
 import { activeCurfew, type CurfewWindow, type Policy, type PolicyStore } from "./policy";
 import { safehouseFromState, scanStorage } from "./safehouse";
@@ -202,7 +202,6 @@ export class L1Engine {
       log: this.log,
       pollMs: this.options.planPollMs,
       onAskL2: (wake) => this.onPlanWake(wake),
-      onTail: (tail) => this.onPlanTail(tail),
       onKill: (kind) => this.shift.recordKill(kind),
       inSafehouse: (state) => inSafehouse(state, this.policyStore.get().safehouse),
       onNote: (text) => this.feed.push("assistant", text, { tag: "task" }),
@@ -379,20 +378,18 @@ export class L1Engine {
       this.log("plan_rejected", { error: compiled.error, issues: compiled.issues });
       return compiled;
     }
-    // written while the last step of the running plan is still being done: it starts when that step is, the step is not cut
-    const queued = this.dag.queueAfter(compiled.plan);
-    if (!queued) this.dag.load(compiled.plan);
+    // A plan takes over at once, whatever the body was doing (a step, or the default-mode action while this plan was written).
+    this.dag.load(compiled.plan);
     // The plan that was just handed in answers every plan wake-up still waiting in the queue (a step that came back "blocked"
-    // while the model was thinking, a tail wake that came too late): left there they start a fresh run on a plan that is
-    // already gone, and that run's answer cuts the new plan after a few milliseconds. Chat, directives and the L0 reports stay.
+    // while the model was thinking): left there they start a fresh run on a plan that is already gone, and that run's answer
+    // cuts the new plan after a few milliseconds. Chat, directives and the L0 reports stay.
     const stale = this.events.dropKinds("PLAN");
     if (stale > 0) this.log("plan_stale_wakes_dropped", { count: stale });
-    this.feed.push("assistant", queued ? `接下来按图做事：${compiled.plan.title}` : `按图做事：${compiled.plan.title}`, { tag: "task" });
+    this.feed.push("assistant", `按图做事：${compiled.plan.title}`, { tag: "task" });
     // the model's run ends at submit_plan (no closing sentence any more): its one-line reason is the decision the
     // overlay and the owner's feed show
     if (compiled.plan.reason) this.feed.push("assistant", plainWords(compiled.plan.reason), { tag: "decision" });
-    this.log("plan_accepted", { title: compiled.plan.title, nodes: compiled.plan.nodes.length, queued });
-    if (queued) return { ok: true, plan: planView(compiled.plan, {}), notes: [...compiled.notes, "这张图排在当前最后一步做完之后（那一步如果只是等待就马上切过去），做事的那一步不会被打断"] };
+    this.log("plan_accepted", { title: compiled.plan.title, nodes: compiled.plan.nodes.length });
     return { ok: true, plan: this.dag.planView!, notes: compiled.notes };
   }
 
@@ -409,12 +406,6 @@ export class L1Engine {
     const shown = wake.note.includes(label) ? wake.note : `${wake.note}（${label}）`;
     const text = `${shown}；${whileLabel}，你重新安排一下`;
     this.pushEvent("PLAN", text, `plan:${wake.nodeId}:${wake.event}`);
-  }
-
-  /** The running plan is on its last step: the thinking layer is asked for the next plan now, not after that step. */
-  private onPlanTail(tail: PlanTail): void {
-    const text = `${tail.note}；趁这一步在做，把接下来的图交上来，它会接在这一步后面（不会打断这一步），你重新安排一下`;
-    this.pushEvent("PLAN", text, `plan:tail:${tail.nodeId}`);
   }
 
   /** A fresh, read-only picture for the `get_world_snapshot` tool. */

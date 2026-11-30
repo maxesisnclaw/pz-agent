@@ -10,7 +10,8 @@
  * 4. an autopsy with a good cause but a bad lesson was thrown away whole.
  */
 import { describe, expect, test } from "bun:test";
-import { DagExecutor, PAIR_RADIUS, type PlanWake } from "../src/dag-executor";
+import { DagExecutor, type PlanWake } from "../src/dag-executor";
+import { PAIR_RADIUS } from "../src/live-monitor";
 import { logLine } from "../src/infra";
 import { compilePlan, implicitWhileFor } from "../src/plan-dag";
 import { readSituation } from "../src/situation";

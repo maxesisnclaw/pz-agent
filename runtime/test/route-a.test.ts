@@ -632,7 +632,16 @@ describe("bridge 0.6.1 protocol (client side)", () => {
     const bridge = readFileSync(join(root, "Bridge.java"), "utf8");
     const lua = readFileSync(join(root, "action", "InteractLua.java"), "utf8");
     const java = readFileSync(join(root, "action", "GenericInteract.java"), "utf8");
-    expect(bridge).toContain('VERSION = "0.6.1"');
+    expect(bridge).toContain('VERSION = "0.6.2"');
+    // 0.6.2: the engine's verdict on every timed action, installed by a tick task and reported in /state
+    const tracker = readFileSync(join(root, "action", "ActionTracker.java"), "utf8");
+    const stateReport = readFileSync(join(root, "perception", "StateReport.java"), "utf8");
+    expect(bridge).toContain("pump.everyTick(ActionTracker::ensureInstalled)");
+    expect(stateReport).toContain("ActionTracker.report()");
+    for (const hook of ['wrap(a, "perform"', 'wrap(a, "stop"', 'wrap(a, "forceCancel"', "Q.add = function", "Q.addAfter = function", "T.RING_MAX = 32"]) expect(tracker).toContain(hook);
+    expect(tracker).toContain('"actionSeq"');
+    expect(tracker).toContain('"recentActions"');
+    expect(tracker).toContain('"invalid"');
     expect(bridge).toContain('"/interact/ui_status"');
     expect(bridge).toContain("averageFPS");
     // the stove dial: knobs written into the stove, then the dial's own OK button; applied the moment the window exists

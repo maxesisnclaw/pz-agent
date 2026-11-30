@@ -1,6 +1,6 @@
 ﻿import { describe, expect, test } from "bun:test";
 import { deathFactsText } from "../src/daemon";
-import { DagExecutor, isWeakWeapon, type PlanTail, type PlanWake } from "../src/dag-executor";
+import { DagExecutor, isWeakWeapon, type PlanWake } from "../src/dag-executor";
 import type { DeathSnapshot } from "../src/generations";
 import { compilePlan } from "../src/plan-dag";
 import { door, FakeBridge, HOME, item } from "./fake-bridge";
@@ -15,10 +15,9 @@ const plan = (raw: unknown) => {
 function rig() {
   const bridge = new FakeBridge({ multiplayer: false });
   const wakes: PlanWake[] = [];
-  const tails: PlanTail[] = [];
   const kills: string[] = [];
-  const exec = new DagExecutor({ bridge, pollMs: 5, onAskL2: (wake) => wakes.push(wake), onTail: (tail) => tails.push(tail), onKill: (kind) => kills.push(kind) });
-  return { bridge, exec, wakes, tails, kills };
+  const exec = new DagExecutor({ bridge, pollMs: 5, onAskL2: (wake) => wakes.push(wake), onKill: (kind) => kills.push(kind) });
+  return { bridge, exec, wakes, kills };
 }
 
 const settled = (exec: DagExecutor): boolean => {
@@ -123,73 +122,6 @@ describe("a short blade pushes first, stomps next, and is not cut mid-kill", () 
     await until(() => settled(exec), 5_000, "the fight");
     expect(bridge.attacks.map((attack) => attack.mode)).toEqual(["melee", "stomp"]);
     expect(kills).toEqual(["solo"]);
-  });
-});
-
-describe("the next plan is asked for while the last step runs", () => {
-  const twoStep = () =>
-    plan({
-      nodes: [
-        { id: "n1", action: { type: "door", key: "door:front", op: "open" } },
-        { id: "n2", action: { type: "wait", seconds: 0.4, sit: true } },
-      ],
-    });
-  const next = () => plan({ title: "接着", nodes: [{ id: "m1", action: { type: "door", key: "door:front", op: "close" } }] });
-
-  test("the tail wake goes out once, a plan submitted then waits for the step and starts with no wake in between", async () => {
-    const { bridge, exec, wakes, tails } = rig();
-    bridge.doorList = [frontDoor()];
-    expect(exec.queueAfter(next())).toBe(false); // nothing running yet
-    exec.load(twoStep());
-    await until(() => tails.length > 0, 2_000, "the tail wake");
-    expect(tails).toHaveLength(1);
-    expect(tails[0]).toMatchObject({ nodeId: "n2" });
-    expect(exec.queueAfter(next())).toBe(true);
-    await until(() => bridge.called("doorToggle").some((call) => (call.args as { op: string }).op === "close"), 3_000, "the queued plan");
-    expect(exec.currentPlan?.title).toBe("接着");
-    expect(wakes).toHaveLength(0); // the thinking layer was never asked twice
-  });
-
-  // a last step that does something (a walk) is served to the end; one that only waits is cut (see the wait test in dmn.test.ts)
-  const walkTail = () =>
-    plan({
-      nodes: [
-        { id: "n1", action: { type: "door", key: "door:front", op: "open" } },
-        { id: "n2", action: { type: "move_to", x: HOME.x + 3, y: HOME.y } },
-      ],
-    });
-
-  test("the running step is not cut by the queued plan", async () => {
-    const { bridge, exec, tails } = rig();
-    bridge.doorList = [frontDoor()];
-    bridge.walkMs = 400;
-    exec.load(walkTail());
-    await until(() => tails.length > 0, 2_000, "the tail wake");
-    const started = Date.now();
-    exec.queueAfter(next());
-    await until(() => bridge.called("doorToggle").some((call) => (call.args as { op: string }).op === "close"), 3_000, "the queued plan");
-    expect(Date.now() - started).toBeGreaterThan(250); // the 0.4 s sit was served, not interrupted
-  });
-
-  test("a last step that ends on something else drops the queue and wakes the thinking layer", async () => {
-    const { bridge, exec, wakes, tails } = rig();
-    bridge.doorList = [frontDoor()];
-    bridge.walkMs = 400;
-    exec.load(walkTail());
-    await until(() => tails.length > 0, 2_000, "the tail wake");
-    expect(exec.queueAfter(next())).toBe(true);
-    bridge.setZombies([{ id: 1, distance: 1.5, x: HOME.x + 1.5, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
-    await until(() => wakes.length > 0, 3_000, "the wake");
-    expect(wakes[0]).toMatchObject({ event: "zombie_1", nodeId: "n2" });
-    await sleep(50);
-    expect(exec.currentPlan?.title).not.toBe("接着");
-    expect(bridge.called("doorToggle").filter((call) => (call.args as { op: string }).op === "close")).toHaveLength(0);
-  });
-  test("a plan that only waits has no tail", async () => {
-    const { exec, tails } = rig();
-    exec.load(plan({ nodes: [{ action: { type: "wait", seconds: 0.1 } }] }));
-    await sleep(200);
-    expect(tails).toHaveLength(0);
   });
 });
 

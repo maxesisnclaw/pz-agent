@@ -1,5 +1,6 @@
 import { BridgeError } from "../src/bridge-client";
 import type {
+  ActionEnd,
   ActiveMove,
   AttackReply,
   AttackRequest,
@@ -120,7 +121,14 @@ export class FakeBridge implements BridgeApi {
   /** The next this-many rips yield dirty rags (a bloody garment). */
   dirtyRips = 0;
   walkDiagnosis: ActiveMove["diagnosis"] | null = null;
-  private pending: Array<{ action: QueuedAction; apply: () => void; due: number }> = [];
+  private pending: Array<{ action: QueuedAction; apply: () => void; due: number; seq: number }> = [];
+  /** Bridge 0.6.2: the cursor and the engine's verdicts on queued actions (`/state.actionSeq` / `recentActions`). */
+  private actionSeq = 0;
+  private ended: ActionEnd[] = [];
+  /** false = an older bridge: `/state` reports neither `actionSeq` nor `recentActions`. */
+  reportActions = true;
+  /** Set: the actions queued from now on leave the queue silently without doing anything (an `isValid()` kick-out, a wall in the way, a hit), and end with this verdict. */
+  silentCancel: "cancelled" | "invalid" | null = null;
   private moveCounter = 0;
   /** Zombies whose distance follows from their tile (set by {@link setZombies}), recomputed when the character moves. */
   private placedZombies = new Set<ZombieSighting>();
@@ -227,16 +235,25 @@ export class FakeBridge implements BridgeApi {
 
   private queue(type: string, apply: () => void, delay = this.actionMs) {
     const action: QueuedAction = { position: this.pending.length + 1, type, started: true, progress: 0, maxTime: delay };
-    const entry = { action, apply, due: Date.now() + delay };
+    const seq = ++this.actionSeq;
+    const entry = { action, apply, due: Date.now() + delay, seq };
     this.pending.push(entry);
     setTimeout(() => {
       const index = this.pending.indexOf(entry);
       if (index < 0) return; // cleared by stop()
       this.pending.splice(index, 1);
-      apply();
+      if (this.silentCancel) this.finish(seq, type, this.silentCancel);
+      else {
+        apply();
+        this.finish(seq, type, "completed");
+      }
       this.bump();
     }, delay);
     this.bump();
+  }
+
+  private finish(seq: number, type: string, outcome: ActionEnd["outcome"]) {
+    this.ended.push({ seq, type, outcome, tick: this.ended.length + 1 });
   }
 
   // ---- BridgeApi ----------------------------------------------------------------------------------------------
@@ -261,7 +278,12 @@ export class FakeBridge implements BridgeApi {
 
   async state(): Promise<PlayerState> {
     if (this.gameState !== "IngameState") this.http("/state", "not_in_game");
-    return structuredClone({ ...this.player, currentActions: this.pending.map((entry, index) => ({ ...entry.action, position: index + 1 })), activeMove: this.move });
+    return structuredClone({
+      ...this.player,
+      currentActions: this.pending.map((entry, index) => ({ ...entry.action, position: index + 1 })),
+      ...(this.reportActions ? { actionSeq: this.actionSeq, recentActions: this.ended.slice(-10) } : {}),
+      activeMove: this.move,
+    });
   }
 
   async inventory(): Promise<InventorySnapshot> {
@@ -422,6 +444,7 @@ export class FakeBridge implements BridgeApi {
 
   async stop() {
     this.record("stop");
+    for (const entry of this.pending) this.finish(entry.seq, entry.action.type, "cancelled");
     this.pending = [];
     if (this.moveTimer) clearTimeout(this.moveTimer);
     this.move = { status: "idle", reason: "stopped by request" };

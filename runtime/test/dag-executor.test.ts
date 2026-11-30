@@ -128,7 +128,6 @@ describe("plan executor: the thinking gap never stands still", () => {
 
   test("shove_or_fight: the body shoves the one touching it down and stomps it while the thinking layer is called", async () => {
     const { bridge, exec, wakes, kills } = rig();
-    bridge.setZombies([{ id: 7, distance: 1.2, x: HOME.x + 1.2, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
     exec.load(
       plan({
         nodes: [
@@ -137,6 +136,8 @@ describe("plan executor: the thinking gap never stands still", () => {
         ],
       }),
     );
+    await sleep(20);
+    bridge.setZombies([{ id: 7, distance: 1.2, x: HOME.x + 1.2, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
     await until(() => wakes.length > 0, 1_500, "the wake");
     expect(wakes[0]).toMatchObject({ event: "zombie_1", whileThinking: "shove_or_fight" });
     await until(() => kills.length > 0, 3_000, "the kill");
@@ -493,9 +494,9 @@ describe("plan executor: hold_and_finish never holds a minutes-long step against
     const wear = wearMenu(2);
     bridge.interactMenus.set("item:2", [wear.entry]);
     bridge.interactQueues.set(wear.fn, { type: "ISWearClothing", ms: 200 });
-    bridge.setZombies([{ id: 1, distance: 1.2, x: HOME.x + 1.2, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
     exec.load(plan({ nodes: [{ id: "n1", label: "穿上衣", action: { type: "interact", ref: "#1" }, on: { zombie_1: "ask_l2:hold_and_finish" } }] }, { interactions: wear.refs }));
     await until(() => bridge.called("interactInvoke").length > 0, 1_500, "the shirt");
+    bridge.setZombies([{ id: 1, distance: 1.2, x: HOME.x + 1.2, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
     await until(() => wakes.length > 0, 1_500, "the wake");
     expect(wakes[0]).toMatchObject({ event: "zombie_1", whileThinking: "hold_and_finish" });
   });

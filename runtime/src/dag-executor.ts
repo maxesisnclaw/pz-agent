@@ -10,7 +10,7 @@
  */
 
 import { BridgeError } from "./bridge-client";
-import type { ActiveMove, BridgeApi, DoorEntry, EquippedWeapon, GameItem, InteractInvokeReply, InteractOption, PlayerState, RipClothingReply, WorldContainer, ZombieSighting } from "./bridge-types";
+import type { ActionEnd, ActiveMove, BridgeApi, DoorEntry, EquippedWeapon, GameItem, InteractInvokeReply, InteractOption, PlayerState, RipClothingReply, WorldContainer, ZombieSighting } from "./bridge-types";
 import { AbortedError, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import {
   askTargetAction,
@@ -36,14 +36,10 @@ import {
 import { bestMeleeWeapon, STOMP_RANGE, swingRange, usableWeapon } from "./skills/combat";
 import { shortFn } from "./interact-view";
 import { containerFreeWeight, isFluidContainer, isFloorContainer, isUsableBandage, isVehicleContainer } from "./items";
+import { LiveMonitor, PAIR_RADIUS, SIGHT_RADIUS, snapshotOf, type LiveEvent } from "./live-monitor";
 import { bleedingParts, isWalledOff, untreatedWounds, zombiesWithin } from "./world";
 
 export const DEFAULT_PLAN_POLL_MS = 250;
-/** Close enough to touch: a swing lands, a shove lands, a bite lands. */
-export const TOUCH_RADIUS = 2;
-/** Close enough to notice and be noticed. */
-export const SIGHT_RADIUS = 9;
-export const LOW_ENDURANCE = 0.3;
 
 export interface PlanWake {
   plan: CompiledPlan;
@@ -58,22 +54,10 @@ export interface PlanWake {
   dmn?: DmnAction;
 }
 
-export interface PlanTail {
-  plan: CompiledPlan;
-  nodeId: string;
-  nodeLabel: string;
-  note: string;
-}
-
 export interface DagExecutorDeps {
   bridge: BridgeApi;
   /** Woken with everything it needs to re-plan: the step it stopped at, the event, and what the body is doing. */
   onAskL2: (wake: PlanWake) => void;
-  /**
-   * The plan has reached its last step: the thinking layer is asked for the next plan now, while that step is still
-   * being done, and a plan that arrives in time is queued behind it (`queueAfter`) instead of cutting the step short.
-   */
-  onTail?: (tail: PlanTail) => void;
   clock?: Clock;
   log?: LogFn;
   pollMs?: number;
@@ -104,13 +88,6 @@ const CARRIED = "inventory";
 const NEARBY_SUPPLY_RADIUS = 2;
 /** How many garments are torn for one bandage step when the rags keep coming out dirty. */
 const DRESSING_ATTEMPTS = 3;
-/**
- * A second zombie this close while the first is still on its feet is a crowd: the plan's `zombie_2plus` branch decides.
- * 2.2 was too late (soak r2, generations 1 and 2 both died to two zombies that were already on the character with 6–8
- * wounds open: the second one stopped inside two tiles and grabbed before the retreat started); the retreat now starts
- * while the second one is still about four tiles out.
- */
-export const PAIR_RADIUS = 3.9;
 /** A kite that answers two zombies is a short sprint first: how long the thinking layer's wake may be held back for that head start. */
 const PAIR_HEAD_START_MS = 1_500;
 /** DMN: how far a loot-more round puts the carried load before it stops taking things. */
@@ -125,20 +102,12 @@ const DMN_SIT_CHUNK_MS = 1_000;
 /** A DMN round that found nothing to do stands still this long before looking again. */
 const DMN_IDLE_MS = 1_200;
 /** What ends the default-mode action: a zombie on the character, or a wound that was not bleeding when the model was told. */
-const DMN_EMERGENCIES: ReadonlySet<DagEvent> = new Set<DagEvent>(["zombie_1", "zombie_2plus", "bleeding"]);
+const DMN_EMERGENCIES: ReadonlySet<LiveEvent> = new Set<LiveEvent>(["zombie_1", "zombie_2plus", "bleeding"]);
 const APPLIANCE_TYPES = /fridge|freezer|stove|oven|microwave|washer|dryer|counter|sink/i;
 /** Looting stops at this share of the carry limit: past it the character crawls, cannot climb and stops walking straight (12/8 kg live). */
 export const LOOT_WEIGHT_STOP = 0.85;
 /** Back-to-back kites while the thinking layer is still answering and something is still after the character. */
 const KITE_ROUNDS = 4;
-/** How long a tail wake stands in for the end-of-plan wake before the end of the plan asks again. */
-const TAIL_WAKE_GRACE_MS = 45_000;
-/** The zombie conditions: a plan's jump on one of them marks those zombies handled. */
-const ZOMBIE_LIVE_EVENTS: ReadonlySet<DagEvent> = new Set<DagEvent>(["zombie_1", "zombie_2plus", "spotted", "zombie_unaware"]);
-/** First steps that are themselves the answer to a zombie on the character / bleeding: a zombie already touching is not news to them. */
-const FIRST_STEPS_THAT_ANSWER: ReadonlySet<string> = new Set(["fight_nearest", "flee", "bandage", "door", "climb_window"]);
-/** After a zombie event sent the plan to a later step, another zombie event may not do it again inside this time. */
-const LIVE_JUMP_DWELL_MS = 1_500;
 /** Steps that can run for minutes and are cut at any moment: `hold_and_finish` does not apply to them once a zombie is on the character. */
 const OPEN_ENDED_STEPS: ReadonlySet<string> = new Set(["wait", "sleep"]);
 /** A swing at a zombie closer than this is a shove first: no room for a weapon arc, and a shove is what interrupts a lunge. */
@@ -261,9 +230,22 @@ const CODE_WORDS: Record<string, string> = {
   recipe_unavailable: "这个配方还没学会",
   cannot_perform: "材料或工具不够",
   craft_refused: "游戏没接这个制作",
+  action_cancelled: "游戏把这个动作取消了（被打断，或条件不满足被悄悄踢出队列）",
 };
 const codeWord = (code: string): string => CODE_WORDS[code] ?? code;
 const codeWordOf = (outcome: ActionOutcome): string => (outcome.code ? codeWord(outcome.code) : outcome.note);
+
+/** How the wait for a step's queued actions ended: the queue ran empty, the time ran out, or the engine itself ended one of them unfinished. */
+type ActionWait = { status: "idle" } | { status: "timeout" } | { status: "cancelled"; outcome: ActionOutcome };
+/** The actions queued after cursor `since` that the engine ended unfinished (nothing on a bridge that does not report them). */
+const lostSince = (state: Pick<PlayerState, "recentActions">, since: number | undefined): ActionEnd[] =>
+  since === undefined ? [] : (state.recentActions ?? []).filter((end) => end.seq > since && end.outcome !== "completed");
+const cancelledOutcome = (lost: ActionEnd[]): ActionOutcome => ({
+  ok: false,
+  event: "blocked",
+  code: "action_cancelled",
+  note: lost.some((end) => end.outcome === "invalid") ? "游戏判定这个动作现在做不了（够不着、被挡住或条件变了），悄悄把它从队列里踢掉了" : "这个动作被打断或取消了，没有做完",
+});
 
 /** Whether a door / window is in the state a `door` step asked for. */
 export function doorReached(op: Extract<DagAction, { type: "door" }>["op"], entry: Pick<DoorEntry, "open" | "locked" | "curtainOpen">): boolean {
@@ -377,29 +359,8 @@ export class DagExecutor {
   private whileAbort: AbortController | null = null;
   private planWaiter: (() => void) | null = null;
   private lastWakeAt = 0;
-  /** Persistent live conditions already handed to the thinking layer, with the signature they had then. */
-  private readonly knownLive = new Map<DagEvent, string>();
-  /**
-   * Zombies a zombie event already sent this plan to a later step for. A zombie that is chasing the character is still
-   * "spotted" the instant the next step starts: without this, `spotted → n3` fired again 1 ms into n3 and the plan
-   * skipped itself down to its last step (found live 2026-11-29, soak-052-final). The event fires again only when a
-   * zombie that was not in the handled set shows up, or when none of them is left.
-   */
-  private readonly liveHandled = new Map<DagEvent, Set<number>>();
-  /**
-   * A freshly loaded plan has not looked around yet. The zombies already after the character and the wounds already bleeding
-   * when it starts are what the thinking layer was woken for and wrote this plan about: the first look takes them over as
-   * known, so they do not cut the plan 3–18 ms after it began (found live 2026-11-30, 18:32–18:33: 「罚站 10 s → 动 10 ms 就被
-   * 同一只僵尸自断 → 再罚站 10 s」). Only a zombie that joins later, one that closes in to arm's reach, or a new wound is news.
-   */
-  private inheritLive = false;
-  private lastLiveJumpAt = Number.NEGATIVE_INFINITY;
-  /** The next plan, written while the last step of this one was still running: it starts when that step is done. */
-  private queuedPlan: CompiledPlan | null = null;
-  /** When the tail wake went out for the current plan (null: not yet / not for this plan). */
-  private tailAskedAt: number | null = null;
-  /** The plan the tail wake was sent for and whose last step is running right now. */
-  private tailPlan: CompiledPlan | null = null;
+  /** What is new since the last look: the only thing a running step is cut by (see `live-monitor.ts`). */
+  private readonly monitor = new LiveMonitor();
   /** The default-mode action running right now (between a plan that ended well and the next one). */
   private dmnAction: DmnAction | null = null;
   /** Containers a DMN loot-more round already went through: not opened again this life. */
@@ -473,9 +434,8 @@ export class DagExecutor {
     this.triggerNote = null;
     this.dmnAction = null;
     this.releasePlanWaiter();
-    this.resetPlanScope();
-    // a new picture does not wipe what the thinking layer was just told: the first look after it starts is the baseline
-    this.inheritLive = true;
+    // a new picture does not wipe what the thinking layer was just told: what stands now is the baseline, only what comes after is news
+    this.monitor.rebase();
     this.log("plan_loaded", { title: plan.title, nodes: plan.nodes.length, reason: plan.reason });
     this.startLoop();
   }
@@ -502,8 +462,7 @@ export class DagExecutor {
     this.dmnLooted.clear();
     this.dmnDoorsTried.clear();
     this.releasePlanWaiter();
-    this.knownLive.clear();
-    this.resetPlanScope();
+    this.monitor.rebase();
     this.restartAfterLoop = false;
     if (hadWork) await this.bridge.stop().catch(() => undefined);
     await this.closeAllUi();
@@ -545,7 +504,6 @@ export class DagExecutor {
         this.states[node.id] = "current";
         this.hitEvent = null;
         this.log("plan_node_start", { id: node.id, action: node.action.type });
-        this.announceTail(plan, node);
         const outcome = await this.runNode(node, generation);
         if (generation !== this.generation || this.planValue !== plan) continue; // a new plan took over
         // A step that did NOT finish and hands the plan back to the thinking layer (blocked, cut by a live event) stays the
@@ -556,18 +514,6 @@ export class DagExecutor {
         this.states[node.id] = handedBack && outcome.event !== "ok" && outcome.finished !== true ? "current" : "done";
         this.hitEvent = outcome.event;
         this.log("plan_node_done", { id: node.id, event: outcome.event, note: outcome.note, source: outcome.source });
-        if (this.queuedPlan && this.tailPlan === plan) {
-          const next = this.queuedPlan;
-          this.queuedPlan = null;
-          if (outcome.event === "ok" && plan.nodes[plan.nodes.length - 1] === node) {
-            // the next plan was written while this last step ran: it starts now, with no wait for the thinking layer
-            this.log("plan_queue_started", { from: plan.title, to: next.title });
-            this.load(next);
-            continue;
-          }
-          // the last step ended on something other than ok: the thinking layer has to see that before anything else runs
-          this.log("plan_queue_dropped", { title: next.title, event: outcome.event });
-        }
         const target = node.branches[outcome.event];
         if (isAskTarget(target)) {
           if (outcome.event === "ok" && plan.nodes.every((candidate) => candidate.action.type === "wait")) {
@@ -578,9 +524,9 @@ export class DagExecutor {
             this.finishPlan(plan, { quiet: true });
             continue;
           }
-          if (outcome.event === "ok" && plan.nodes[plan.nodes.length - 1] === node && askTargetAction(target) === "stand_still") {
-            // The plan ended well and nothing is queued: the thinking layer is asked (unless the tail wake already did) and
-            // the body keeps busy with the plan's default-mode action instead of standing for the 6–10 s the model needs.
+          if (outcome.event === "ok" && plan.nodes[plan.nodes.length - 1] === node) {
+            // The plan ended well: the thinking layer is woken with the picture of THIS moment, and the body keeps busy with the
+            // plan's default-mode action for the 6–10 s the model needs. The next plan, whenever it comes, replaces it on the spot.
             await this.suspendDmn(node, plan);
             continue;
           }
@@ -595,41 +541,6 @@ export class DagExecutor {
     }
   }
 
-  private resetPlanScope(): void {
-    this.liveHandled.clear();
-    this.inheritLive = false;
-    this.lastLiveJumpAt = Number.NEGATIVE_INFINITY;
-    this.queuedPlan = null;
-    this.tailAskedAt = null;
-    this.tailPlan = null;
-  }
-
-  /**
-   * The last step of a plan has just started: ask for the next plan now (once per plan), so the thinking layer works
-   * while the body does that step instead of after it. Plans that only wait have nothing to follow up.
-   */
-  private announceTail(plan: CompiledPlan, node: DagNode): void {
-    if (!this.deps.onTail || this.tailPlan === plan) return;
-    if (plan.nodes[plan.nodes.length - 1] !== node) return;
-    if (plan.nodes.every((candidate) => candidate.action.type === "wait")) return;
-    this.tailPlan = plan;
-    this.tailAskedAt = this.clock.now();
-    const note = `「${plan.title}」只剩最后一步「${node.label}」正在做`;
-    this.log("plan_tail_wake", { node: node.id, title: plan.title });
-    this.deps.onTail({ plan, nodeId: node.id, nodeLabel: node.label, note });
-  }
-
-  /**
-   * A plan that arrives while the last step of the current one is still running waits for that step instead of cutting
-   * it off. Returns false when there is no such step (the caller loads the plan the normal way). A last step that is only
-   * a wait (or a sit) is the exception: it is cut at once (soak r2 sat 286 s on a queued plan), see `runNode`.
-   */
-  queueAfter(plan: CompiledPlan): boolean {
-    if (!this.planValue || this.tailPlan !== this.planValue || this.thinking || this.loopPromise === null) return false;
-    this.queuedPlan = plan;
-    this.log("plan_queued", { title: plan.title, nodes: plan.nodes.length, behind: this.planValue.title });
-    return true;
-  }
 
   private finishPlan(plan: CompiledPlan, options: { quiet?: boolean } = {}): void {
     if (!options.quiet) this.onNote(`「${plan.title}」走完了`);
@@ -657,28 +568,6 @@ export class DagExecutor {
     this.states[targetId] = "current";
     this.pointer = index;
     this.currentNodeId = targetId;
-  }
-
-  /**
-   * Tell the thinking layer. A tail wake that went out for this very plan stands in for the end-of-plan one (a second wake
-   * would run the model again on a finished step); if no plan has come after the grace period, ask again.
-   */
-  private sendWake(wake: PlanWake, plan: CompiledPlan, node: DagNode, generation: number): void {
-    const tailAsked = wake.event === "ok" && this.tailPlan === plan && this.tailAskedAt !== null && this.clock.now() - this.tailAskedAt < TAIL_WAKE_GRACE_MS;
-    if (!tailAsked) {
-      this.deps.onAskL2(wake);
-      return;
-    }
-    this.log("plan_wake_l2_skipped", { node: node.id, reason: "tail wake already out" });
-    void this.clock
-      .sleep(TAIL_WAKE_GRACE_MS)
-      .then(() => {
-        // still waiting for a plan (the DMN counts: `thinking` is true all the while)
-        if (this.generation !== generation || !this.thinking) return;
-        this.log("plan_wake_l2_retry", { node: node.id });
-        this.deps.onAskL2(wake);
-      })
-      .catch(() => undefined);
   }
 
   /** Wake the thinking layer, do the while-thinking action at once, then wait for the next plan. */
@@ -709,7 +598,7 @@ export class DagExecutor {
     const wakeNow = (): void => {
       if (woken || generation !== this.generation) return;
       woken = true;
-      this.sendWake(wake, plan, node, generation);
+      this.deps.onAskL2(wake);
     };
     if (!pairSprint) wakeNow();
     if (whileThinking !== "hold_and_finish") {
@@ -746,9 +635,9 @@ export class DagExecutor {
   // ---- the default-mode action (DMN) ------------------------------------------------------------------------------
 
   /**
-   * The plan ended well and nothing is queued: ask the thinking layer for the next plan (unless the tail wake already
-   * did) and keep the body busy with the plan's default-mode action for the 6–10 s the model needs. A new plan ends it
-   * on the spot (`load` aborts it), never after it; a zombie on the character or fresh bleeding ends it too, and the
+   * The plan ended well: wake the thinking layer with the picture of this very moment (the wake reads the live snapshot and the
+   * game picture when it runs) and keep the body busy with the plan's default-mode action for the 6–10 s the model needs. A new
+   * plan ends it on the spot (`load` aborts it), never after it; a zombie on the character or fresh bleeding ends it too, and the
    * plan's while-thinking action takes over with the latest picture reported again.
    */
   private async suspendDmn(node: DagNode, plan: CompiledPlan): Promise<void> {
@@ -767,26 +656,22 @@ export class DagExecutor {
     this.dmnAction = action;
     this.triggerNote = `「${node.label}」做完了，${DMN_LABELS[action]} · 正在规划下一步`;
     this.lastWakeAt = this.clock.now();
-    // what the thinking layer is about to be told is not news for the emergency watch below
-    this.liveHandled.clear();
-    const bleeding = state ? bleedingParts(state).map((injury) => injury.part).sort().join("|") : "";
-    if (bleeding) this.knownLive.set("bleeding", bleeding);
+    // What the thinking layer is about to be told is not news for the emergency watch below — except a zombie already on the
+    // character: the body's idle time never goes on with one standing in reach.
+    this.monitor.rebase(state ? { ...snapshotOf(state), pairIds: new Set(), touchIds: new Set() } : undefined);
     this.log("plan_wake_l2", { node: node.id, event: "ok", whileThinking: "stand_still", source: "result", dmn: action });
     this.log("plan_dmn_start", { action, title: plan.title, outside: state?.isOutside ?? null });
-    this.sendWake({ plan, nodeId: node.id, nodeLabel: node.label, event: "ok", whileThinking: "stand_still", source: "result", note: `第 ${step} 步「${node.label}」做完了，等你安排下一步`, dmn: action }, plan, node, generation);
+    this.deps.onAskL2({ plan, nodeId: node.id, nodeLabel: node.label, event: "ok", whileThinking: "stand_still", source: "result", note: `第 ${step} 步「${node.label}」做完了，等你安排下一步`, dmn: action });
 
     const abort = new AbortController();
     this.whileAbort = abort;
     const startedAt = this.clock.now();
     const body = this.runDmn(action, abort.signal);
-    let emergency: { event: DagEvent; signature: string | null; zombieIds?: number[] } | null = null;
+    let emergency: LiveEvent | undefined;
     try {
       while (!abort.signal.aborted && generation === this.generation) {
-        const live = await this.detectLiveEvent(generation, abort.signal);
-        if (live && DMN_EMERGENCIES.has(live.event)) {
-          emergency = live;
-          break;
-        }
+        emergency = (await this.watchLive(generation, abort.signal)).find((event) => DMN_EMERGENCIES.has(event));
+        if (emergency) break;
         await this.clock.sleep(this.pollMs, abort.signal).catch(() => undefined);
       }
     } catch (error) {
@@ -809,12 +694,11 @@ export class DagExecutor {
     await body;
     this.dmnAction = null;
     if (!emergency) return;
-    this.log("plan_dmn_emergency", { action, event: emergency.event, ms: this.clock.now() - startedAt });
-    this.rememberLive(emergency);
+    this.log("plan_dmn_emergency", { action, event: emergency, ms: this.clock.now() - startedAt });
     // the node's own exit for that event (an implicit zombie_2plus / bleeding exit never inherits a stand-and-fight), not the bare default
-    let whileAction = askTargetAction(node.branches[emergency.event]) ?? implicitWhileFor(emergency.event, plan.defaultWhileThinking);
-    if (whileAction === "hold_and_finish") whileAction = emergency.event === "zombie_1" ? "shove_or_fight" : emergency.event === "zombie_2plus" ? "kite_away" : "stand_still";
-    await this.suspend(node, emergency.event, whileAction, "live", null, `${DMN_LABELS[action]}时遇到“${EVENT_LABELS[emergency.event]}”，${firstLabel(whileAction)}，重新规划中`);
+    let whileAction = askTargetAction(node.branches[emergency]) ?? implicitWhileFor(emergency, plan.defaultWhileThinking);
+    if (whileAction === "hold_and_finish") whileAction = emergency === "zombie_1" ? "shove_or_fight" : emergency === "zombie_2plus" ? "kite_away" : "stand_still";
+    await this.suspend(node, emergency, whileAction, "live", null, `${DMN_LABELS[action]}时遇到“${EVENT_LABELS[emergency]}”，${firstLabel(whileAction)}，重新规划中`);
   }
 
   /** Rounds of the default-mode action until it is aborted. A round that found nothing to do stands still for a moment. */
@@ -1020,46 +904,29 @@ export class DagExecutor {
       finished = true;
     });
 
-    let held: { event: DagEvent; signature: string | null; target: string } | null = null;
+    let held: LiveEvent | null = null;
     try {
       while (!finished) {
         this.assertCurrent(generation, signal);
-        // The next plan was queued behind a last step that is only a wait / a sit: there is nothing in it worth finishing, so
-        // the wait is cut now and the queued plan starts (soak r2: a queued plan sat behind a 286 s wait).
-        if (node.action.type === "wait" && this.queuedPlan !== null && this.tailPlan === this.planValue && this.planValue?.nodes[this.planValue.nodes.length - 1] === node) {
-          this.log("plan_wait_cut_by_queue", { id: node.id, queued: this.queuedPlan.title });
-          await this.interrupt(abort);
-          await actionPromise;
-          return { event: "ok", source: "result", note: "排队的新图到了，不再等" };
-        }
-        const live = await this.detectLiveEvent(generation, signal);
-        const liveTarget = live ? node.branches[live.event] : undefined;
-        // A zombie event that sent the plan to a later step a moment ago does not send it on again at once: the zombies
-        // behind it are the same ones and the step it jumped to has had no time to do anything.
-        const chained = !!live && ZOMBIE_LIVE_EVENTS.has(live.event) && !!liveTarget && !isAskTarget(liveTarget) && this.clock.now() - this.lastLiveJumpAt < LIVE_JUMP_DWELL_MS;
-        if (live && !chained && !this.isAddressedBy(node.action, live.event, node.branches[live.event])) {
-          const target = node.branches[live.event];
+        // What is new since the last look (see `live-monitor.ts`): the first one this step is not itself the answer to.
+        const live = (await this.watchLive(generation, signal)).find((event) => !this.isAddressedBy(node.action, event, node.branches[event]));
+        if (live) {
+          const target = node.branches[live];
           let whileAction = askTargetAction(target);
           // `hold_and_finish` is for the last second of a bandage or a door. A step that can run for minutes (a 200 s sit,
           // a sleep, a TV programme) is never "nearly done": found live 2026-11-29 (soak-052-final), a plan that sat for 200 s
           // with spotted / zombie_1 both on hold_and_finish kept sitting for 65 s while the zombies came in and killed the
           // character. A zombie that has reached the character, or fresh bleeding, ends such a step like any other.
-          if (whileAction === "hold_and_finish" && OPEN_ENDED_STEPS.has(node.action.type) && (live.event === "zombie_1" || live.event === "zombie_2plus" || live.event === "bleeding")) {
-            whileAction = live.event === "zombie_1" ? "shove_or_fight" : live.event === "zombie_2plus" ? "kite_away" : "stand_still";
+          if (whileAction === "hold_and_finish" && OPEN_ENDED_STEPS.has(node.action.type) && (live === "zombie_1" || live === "zombie_2plus" || live === "bleeding")) {
+            whileAction = live === "zombie_1" ? "shove_or_fight" : live === "zombie_2plus" ? "kite_away" : "stand_still";
             whileOverride = whileAction;
           }
           if (whileAction === "hold_and_finish") {
             // the author wants this step finished first; the thinking layer is woken once it is
-            if (!held) held = { event: live.event, signature: live.signature, target };
+            held ??= live;
           } else {
-            this.rememberLive(live);
-            if (ZOMBIE_LIVE_EVENTS.has(live.event) && !isAskTarget(target)) {
-              // the plan is about to jump to a later step on these zombies: they are handled, and not news again
-              this.liveHandled.set(live.event, new Set(live.zombieIds ?? []));
-              this.lastLiveJumpAt = this.clock.now();
-            }
             await this.interrupt(abort);
-            return { event: live.event, source: "live", note: `执行中遇到“${EVENT_LABELS[live.event]}”，停在原地等新安排`, ...(whileOverride ? { whileOverride } : {}) };
+            return { event: live, source: "live", note: `执行中遇到“${EVENT_LABELS[live]}”，停在原地等新安排`, ...(whileOverride ? { whileOverride } : {}) };
           }
         }
         await Promise.race([actionPromise, this.clock.sleep(this.pollMs).catch(() => undefined)]);
@@ -1077,10 +944,7 @@ export class DagExecutor {
       await this.closeTokens(scope.tokens);
     }
     if (failure && notInGame(failure)) throw new AbortedError("the game session ended");
-    if (held) {
-      this.rememberLive(held);
-      return { event: held.event, source: "live", note: `“${EVENT_LABELS[held.event]}”发生在这一步后面，等我把手头做完`, finished: true };
-    }
+    if (held) return { event: held, source: "live", note: `“${EVENT_LABELS[held]}”发生在这一步后面，等我把手头做完`, finished: true };
     if (failure) {
       const failed = outcomeOf(failure);
       this.log("plan_action_failed", { id: node.id, type: node.action.type, code: failed.code, note: failed.note });
@@ -1105,85 +969,20 @@ export class DagExecutor {
     }
   }
 
-  /** The first live condition that holds, most urgent first; `null` when nothing is wrong. */
-  private async detectLiveEvent(generation: number, signal: AbortSignal): Promise<{ event: DagEvent; signature: string | null; zombieIds?: number[] } | null> {
+  /** What is new since the last look, most urgent first (empty when nothing is). Every poll moves the baseline on: what was reported is old news. */
+  private async watchLive(generation: number, signal: AbortSignal): Promise<LiveEvent[]> {
     let state: PlayerState;
     try {
       state = await this.bridge.state();
     } catch (error) {
       if (notInGame(error)) throw new AbortedError("the game session ended");
-      return null;
+      return [];
     }
     this.assertCurrent(generation, signal);
-    const reachableNow = (zombie: ZombieSighting): boolean => zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false);
-    const touching = zombiesWithin(state, TOUCH_RADIUS).filter(reachableNow);
-    // a zombie already on the ground is the fight's own business; the second one on its feet is the crowd
-    const pair = zombiesWithin(state, PAIR_RADIUS).filter((zombie) => reachableNow(zombie) && zombie.knockedDown !== true);
-    const seen = zombiesWithin(state, SIGHT_RADIUS);
-    const chasing = seen.filter((zombie) => zombie.targetsPlayer);
-    // a zombie event whose zombies are all gone may fire again when zombies come back
-    const sets: Array<[DagEvent, ZombieSighting[]]> = [["zombie_2plus", pair], ["zombie_1", touching], ["spotted", chasing], ["zombie_unaware", seen]];
-    for (const [event, group] of sets) if (group.length === 0) this.liveHandled.delete(event);
-    if (this.inheritLive) {
-      this.inheritLive = false;
-      const idSet = (group: ZombieSighting[]): Set<number> => new Set(group.flatMap((zombie) => (zombie.id === undefined ? [] : [zombie.id])));
-      const inherited: string[] = [];
-      if (chasing.length > 0) {
-        this.liveHandled.set("spotted", idSet(chasing));
-        inherited.push("spotted");
-      }
-      if (seen.length > 0) {
-        this.liveHandled.set("zombie_unaware", idSet(seen));
-        inherited.push("zombie_unaware");
-      }
-      // a zombie already on the character is the job of a step that answers it; a plan that walks off with one touching still gets cut
-      const first = this.planValue?.nodes[0]?.action.type;
-      if (touching.length === 1 && first !== undefined && FIRST_STEPS_THAT_ANSWER.has(first)) {
-        this.liveHandled.set("zombie_1", idSet(touching));
-        inherited.push("zombie_1");
-      }
-      const bleedingNow = bleedingParts(state).map((injury) => injury.part).sort().join("|");
-      if (bleedingNow) {
-        this.knownLive.set("bleeding", bleedingNow);
-        inherited.push("bleeding");
-      }
-      if ((state.endurance ?? 1) < LOW_ENDURANCE) this.knownLive.set("low_endurance", "low");
-      if (inherited.length > 0) this.log("plan_live_inherited", { events: inherited });
-    }
-    const fresh = (event: DagEvent, group: ZombieSighting[]): boolean => {
-      const handled = this.liveHandled.get(event);
-      if (!handled) return true;
-      // no id to tell them apart (an older bridge): never suppressed
-      return group.some((zombie) => zombie.id === undefined || !handled.has(zombie.id));
-    };
-    const idsOf = (group: ZombieSighting[]): number[] => group.flatMap((zombie) => (zombie.id === undefined ? [] : [zombie.id]));
-    if (pair.length >= 2 && fresh("zombie_2plus", pair)) return { event: "zombie_2plus", signature: null, zombieIds: idsOf(pair) };
-    if (touching.length === 1 && fresh("zombie_1", touching)) return { event: "zombie_1", signature: null, zombieIds: idsOf(touching) };
-    // Bleeding and low endurance are states, not moments: once the thinking layer has been handed one, the same one is
-    // not news again until it changes (another part starts bleeding). Found live 2026-11-29: a bleeding character that
-    // sat down was interrupted on every step, so each wait plan was cut at once and the model re-planned the same sit,
-    // 100+ times at one paid run every 7 seconds.
-    const bleeding = bleedingParts(state).map((injury) => injury.part).sort().join("|");
-    if (bleeding && this.knownLive.get("bleeding") !== bleeding) return { event: "bleeding", signature: bleeding };
-    if (chasing.length > 0) {
-      if (fresh("spotted", chasing)) return { event: "spotted", signature: null, zombieIds: idsOf(chasing) };
-    } else if (seen.length > 0 && fresh("zombie_unaware", seen)) {
-      return { event: "zombie_unaware", signature: null, zombieIds: idsOf(seen) };
-    }
-    const low = (state.endurance ?? 1) < LOW_ENDURANCE;
-    if (low && this.knownLive.get("low_endurance") !== "low") return { event: "low_endurance", signature: "low" };
-    // a condition that has gone (bandaged, rested) may fire again the next time it comes back
-    if (!bleeding) this.knownLive.delete("bleeding");
-    if (!low) this.knownLive.delete("low_endurance");
-    return null;
+    return this.monitor.step(snapshotOf(state));
   }
 
   // ---- the while-thinking actions ---------------------------------------------------------------------------------
-
-  /** Remember that a persistent condition was handed over, so the same one does not interrupt the next step. */
-  private rememberLive(live: { event: DagEvent; signature: string | null }): void {
-    if (live.signature) this.knownLive.set(live.event, live.signature);
-  }
 
   private async runWhileThinking(action: WhileThinkingAction, signal: AbortSignal): Promise<void> {
     this.log("plan_while_thinking", { action });
@@ -1325,6 +1124,7 @@ export class DagExecutor {
     try {
       let path = action.path;
       let reply: InteractInvokeReply | null = null;
+      const since = await this.actionCursor();
       for (let attempt = 0; attempt < 2 && !reply; attempt++) {
         try {
           reply = await this.bridge.interactInvoke({
@@ -1361,8 +1161,10 @@ export class DagExecutor {
       if (signal.aborted) throw new AbortedError();
       const shownName = action.label || reply.label || "这一项";
       if (!reply.instant) {
-        const idle = await this.waitIdle(signal, INTERACT_WAIT_MS);
-        if (!idle) return { ok: false, note: `「${shownName}」一直没做完`, code: "interact_stalled" };
+        // the answering of the bed's dialog is judged by the character being asleep, not by how the queue ended
+        const wait = await this.waitActionOutcome(since, signal, INTERACT_WAIT_MS);
+        if (wait.status === "timeout") return { ok: false, note: `「${shownName}」一直没做完`, code: "interact_stalled" };
+        if (wait.status === "cancelled" && !reply.fed?.includes("confirm")) return wait.outcome;
       }
       // the stove dial is built after the walk to the stove and filled in the moment it exists: what it did is read back
       let ovenNote = "";
@@ -1457,6 +1259,7 @@ export class DagExecutor {
   private async craft(action: Extract<DagAction, { type: "craft" }>, signal: AbortSignal): Promise<ActionOutcome> {
     const shownName = action.label ?? "这件东西";
     const packBefore = await this.packSignature();
+    const since = await this.actionCursor();
     let reply;
     try {
       reply = await this.bridge.craftStart(action.recipe, action.keyItemId);
@@ -1466,8 +1269,9 @@ export class DagExecutor {
     }
     if (!reply.accepted) return { ok: false, note: `游戏没接「制作${shownName}」`, code: "craft_refused" };
     if (signal.aborted) throw new AbortedError();
-    const idle = await this.waitIdle(signal, CRAFT_WAIT_MS);
-    if (!idle) return { ok: false, note: `制作${shownName}一直没做完`, code: "craft_stalled" };
+    const wait = await this.waitActionOutcome(since, signal, CRAFT_WAIT_MS);
+    if (wait.status === "cancelled") return wait.outcome;
+    if (wait.status === "timeout") return { ok: false, note: `制作${shownName}一直没做完`, code: "craft_stalled" };
     // a craft consumes or yields items: a pack that is exactly as it was (same items, same count) means nothing was made
     const packAfter = await this.packSignature();
     if (packBefore !== null && packAfter !== null && packBefore === packAfter) return { ok: false, event: "blocked", note: `「制作${shownName}」的动作做完了，可背包里什么都没变，没做成`, code: "craft_no_effect" };
@@ -1509,6 +1313,38 @@ export class DagExecutor {
       idle = busy ? 0 : idle + 1;
       if (idle >= 2) return true;
       if (this.clock.now() >= deadline) return false;
+      await this.clock.sleep(this.pollMs, signal);
+    }
+  }
+
+  /** Where the game's action queue stands before a step queues something (`/state.actionSeq`); undefined on a bridge older than 0.6.2. */
+  private async actionCursor(): Promise<number | undefined> {
+    return (await this.bridge.state().catch(() => null))?.actionSeq;
+  }
+
+  /**
+   * Waits until what a step queued has left the game's queue, and reads the ENGINE's verdict on it (`/state.recentActions`,
+   * bridge 0.6.2: `perform()` ran, or `stop()` ran, or the action left the queue unfinished) instead of trusting an empty queue:
+   * a queue also empties when `isValid()` kicks the action out silently, when a wall or a reach is in the way, when the character
+   * is hit. Any action since `sinceSeq` that ended `cancelled` / `invalid` (the step's own abort never gets here) is an honest
+   * `blocked / action_cancelled`. Without a cursor (an older bridge) this is `waitIdle` and the caller's own read-back decides.
+   */
+  private async waitActionOutcome(sinceSeq: number | undefined, signal: AbortSignal, timeoutMs = 15_000): Promise<ActionWait> {
+    const deadline = this.clock.now() + timeoutMs;
+    let idle = 0;
+    for (;;) {
+      if (signal.aborted) throw new AbortedError();
+      const state = await this.bridge.state();
+      if (signal.aborted) throw new AbortedError();
+      const lost = lostSince(state, sinceSeq);
+      if (lost.length > 0) {
+        this.log("plan_action_cancelled", { actions: lost.map((end) => `${end.type}:${end.outcome}`) });
+        return { status: "cancelled", outcome: cancelledOutcome(lost) };
+      }
+      const busy = state.currentActions.length > 0 || state.activeMove.status === "moving";
+      idle = busy ? 0 : idle + 1;
+      if (idle >= 2) return { status: "idle" };
+      if (this.clock.now() >= deadline) return { status: "timeout" };
       await this.clock.sleep(this.pollMs, signal);
     }
   }
@@ -1609,12 +1445,13 @@ export class DagExecutor {
       const wantsClosed = action.op === "curtain_close";
       if (entry.curtainOpen !== wantsClosed) return { ok: true, note: wantsClosed ? "窗帘本来就拉着" : "窗帘本来就开着" };
     }
+    const since = await this.actionCursor();
     await this.bridge.doorToggle({ objectKey: action.key, op, preferSide: action.preferSide ?? (op === "lock" ? "inside" : "any") });
-    const idle = await this.waitIdle(signal);
-    if (!idle) return { ok: false, note: "门窗动作一直没做完" };
-    // An emptied action queue is not a changed door: the game drops a lock from the street, a walk that never got beside the
-    // door, a door stuck shut — all of those end with an empty queue too. The door is read back and has to be in the state
-    // that was asked for.
+    const wait = await this.waitActionOutcome(since, signal);
+    if (wait.status === "cancelled") return wait.outcome;
+    if (wait.status === "timeout") return { ok: false, note: "门窗动作一直没做完" };
+    // The engine says the queued actions ran; the door is still read back and has to be in the state that was asked for (the game
+    // drops a lock from the street, a door stuck shut, … with a clean `perform` too).
     let entry: DoorEntry | undefined;
     for (let look = 0; look < 3; look++) {
       entry = (await this.bridge.doors(12).catch(() => null))?.doors.find((candidate) => candidate.objectKey === action.key);
@@ -1635,6 +1472,7 @@ export class DagExecutor {
     const sideOf = (state: Pick<PlayerState, "x" | "y">): number | null => (opening ? ((opening.north ? state.y - opening.y : state.x - opening.x) >= 0 ? 1 : -1) : null);
     const sideBefore = sideOf(before);
     const crossed = (after: PlayerState): boolean => after.z !== before.z || after.isOutside !== before.isOutside || (sideBefore !== null && sideOf(after) !== sideBefore);
+    const since = await this.actionCursor();
     await this.bridge.climbWindow(key);
     const deadline = this.clock.now() + 15_000;
     let idlePolls = 0;
@@ -1642,7 +1480,14 @@ export class DagExecutor {
       if (signal.aborted) throw new AbortedError();
       await this.clock.sleep(this.pollMs, signal);
       const after = await this.bridge.state();
+      // the position is the proof of a climb (the climb itself is an animation that may never show in the queue) and wins over everything
       if (crossed(after)) return { ok: true, note: `翻过了 ${key}` };
+      // the engine ended the walk, the opening or the climb unfinished: the window was not crossed and will not be
+      const lost = lostSince(after, since);
+      if (lost.length > 0) {
+        this.log("plan_action_cancelled", { actions: lost.map((end) => `${end.type}:${end.outcome}`) });
+        return cancelledOutcome(lost);
+      }
       idlePolls = after.currentActions.length === 0 && after.activeMove.status !== "moving" ? idlePolls + 1 : 0;
       // the actions are over and the character is still on the same side: a closed, stuck or blocked window, not a climb
       if (idlePolls >= 2 && this.clock.now() > deadline - 12_000) return { ok: false, event: "blocked", code: "climb_no_effect", note: "没翻过去（窗户可能关着、上锁或被挡住了）" };
@@ -1851,6 +1696,7 @@ export class DagExecutor {
     const wanted = action.take ?? target.items.filter((item) => !item.food?.rotten).map((item) => item.id);
     const limit = action.maxItems ?? 3;
     let taken = 0;
+    let cancelled = 0;
     const notes: string[] = [];
     for (const itemId of wanted.slice(0, limit)) {
       if (signal.aborted) throw new AbortedError();
@@ -1865,10 +1711,14 @@ export class DagExecutor {
         continue;
       }
       try {
+        const since = await this.actionCursor();
         await this.bridge.transferItem({ itemId, from: target.containerKey, to: CARRIED });
-        const idle = await this.waitIdle(signal, 8_000);
-        if (!idle) notes.push(`${itemId} 拿取超时`);
-        // an emptied queue is not a loaded pack: the game cancels the transfer silently when a wall or a reach is in the way
+        const wait = await this.waitActionOutcome(since, signal, 8_000);
+        // the engine's own verdict first (a wall or a reach in the way cancels the transfer silently), the pack read back second
+        if (wait.status === "cancelled") {
+          cancelled += 1;
+          notes.push(`${itemId} 没进到背包（游戏把这次拿取取消了：隔着墙、够不着或被打断）`);
+        } else if (wait.status === "timeout") notes.push(`${itemId} 拿取超时`);
         else if ((await this.carries(itemId)) === true) taken += 1;
         else notes.push(`${itemId} 没进到背包（隔着墙或够不着，游戏把这次拿取取消了）`);
       } catch (error) {
@@ -1880,7 +1730,7 @@ export class DagExecutor {
     }
     const note = taken > 0 ? `从 ${target.containerKey} 拿了 ${taken} 件${notes.length ? `（${notes.join("；")}）` : ""}` : `一件也没拿到：${notes.join("；") || "箱子是空的"}`;
     const overweight = taken === 0 && notes.some((entry) => entry.includes("负重") || entry.includes("太重"));
-    return { ok: taken > 0, note, code: taken > 0 ? undefined : overweight ? "overweight" : "nothing_taken" };
+    return { ok: taken > 0, note, code: taken > 0 ? undefined : overweight ? "overweight" : cancelled > 0 ? "action_cancelled" : "nothing_taken" };
   }
 
   private async storeLoot(action: Extract<DagAction, { type: "store_loot" }>, signal: AbortSignal): Promise<ActionOutcome> {
@@ -1894,13 +1744,16 @@ export class DagExecutor {
     if (movable.length === 0) return { ok: true, note: "身上没有要放下的东西" };
     let stored = 0;
     let missed = 0;
+    let cancelled = 0;
     for (const item of movable) {
       if (signal.aborted) throw new AbortedError();
       try {
+        const since = await this.actionCursor();
         await this.bridge.transferItem({ itemId: item.id, from: CARRIED, to: target.containerKey });
-        const idle = await this.waitIdle(signal, 8_000);
-        // counted only when the item has really left the pack: the game drops the transfer silently when the box is out of reach
-        if (idle && (await this.carries(item.id)) === false) stored += 1;
+        const wait = await this.waitActionOutcome(since, signal, 8_000);
+        if (wait.status === "cancelled") cancelled += 1;
+        // counted only when the engine finished the transfer AND the item has really left the pack
+        if (wait.status === "idle" && (await this.carries(item.id)) === false) stored += 1;
         else if (++missed >= 3 && stored === 0) break;
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
@@ -1909,7 +1762,7 @@ export class DagExecutor {
         this.log("plan_store_failed", { item: item.id, code });
       }
     }
-    return { ok: stored > 0, note: stored > 0 ? `把 ${stored} 件东西放进了 ${target.containerKey}` : `一件也没放进去（${target.containerKey} 满了或打不开）`, code: stored > 0 ? undefined : "nothing_stored" };
+    return { ok: stored > 0, note: stored > 0 ? `把 ${stored} 件东西放进了 ${target.containerKey}` : cancelled > 0 ? `游戏把放进 ${target.containerKey} 的动作取消了（够不着、隔着墙或被打断）` : `一件也没放进去（${target.containerKey} 满了或打不开）`, code: stored > 0 ? undefined : cancelled > 0 ? "action_cancelled" : "nothing_stored" };
   }
 
   private async bandage(signal: AbortSignal): Promise<ActionOutcome> {
@@ -1918,18 +1771,24 @@ export class DagExecutor {
     const bandage = bleedingParts(state).length > 0 || untreatedWounds(state).length > 0;
     const notes: string[] = [];
     let done = 0;
-    // The dressing counts only when the wounds really eased (fewer bleeding or fewer left untreated): an emptied action queue
-    // is also what a cancelled bandage looks like.
+    // The dressing counts only when the engine finished it AND the wounds really eased (fewer bleeding or fewer left untreated):
+    // an emptied action queue is also what a cancelled bandage looks like.
     const woundsBefore = { bleeding: bleedingParts(state).length, untreated: untreatedWounds(state).length };
-    const dressed = async (): Promise<void> => {
-      if (!(await this.waitIdle(signal))) notes.push("包扎超时");
+    let cancelled = false;
+    const dress = async (): Promise<void> => {
+      const since = await this.actionCursor();
+      await this.bridge.bandage();
+      const wait = await this.waitActionOutcome(since, signal);
+      if (wait.status === "cancelled") {
+        cancelled = true;
+        notes.push("包扎被游戏取消了（被打断，或没包成）");
+      } else if (wait.status === "timeout") notes.push("包扎超时");
       else if (await this.woundsEased(woundsBefore)) done += 1;
       else notes.push("包扎的动作做完了，可伤口没有好转");
     };
     if (bandage) {
       try {
-        await this.bridge.bandage();
-        await dressed();
+        await dress();
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
         if (httpCode(error) === "missing_supplies") {
@@ -1945,8 +1804,7 @@ export class DagExecutor {
             }
             notes.push(ripped.note);
             try {
-              await this.bridge.bandage();
-              await dressed();
+              await dress();
               break;
             } catch (again) {
               if (notInGame(again)) throw new AbortedError();
@@ -1963,7 +1821,7 @@ export class DagExecutor {
       }
     }
     if (!bandage) return { ok: true, note: "身上没有要包的伤" };
-    return { ok: done > 0, note: done > 0 ? `包扎好了${notes.length ? `（${notes.join("；")}）` : ""}` : `什么也没做成：${notes.join("；")}`, code: done > 0 ? undefined : "needs_failed" };
+    return { ok: done > 0, note: done > 0 ? `包扎好了${notes.length ? `（${notes.join("；")}）` : ""}` : `什么也没做成：${notes.join("；")}`, code: done > 0 ? undefined : cancelled ? "action_cancelled" : "needs_failed" };
   }
 
   /**

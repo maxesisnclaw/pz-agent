@@ -1,5 +1,6 @@
 package pzagent;
 
+import pzagent.action.ActionTracker;
 import pzagent.action.AttackAction;
 import pzagent.action.BandageAction;
 import pzagent.action.BagAction;
@@ -51,7 +52,7 @@ import java.util.concurrent.Callable;
 
 /** Wires the tick pump, walk supervisor and chat log to the HTTP routes. */
 final class Bridge {
-    static final String VERSION = "0.6.1";
+    static final String VERSION = "0.6.2";
     private static final int CONTAINERS_MAX_RADIUS = 24;
     private static final int BEDS_MAX_RADIUS = 24;
     private static final int BUILDINGS_MAX_RADIUS = 120;
@@ -71,6 +72,7 @@ final class Bridge {
     private long ticksSinceChatRefresh;
 
     void start(BridgeServer server) {
+        pump.everyTick(ActionTracker::ensureInstalled);
         pump.everyTick(this::tickWalk);
         pump.everyTick(ClimbWindowAction::tick);
         pump.everyTick(SleepAction::tick);

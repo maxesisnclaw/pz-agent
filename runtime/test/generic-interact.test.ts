@@ -260,9 +260,10 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
   test("a standing zombie inside two and a half tiles: no dressing, a short sprint away first", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [dressing()];
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:bandage_now", bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    await sleep(20);
     bridge.player.injuries = bleeding;
     bridge.setZombies([hunter(9, BANDAGE_SAFE_RADIUS - 1.2)]);
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:bandage_now", bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
     await until(() => wakes.length > 0, 1_500, "the wake");
     expect(wakes[0]!.whileThinking).toBe("bandage_now");
     await until(() => bridge.called("walkTo").length > 0, 1_500, "the sprint");
@@ -273,9 +274,10 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
   test("a zombie on the ground does not count as standing within reach", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [dressing()];
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:bandage_now", bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    await sleep(20);
     bridge.player.injuries = bleeding;
     bridge.setZombies([{ ...hunter(9, 1.0), knockedDown: true }]);
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:bandage_now", bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
     await until(() => wakes.length > 0, 1_500, "the wake");
     await until(() => bridge.called("bandage").length > 0, 1_500, "the bandage");
     expect(bridge.called("walkTo")).toHaveLength(0);

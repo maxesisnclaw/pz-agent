@@ -1,5 +1,6 @@
 package pzagent.perception;
 
+import pzagent.action.ActionTracker;
 import pzagent.action.TimedActions;
 import pzagent.json.Json;
 import pzagent.world.Round;
@@ -55,6 +56,11 @@ public final class StateReport {
         report.putAll(threats(player));
         report.put("nearbyPlayers", nearbyPlayers(player));
         report.put("currentActions", TimedActions.describeQueue(player));
+        // bridge 0.6.2: how the queued actions really ended (absent when the tracker is not in the game's Lua)
+        Map<String, Object> tracked = ActionTracker.report();
+        if (tracked != null) {
+            report.putAll(tracked);
+        }
         report.put("activeMove", activeMove);
         return report;
     }

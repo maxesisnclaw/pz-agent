@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { DagExecutor, isSurplusLoot, PAIR_RADIUS, pickWearable, type DagExecutorDeps, type PlanTail, type PlanWake } from "../src/dag-executor";
+import { DagExecutor, isSurplusLoot, pickWearable, type DagExecutorDeps, type PlanWake } from "../src/dag-executor";
+import { PAIR_RADIUS } from "../src/live-monitor";
 import { SUBMIT_PLAN_PARAMETERS } from "../src/l2-tools";
 import { compilePlan, DMN_ACTIONS, DMN_LABELS, resolveDmn, type DmnAction } from "../src/plan-dag";
 import { SYSTEM_PROMPT } from "../src/prompt";
@@ -14,10 +15,9 @@ const plan = (raw: unknown) => {
   return result.plan;
 };
 
-function rig(extra: Partial<DagExecutorDeps> = {}, withTail = false) {
+function rig(extra: Partial<DagExecutorDeps> = {}) {
   const bridge = new FakeBridge({ multiplayer: false });
   const wakes: PlanWake[] = [];
-  const tails: PlanTail[] = [];
   const wakeWalks: number[] = [];
   const logs: Array<{ event: string; data?: unknown }> = [];
   const exec = new DagExecutor({
@@ -27,11 +27,10 @@ function rig(extra: Partial<DagExecutorDeps> = {}, withTail = false) {
       wakes.push(wake);
       wakeWalks.push(bridge.called("walkTo").length);
     },
-    ...(withTail ? { onTail: (tail: PlanTail) => tails.push(tail) } : {}),
     log: (event, data) => logs.push({ event, data }),
     ...extra,
   });
-  return { bridge, exec, wakes, tails, wakeWalks, logs };
+  return { bridge, exec, wakes, wakeWalks, logs };
 }
 
 /** One quick step, so the plan ends well and the default-mode action takes over. */
@@ -197,16 +196,22 @@ describe("dmn: what the body does when the plan ends well", () => {
     expect(outdoors.exec.planView?.dmnLabel).toBe("戒备移动");
   });
 
-  test("with the tail wake already out, the end of the plan asks nothing twice but the body still keeps busy", async () => {
-    const { bridge, exec, wakes, tails } = rig({}, true);
+  test("the end of the plan is the one wake: nothing asks for the next plan while the last step is still running, and the wake carries the default-mode action", async () => {
+    const { bridge, exec, wakes, logs } = rig();
     bridge.doorList = [door("door:front", "door", HOME.x + 1, HOME.y, { open: true })];
-    exec.load(quick("tidy_home"));
-    await until(() => bridge.called("doorToggle").length > 0, 2_000, "the door to be shut");
-    expect(tails).toHaveLength(1);
-    expect(wakes).toHaveLength(0);
-    expect(exec.planView).toMatchObject({ thinking: true, dmnLabel: "顺手整理" });
+    bridge.walkMs = 300;
+    exec.load(plan({ dmn: "tidy_home", nodes: [{ id: "n1", action: { type: "move_to", x: HOME.x + 3, y: HOME.y } }] }));
+    await sleep(120);
+    expect(wakes).toHaveLength(0); // the last step is still walking: no pre-wake, no queued plan
+    await until(() => wakes.length > 0, 2_000, "the end-of-plan wake");
+    expect(wakes[0]).toMatchObject({ event: "ok", nodeId: "n1", dmn: "tidy_home" });
+    await until(() => bridge.called("doorToggle").length > 0, 2_000, "the body busy while the model thinks");
+    expect(wakes).toHaveLength(1);
+    expect(logs.map((entry) => entry.event)).not.toContain("plan_tail_wake");
+    expect(logs.map((entry) => entry.event)).not.toContain("plan_queued");
   });
-  test("a plan that only waited has no default-mode action, a queued plan has none either (nothing to fill)", async () => {
+
+  test("a plan that only waited has no default-mode action (nothing to fill)", async () => {
     const { exec, wakes } = rig();
     exec.load(plan({ nodes: [{ action: { type: "wait", seconds: 0.05, sit: true } }] }));
     await until(() => exec.planView === null, 2_000, "the idle plan");
@@ -295,38 +300,41 @@ describe("dmn: the emergency floor holds while it runs", () => {
   });
 });
 
-describe("a queued plan cuts a tail wait at once (soak r2 sat 286 s)", () => {
-  const waitTail = (seconds = 30, sit = false) =>
-    plan({ nodes: [{ id: "n1", action: { type: "door", key: "door:front", op: "open" } }, { id: "n2", label: "坐着等", action: { type: "wait", seconds, sit } }] });
+describe("a new plan replaces whatever the body is doing, with no pre-wake and no queue (the only seam is the default-mode action)", () => {
   const next = () => plan({ title: "接着", nodes: [{ id: "m1", action: { type: "door", key: "door:front", op: "close" } }] });
 
   for (const sit of [false, true]) {
-    test(`a ${sit ? "sit_rest" : "wait"} as the last step: the queued plan starts within a moment, no second wake`, async () => {
-      const { bridge, exec, wakes, tails } = rig({}, true);
+    test(`a long ${sit ? "sit_rest" : "wait"} as the last step: the plan that arrives cuts it at once, and nobody was asked early`, async () => {
+      const { bridge, exec, wakes, logs } = rig();
       bridge.doorList = [door("door:front", "door", HOME.x + 1, HOME.y, {})];
-      exec.load(waitTail(30, sit));
-      await until(() => tails.length > 0, 2_000, "the tail wake");
+      exec.load(plan({ nodes: [{ id: "n1", action: { type: "door", key: "door:front", op: "open" } }, { id: "n2", label: "坐着等", action: { type: "wait", seconds: 30, sit } }] }));
+      await until(() => exec.planView?.nodes.some((node) => node.id === "n2" && node.state === "current") === true, 2_000, "the last step");
       await sleep(40);
+      expect(wakes).toHaveLength(0); // nobody was asked while the last step runs
       const at = Date.now();
-      expect(exec.queueAfter(next())).toBe(true);
-      await until(() => bridge.called("doorToggle").some((call) => (call.args as { op: string }).op === "close"), 2_000, "the queued plan");
+      exec.load(next());
+      await until(() => bridge.called("doorToggle").some((call) => (call.args as { op: string }).op === "close"), 2_000, "the new plan");
       expect(Date.now() - at).toBeLessThan(500); // not 30 s
       expect(exec.currentPlan?.title).toBe("接着");
       expect(wakes).toHaveLength(0);
+      expect(logs.map((entry) => entry.event).filter((event) => event.startsWith("plan_tail") || event.startsWith("plan_queue"))).toEqual([]);
       if (sit) expect(bridge.called("sitRest").some((call) => call.args === false)).toBe(true);
     });
   }
 
-  test("a last step that does something is still served to the end", async () => {
-    const { bridge, exec, tails } = rig({}, true);
-    bridge.doorList = [door("door:front", "door", HOME.x + 1, HOME.y, {})];
-    bridge.walkMs = 400;
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "door", key: "door:front", op: "open" } }, { id: "n2", action: { type: "move_to", x: HOME.x + 3, y: HOME.y } }] }));
-    await until(() => tails.length > 0, 2_000, "the tail wake");
+  test("a last step that finishes asks once with the picture of that moment; the plan that answers interrupts the default-mode action at once", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.doorList = [door("door:front", "door", HOME.x + 1, HOME.y, { open: true })];
+    exec.load(plan({ dmn: "tidy_home", nodes: [{ id: "n1", action: { type: "move_to", x: HOME.x + 3, y: HOME.y } }] }));
+    await until(() => wakes.length > 0, 2_000, "the wake");
+    expect(wakes[0]).toMatchObject({ event: "ok", dmn: "tidy_home" });
+    await until(() => inDmn(exec, "顺手整理"), 2_000, "the default-mode action");
     const at = Date.now();
-    exec.queueAfter(next());
-    await until(() => bridge.called("doorToggle").some((call) => (call.args as { op: string }).op === "close"), 3_000, "the queued plan");
-    expect(Date.now() - at).toBeGreaterThan(250);
+    exec.load(next());
+    await until(() => exec.planView?.dmnLabel === undefined || exec.planView?.dmnLabel === null, 1_000, "the DMN to end");
+    await until(() => bridge.called("doorToggle").some((call) => (call.args as { op: string }).op === "close"), 2_000, "the new plan's first step");
+    expect(Date.now() - at).toBeLessThan(600);
+    expect(wakes).toHaveLength(1);
   });
 });
 

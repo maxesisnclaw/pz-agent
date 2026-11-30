@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { AlertLog } from "../src/alerts";
 import { ChatOutbox } from "../src/chat";
-import { describeMove, DagExecutor, PAIR_RADIUS, type PlanWake } from "../src/dag-executor";
+import { describeMove, DagExecutor, type PlanWake } from "../src/dag-executor";
+import { PAIR_RADIUS } from "../src/live-monitor";
 import { createGameTools, SUBMIT_PLAN_DESCRIPTION } from "../src/l2-tools";
 import { SYSTEM_PROMPT } from "../src/prompt";
 import { compilePlan } from "../src/plan-dag";
@@ -163,11 +164,12 @@ describe("fight_nearest: the doorway rhythm", () => {
 
   test("the thinking gap's own shove_or_fight does not bail out on a crowd (it is what fights while the model thinks)", async () => {
     const { bridge, exec, wakes } = rig();
+    exec.load(plan({ title: "等", default_while_thinking: "shove_or_fight", nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_2plus: "ask_l2:shove_or_fight" } }] }));
+    await sleep(20);
     bridge.setZombies([
       { id: 1, distance: 1, x: HOME.x + 1, y: HOME.y, targetsPlayer: true, meleeReachable: true },
       { id: 2, distance: 1.9, x: HOME.x, y: HOME.y + 1.9, targetsPlayer: true, meleeReachable: true },
     ]);
-    exec.load(plan({ title: "等", default_while_thinking: "shove_or_fight", nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_2plus: "ask_l2:shove_or_fight" } }] }));
     await until(() => wakes.length > 0, 2_000, "the wake");
     await until(() => bridge.attacks.length > 0, 2_000, "the body fighting meanwhile");
   });

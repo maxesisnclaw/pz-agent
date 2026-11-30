@@ -77,7 +77,8 @@ Threats: `zombieCount`, `nearestZombies` (≤ 15: `id, distance, x, y, floor, kn
 `sameBuilding` (player and zombie are in the same `IsoBuilding`), `sameRoom` (same non-null `IsoRoom`), `visible`
 (`LosUtil.lineClear(cell, px,py,pz, zx,zy,zz, false) != Blocked`; an unloaded square counts as visible)), `nearbyPlayers`
 (`username, name, x, y, z, distance`). Actions: `currentActions`
-(`[{position,type,started,progress,maxTime}]`, position 1 is the running one) and `activeMove`
+(`[{position,type,started,progress,maxTime}]`, position 1 is the running one), since 0.6.2 `actionSeq` and `recentActions` (the
+engine's verdict on every timed action, see "Bridge 0.6.2" below) and `activeMove`
 (see `walk_to`; status `idle|moving|arrived|aborted_zombie|aborted_stuck|failed`).
 
 Since 0.5.1 every zombie also carries **`meleeReachable`**: whether one turn and one swing could hit it — the game's own
@@ -735,6 +736,58 @@ Body `{ "token": "ui-6" }`. How the operation behind a token stands, read only: 
 * `GET /health` carries `fps` (`GameWindow.averageFPS`, one decimal) so a caller can see that its menu reads did not cost frames.
 * `GET /state` carries `placementCursor`: the class of the placement / build cursor the player is dragging (`getCell():getDrag(0)`), or `null`. Building a menu cancels a cursor, so a caller reads no menus while it is not `null`.
 * `GET /nearby/fixtures`, `/nearby/tvs` and `/nearby/beds` are what the runtime's safe-state prefetch merges (one request per square, not per object).
+
+## Bridge 0.6.2: the engine's verdict on every timed action (`/state.actionSeq`, `/state.recentActions`)
+
+An empty `/state.currentActions` never meant "it was done": the same empty queue is what `isValid()` returning false leaves
+(the game kicks the action out silently), a transfer that a wall or a reach cancelled, a craft the game refused to start, a hit
+that interrupted the character. 0.6.2 reports what the **engine itself** did with each action, for every `ISTimedAction` of
+the local player — the bridge's own actions, the generic `/interact/invoke`, `/craft/start`, all of them.
+
+**B42.22.2 lifecycle** (read from `media/lua/client/TimedActions/ISTimedActionQueue.lua`, `shared/TimedActions/ISBaseTimedAction.lua`):
+`ISTimedActionQueue.add(action)` (and `addAfter`) returns without queueing when `action.ignoreAction`, the character is asleep,
+or it is dragging a corpse; otherwise the action is appended and, when the queue was empty, `action:begin()` starts it at
+once. The game then calls `action:perform()` when the work is done (`ISBaseTimedAction:perform` → `queue:onCompleted(self)`
+starts the next one), or `action:stop()` when it is interrupted — `stop()` is also what runs when the engine finds
+`action:isValid()` false while it works (`ISBaseTimedAction:stop` → `queue:resetQueue()`). `resetQueue` / `clearQueue` call
+`action:forceCancel()` on every action that had **not started yet** (that is the only call they get), and a stalled action
+(`hasStalled`) is removed by `onCompleted` with neither `perform` nor `stop`.
+
+**The tracker** (`pzagent.action.ActionTracker`; a small Lua chunk `PZAT`, compiled with the game's own `loadstring` on the main
+thread by a TickPump task and living only in the running game's Lua state — nothing is written to the install; installed again
+after the Lua state is rebuilt, never twice):
+
+* wraps `ISTimedActionQueue.add` and `addAfter`; for an action whose `character` is the local player it assigns the next
+  `actionSeq` (monotonic, starts at 1 per game session) **before** the call and wraps the action's own `perform`, `stop` and
+  `forceCancel` (idempotent: a re-added action keeps its number and is never wrapped twice). If the queue dropped the action at the door
+  (`hasAction` false afterwards) the number is given back and no verdict is ever written for it.
+* the **first** verdict wins and is final: `perform()` → `completed`; `stop()` → `invalid` when `action:isValid()` is false
+  at that moment (the silent kick-out), else `cancelled` (an interruption: a hit, a walk, `POST /action/stop`); `forceCancel()` →
+  `cancelled`. An action that left the queue with none of the three (a stall) is found by a sweep when `/state` is read and ends
+  `cancelled`. `completed` never turns into anything else.
+* a ring of the last 32 verdicts; the table of actions still waiting holds nothing that has left the queue. No leak: every
+  reference is dropped with the verdict.
+
+**`GET /state` additions** (absent when the tracker is not in the Lua state — a caller must then fall back to the queue and a read-back):
+
+```json
+{"actionSeq": 41,
+ "recentActions": [{"seq": 39, "type": "ISInventoryTransferAction", "outcome": "completed", "tick": 90211},
+                   {"seq": 40, "type": "ISWalkToTimedAction", "outcome": "cancelled", "tick": 90260},
+                   {"seq": 41, "type": "ISOpenCloseDoor", "outcome": "invalid", "tick": 90301}]}
+```
+
+`actionSeq` is the cursor: the number of the latest action the queue took. `recentActions` are the last ≤ 10 verdicts, oldest
+first (order of ending, not of number); `outcome` is `completed | cancelled | invalid`; `tick` counts game `OnTick`s since the
+tracker was installed. A caller reads `actionSeq` **before** it asks the bridge to queue something and, after the call, treats
+every entry with `seq > cursor` that is not `completed` as an action the engine ended unfinished — not caused by itself when it
+did not call `/action/stop` in between.
+
+The runtime (`dag-executor.ts` `waitActionOutcome`) uses exactly that for `interact`, `craft`, `door`, `climb_window`,
+`loot_nearby`, `store_loot` and `bandage`: any such action ending `cancelled`/`invalid` is a `blocked` step with code
+`action_cancelled`. The step-specific read-backs stay (the door's state, the crossed window — the climb itself is an
+animation that may never be an action —, the pack after a craft or a transfer, the wounds after a dressing); a bridge older than
+0.6.2 reports neither field and the runtime falls back to them alone.
 
 ## Updating to a new game build
 
