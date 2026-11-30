@@ -9,7 +9,7 @@
  * returned as `knownKeys` for the plan validator.
  */
 
-import type { BridgeApi, DoorEntry, GameItem, PlayerState, ZombieSighting } from "./bridge-types";
+import type { BridgeApi, DoorEntry, FixtureEntry, GameItem, PlayerState, ZombieSighting } from "./bridge-types";
 import { EVENT_LABELS, planView, type CompiledPlan, type PlanProgress, type WhileThinkingAction, WHILE_THINKING_LABELS } from "./plan-dag";
 import { isUsableBandage } from "./items";
 import type { Safehouse } from "./policy";
@@ -38,6 +38,7 @@ export interface Situation {
     beds: Array<{ objectKey: string; bedType: string; inside: boolean; distance: number; buildingDefId: string | null }>;
     buildings: Array<{ name: string; distance: number; residential: boolean; zombiesInside: number; zombiesAround6: number; doorsUnlocked: number; windowsClimbable: number; loaded: boolean }>;
     tvs: Array<{ objectKey: string; distance: number; powered: boolean; on: boolean }>;
+    fixtures: FixtureEntry[];
   };
 }
 
@@ -63,6 +64,70 @@ export function meleeReachableFor(player: PlayerState, zombie: ZombieSighting): 
 }
 
 const itemName = (item: GameItem): string => item.name?.trim() || item.fullType.replace(/^.*\./, "");
+
+export const MAX_OTHER_ITEM_ENTRIES = 12;
+export const MAX_FIXTURE_ENTRIES = 12;
+const MAX_IDS_SHOWN = 4;
+/** A carried garment wetter than this (0..100) is called damp: it can be wrung out, and it chills the body. */
+const DAMP_WETNESS = 10;
+
+/** The few words that say why a carried thing is worth a `discover_interactions` call. */
+export function itemHint(item: GameItem): string | null {
+  if (item.food?.sealed) return "未开封";
+  if (item.fluid && (item.fluid.amount ?? 0) <= 0.001) return "空容器";
+  if ((item.clothing?.wetness ?? 0) > DAMP_WETNESS) return "潮湿";
+  if (item.book || item.category === "Literature") return "书";
+  return null;
+}
+
+/** What a carried thing is for, roughly: the things a survivor acts on first come first (food, drink, medicine, wet clothes). */
+function otherItemRank(item: GameItem): number {
+  if (item.food || item.fluid || item.medical || (item.clothing?.wetness ?? 0) > DAMP_WETNESS) return 0;
+  if (item.book || item.category === "Literature" || item.category === "Tool" || item.category === "Electronics" || item.drainable) return 1;
+  return 2;
+}
+
+/**
+ * The carried, not-equipped things no other line of the picture names: cans and openers, bottles, medicine, books,
+ * torches and batteries, damp clothes, a watch, cigarettes. Same-looking things share one entry (`×3`, ids listed).
+ * Returns the text, the ids of every thing it names and how many more did not fit.
+ */
+export function otherCarriedItems(items: GameItem[], shownElsewhere: ReadonlySet<number>): { text: string | null; ids: number[]; more: number } {
+  const others = items.filter((item) => !item.equipped && !shownElsewhere.has(item.id));
+  const groups = new Map<string, { rank: number; first: GameItem; hint: string | null; ids: number[] }>();
+  for (const item of others) {
+    const hint = itemHint(item);
+    const key = `${item.fullType}|${hint ?? ""}`;
+    const group = groups.get(key);
+    if (group) group.ids.push(item.id);
+    else groups.set(key, { rank: otherItemRank(item), first: item, hint, ids: [item.id] });
+  }
+  const ordered = [...groups.values()].sort((a, b) => a.rank - b.rank);
+  const shown = ordered.slice(0, MAX_OTHER_ITEM_ENTRIES);
+  const text = shown.map((group) => {
+    const ids = group.ids.slice(0, MAX_IDS_SHOWN).join("／") + (group.ids.length > MAX_IDS_SHOWN ? "…" : "");
+    return `${itemName(group.first)}${group.ids.length > 1 ? ` ×${group.ids.length}` : ""}${group.hint ? `〔${group.hint}〕` : ""}（编号 ${ids}）`;
+  });
+  const more = ordered.slice(MAX_OTHER_ITEM_ENTRIES).reduce((sum, group) => sum + group.ids.length, 0);
+  return { text: shown.length > 0 ? `${text.join("、")}${more > 0 ? `、另有 ${more} 件没列` : ""}` : null, ids: shown.flatMap((group) => group.ids), more };
+}
+
+const FIXTURE_LABELS: Record<string, string> = {
+  water: "水源",
+  stove: "炉灶",
+  fireplace: "壁炉/烤架",
+  light_switch: "电灯开关",
+  washer: "洗衣机",
+  dryer: "烘干机",
+  generator: "发电机",
+};
+
+/** The functional furniture around, each with the exact tile `discover_interactions` takes as x、y. */
+export function fixtureLine(fixtures: FixtureEntry[]): string | null {
+  if (fixtures.length === 0) return null;
+  const entries = fixtures.slice(0, MAX_FIXTURE_ENTRIES).map((fixture) => `${FIXTURE_LABELS[fixture.kind] ?? fixture.kind}「${fixture.name}」(${fixture.x}, ${fixture.y})，${fixture.state}，${meters(fixture.distance)}`);
+  return `附近设施（想知道能做什么：discover_interactions 传它的 x、y）：${entries.join("；")}`;
+}
 
 /** What a carried/worn set is missing: the first thing a naked survivor has to fix. */
 export function clothingGaps(state: PlayerState, items: GameItem[], inventoryKnown: boolean): string[] {
@@ -102,7 +167,7 @@ async function nearbyDressingSupplies(bridge: BridgeApi): Promise<string[]> {
  */
 export async function readSituation(bridge: BridgeApi, options: SituationOptions = {}): Promise<Situation> {
   const radius = Math.max(4, Math.min(24, options.radius ?? 10));
-  const [stateResult, inventoryResult, doorsResult, containersResult, bedsResult, buildingsResult, tvsResult] = await Promise.all([
+  const [stateResult, inventoryResult, doorsResult, containersResult, bedsResult, buildingsResult, tvsResult, fixturesResult] = await Promise.all([
     bridge.state().then((value) => value).catch(() => null),
     bridge.inventory().catch(() => null),
     bridge.doors(radius).catch(() => null),
@@ -110,6 +175,8 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     bridge.beds(radius + 6).catch(() => null),
     bridge.buildings(40).catch(() => null),
     bridge.tvs(radius).catch(() => null),
+    // an older bridge has no /nearby/fixtures: the line is simply left out
+    bridge.nearbyFixtures(8).catch(() => null),
   ]);
 
   const state = stateResult;
@@ -119,6 +186,8 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
   const beds = (bedsResult?.beds ?? []).slice().sort((a, b) => a.distance - b.distance);
   const buildings = (buildingsResult?.buildings ?? []).slice().sort((a, b) => a.distance - b.distance);
   const tvs = (tvsResult?.tvs ?? []).slice().sort((a, b) => a.distance - b.distance);
+  const fixtures = (fixturesResult?.fixtures ?? []).slice().sort((a, b) => a.distance - b.distance);
+  let otherItemIds: number[] = [];
 
   const reach = state?.meleeReach ?? 1.1;
   const zombies = (state?.nearestZombies ?? []).filter((zombie) => (state ? zombie.floor === state.z : true));
@@ -180,7 +249,15 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
           ? `敷料：随身没有绷带；${ways.join("；")}。危急时直接 maintain_needs{bandage:true}：它会自己先撕备用布、再扒脚边尸体/箱子里的敷料和衣服、最后脱下身上最不要紧的衣服（袜子/内衣/T恤/衬衫，不脱鞋）撕成碎布条再包扎，不用干等，也可以先交一步 rip_clothing`
           : "敷料：随身没有绷带，身上也没有能脱能撕的棉布衣服，脚边也没有现成的；去柜子里翻绷带、布条、床单或备用衣物",
       );
-    }    if (ripText) lines.push(ripText);
+    }
+    if (ripText) lines.push(ripText);
+    // Everything else carried (cans and an opener, bottles, pills, books, a torch, damp clothes, a watch...) used to be
+    // invisible here, so the thinking layer never saw an itemId to hand to discover_interactions (soak 2026-11-30).
+    // A damp garment is also named here (with 〔潮湿〕) even when it is in the wearable / tearable list: wringing it out is a native interaction.
+    const shownElsewhere = new Set<number>([...carriedWeapons, ...wearable, ...bandages, ...rippable.slice(0, 4)].filter((item) => itemHint(item) !== "潮湿").map((item) => item.id));
+    const other = otherCarriedItems(items, shownElsewhere);
+    otherItemIds = other.ids;
+    if (other.text) lines.push(`随身其他物品（想知道能做什么：discover_interactions 传 itemId）：${other.text}`);
     const bitten = (state.injuries ?? []).filter((injury) => injury.bitten);
     if (bitten.length > 0) {
       lines.push(`致命：${bitten.map((injury) => injury.part).join("、")} 被咬了（这个难度下被咬必死）。别坐在屋里干等：拿武器出门，打怪、探图、搜刮，拼到最后一口气，把地图和打法经验留给下一代`);
@@ -216,6 +293,8 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
 
   if (beds.length > 0) lines.push(`床：${beds.slice(0, 3).map((bed) => `${bed.objectKey}（${bed.bedType}，${meters(bed.distance)}${bed.inside ? "，室内" : "，室外"}）`).join("、")}`);
   if (tvs.length > 0) lines.push(`电视：${tvs.slice(0, 2).map((tv) => `${tv.objectKey}（${meters(tv.distance)}${tv.powered ? "，通电" : "，没电"}）`).join("、")}`);
+  const fixturesText = fixtureLine(fixtures);
+  if (fixturesText) lines.push(fixturesText);
   if (buildings.length > 0) {
     const nearest = buildings.slice(0, 3).map((building) => `${building.residential ? "民宅" : "建筑"} ${meters(building.distance)}${building.loaded ? "" : "（没加载）"}，里面 ${building.zombiesInside} 只，附近 ${building.zombiesAround6} 只，${building.entrances.doorsUnlocked} 门没锁、${building.entrances.windowsClimbable} 窗可翻`);
     lines.push(`周边：${buildings.length} 栋；${nearest.join("；")}`);
@@ -236,7 +315,7 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     doors: doors.filter((door) => door.type !== "window").map((door) => door.objectKey),
     windows: doors.filter((door) => door.type === "window").map((door) => door.objectKey),
     containers: containers.map((container) => container.containerKey),
-    items: [...new Set([...items.map((item) => item.id), ...containers.flatMap((container) => container.items.map((item) => item.id))])].slice(0, 60),
+    items: [...new Set([...otherItemIds, ...items.map((item) => item.id), ...containers.flatMap((container) => container.items.map((item) => item.id))])].slice(0, 60),
   };
 
   return {
@@ -259,6 +338,7 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
         loaded: building.loaded,
       })),
       tvs: tvs.map((tv) => ({ objectKey: tv.objectKey, distance: tv.distance, powered: tv.powered, on: tv.on })),
+      fixtures,
     },
   };
 }

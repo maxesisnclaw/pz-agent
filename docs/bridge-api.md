@@ -196,6 +196,9 @@ nearest first (≤ 60). Only buildings with at least one loaded ground-floor squ
 | `zombiesAround6` | living zombies outside any building within 6 tiles of the footprint |
 | `entrances` | `{doors, doorsUnlocked, windows, windowsClimbable, list[≤16]}`; `list` items = `{objectKey,type,x,y,z,open,locked,barricaded,climbable}` for exterior doors/windows on the **ground floor**: squares of the footprint + 1 tile margin whose `getBuildingDef()` is this building, **plus** openings stored on the square just outside the footprint — a door or window in a south or east wall belongs to the outer square, which has no `BuildingDef`; it is counted when the interior square behind it (`WorldDoors.innerNeighbour`: y−1 for a north-facing opening, x−1 otherwise) belongs to this building. Before the fix a house whose only door was on its south/east side reported `doors:0` and its south windows were missing |
 
+### `GET /nearby/fixtures?radius=8` (1‒12; 0.6.0, read-only)
+Non-container functional furniture of the player's floor, nearest first, at most 12 (at most 3 light switches and 4 of any other kind, so a house full of switches does not hide the sink), neighbouring tiles of the same kind+name merged: `fixtures[] = {kind, name, x, y, z, distance, state}` with `kind` ∈ `water` (`hasWater()`: sink, toilet, bath, rain barrel), `stove` (`IsoStove`), `fireplace` (`IsoFireplace`/`IsoBarbecue`), `light_switch` (`IsoLightSwitch`, street lights skipped), `washer` (`IsoClothingWasher`/`IsoCombinationWasherDryer`), `dryer`, `generator`. `x,y` is the exact tile for `/interact/options` with `target:{kind:"world",x,y}`. Also 0.6.0: `/inventory` clothing items carry `clothing.wetness` (0‒100).
+
 ### `GET /nearby/tvs?radius=12` (1‒24)
 Television sets (`IsoTelevision`, same floor as the player): `objectKey` (`tv:x,y,z:objectIndex`), `class`, `name`
 (`DeviceData.getDeviceName()`), `x,y,z,distance`, `on` (`getIsTurnedOn()`), `powered` (battery: `getPower() > 0`; else

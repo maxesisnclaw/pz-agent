@@ -153,6 +153,8 @@ public final class ItemJson {
             // a dirty or bloody garment tears into dirty rags, which a bandage will not take
             json.put("dirtiness", Round.two(clothing.getDirtiness()));
             json.put("bloodLevel", Round.two(clothing.getBloodlevel()));
+            // 0..100: a wet garment can be wrung out (generic interact) and chills the body until it dries
+            json.put("wetness", Round.two(clothing.getWetness()));
         }
         return json;
     }

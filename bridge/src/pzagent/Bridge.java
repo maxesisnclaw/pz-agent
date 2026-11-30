@@ -39,6 +39,7 @@ import pzagent.perception.BedsReport;
 import pzagent.perception.BuildingsReport;
 import pzagent.perception.ContainersReport;
 import pzagent.perception.DoorsReport;
+import pzagent.perception.FixturesReport;
 import pzagent.perception.InventoryReport;
 import pzagent.perception.StateReport;
 import pzagent.perception.TvsReport;
@@ -94,6 +95,8 @@ final class Bridge {
                         request.queryFlag("includeUnloaded", false))));
         server.get("/nearby/tvs", request -> onPlayer(player ->
                 TvsReport.build(player, radius(request, 12, 24))));
+        server.get("/nearby/fixtures", request -> onPlayer(player ->
+                FixturesReport.build(player, radius(request, 8, 12))));
         server.get("/nearby/beds", request -> onPlayer(player ->
                 BedsReport.build(player, radius(request, 16, BEDS_MAX_RADIUS), buildingDefId(request))));
         server.get("/ui/windows", request -> onMain(UiWindows::list));

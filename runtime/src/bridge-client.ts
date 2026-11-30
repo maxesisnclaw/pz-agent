@@ -22,6 +22,7 @@ import type {
   ClickToStartReply,
   DismissTarget,
   EquipWeaponReply,
+  FixturesReply,
   NewSingleplayerReply,
   NewSingleplayerRequest,
   RipClothingReply,
@@ -128,6 +129,9 @@ export class BridgeClient implements BridgeApi {
   }
   tvs(radius = 12) {
     return this.request<TvsReply>("GET", `/nearby/tvs?radius=${clampRadius(radius, 24)}`);
+  }
+  nearbyFixtures(radius = 8) {
+    return this.request<FixturesReply>("GET", `/nearby/fixtures?radius=${clampRadius(radius, 12)}`);
   }
   chatRecent(since = 0) {
     return this.request<ChatReply>("GET", `/chat/recent?since=${since}`);

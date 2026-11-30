@@ -210,7 +210,7 @@ export interface GameItem {
   /** A HandWeapon (bridge 0.5.0): what the melee scoring in `skills/combat.ts` needs. */
   weapon?: { maxDamage?: number; minDamage?: number; maxRange?: number; condition?: number; conditionMax?: number; twoHanded?: boolean; ranged?: boolean };
   /** A piece of clothing (bridge 0.5.1): the body slot `wear_item` puts it in. */
-  clothing?: { bodyLocation?: string | null; dirtiness?: number; bloodLevel?: number };
+  clothing?: { bodyLocation?: string | null; dirtiness?: number; bloodLevel?: number; /** 0..100, bridge 0.6.0 */ wetness?: number };
   /** The craft recipe that tears this carried, not-worn item into rags (`RipClothing` / `RipSheets`), bridge 0.5.2. */
   rippable?: "RipClothing" | "RipSheets";
   /** A garment on the body that `rip_clothing{allowEquipped:true}` would take off and tear (bridge 0.5.3; never shoes, bags or hats). */
@@ -465,6 +465,25 @@ export interface TvsReply {
   radius: number;
   count: number;
   tvs: TvEntry[];
+}
+
+/** `GET /nearby/fixtures` (bridge 0.6.0): a functional, non-container piece of furniture on the character's floor. */
+export interface FixtureEntry {
+  kind: "water" | "stove" | "fireplace" | "light_switch" | "washer" | "dryer" | "generator" | string;
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+  distance: number;
+  /** Short words in the game's own terms (开着 / 亮着 / 有水 3.2/10 …). */
+  state: string;
+}
+
+export interface FixturesReply {
+  ok: true;
+  radius: number;
+  count: number;
+  fixtures: FixtureEntry[];
 }
 
 export interface TvRequest {
@@ -723,6 +742,7 @@ export interface BridgeApi {
   doors(radius?: number, query?: DoorsQuery): Promise<DoorsReply>;
   buildings(radius?: number): Promise<BuildingsReply>;
   tvs(radius?: number): Promise<TvsReply>;
+  nearbyFixtures(radius?: number): Promise<FixturesReply>;
   chatRecent(since?: number): Promise<ChatReply>;
   walkTo(request: WalkRequest): Promise<WalkReply>;
   stop(): Promise<{ ok: true; activeMove: ActiveMove }>;

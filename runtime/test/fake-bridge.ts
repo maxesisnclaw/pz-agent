@@ -41,6 +41,8 @@ import type {
   TvEntry,
   TvRequest,
   TvsReply,
+  FixtureEntry,
+  FixturesReply,
   UiDismissReply,
   UiWindowsReply,
   WalkReply,
@@ -99,6 +101,7 @@ export class FakeBridge implements BridgeApi {
   lockedVehicles = new Set<string>();
   buildingList: BuildingEntry[] = [];
   tvList: TvEntry[] = [];
+  fixtureList: FixtureEntry[] = [];
   /** Where climbing through a window (by objectKey) leaves the character: position and the building it is now in. */
   windowDestinations = new Map<string, { x: number; y: number; buildingId: number; buildingDefId?: string }>();
   /** null = the climb is queued at once; a number = B42-online behaviour (open first, climb queued this many ms later, empty queue in between). */
@@ -312,6 +315,12 @@ export class FakeBridge implements BridgeApi {
     this.record("tvs", radius);
     const list = this.tvList.map((entry) => ({ ...entry, distance: Math.hypot(entry.x - this.player.x, entry.y - this.player.y) })).filter((entry) => entry.distance <= radius);
     return structuredClone({ ok: true as const, radius, count: list.length, tvs: list });
+  }
+
+  async nearbyFixtures(radius = 8): Promise<FixturesReply> {
+    this.record("nearbyFixtures", radius);
+    const list = this.fixtureList.map((entry) => ({ ...entry, distance: Math.hypot(entry.x - this.player.x, entry.y - this.player.y) })).filter((entry) => entry.distance <= radius).sort((a, b) => a.distance - b.distance);
+    return structuredClone({ ok: true as const, radius, count: list.length, fixtures: list });
   }
 
   async climbWindow(objectKey: string): Promise<QueuedReply> {
