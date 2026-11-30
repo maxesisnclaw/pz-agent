@@ -133,6 +133,8 @@ export class ObsController {
   private readonly pending = new Map<string, Pending>();
   private nextRequest = 1;
   private loggedDown = false;
+  /** The scene's game-capture source, found once and kept until OBS says it is gone. */
+  private gameSource: string | null = null;
 
   private input: SceneInput | null = null;
   private current: string | null = null;
@@ -225,6 +227,43 @@ export class ObsController {
 
   async stopStream(): Promise<ObsReply> {
     return await this.request("StopStream", {});
+  }
+
+  // ---- the clean game picture -------------------------------------------------------------------------------------
+
+  /** The scene's capture source that carries the game itself (no overlay): the first enabled game / window / screen capture. */
+  async findGameSource(): Promise<string | null> {
+    const reply = await this.request("GetSceneItemList", { sceneName: this.config.sceneAi });
+    if (!reply.ok) return null;
+    const items = (reply.data?.sceneItems as Array<{ sourceName?: string; inputKind?: string; sceneItemEnabled?: boolean }> | undefined) ?? [];
+    const capture = items.find((item) => item.sceneItemEnabled !== false && typeof item.sourceName === "string" && /^(game_capture|window_capture|monitor_capture|xcomposite_input|screen_capture)$/.test(item.inputKind ?? ""));
+    return capture?.sourceName ?? null;
+  }
+
+  /**
+   * One still of the game source alone (`GetSourceScreenshot`: rendered by OBS from its own copy of the frame, so the game's
+   * main thread is never touched and the overlay is not in it). Never throws: OBS being off or slow comes back as `ok: false`.
+   */
+  async gameScreenshot(options: { width: number; height: number; quality: number; timeoutMs: number }): Promise<{ ok: true; base64: string; mimeType: "image/jpeg"; source: string } | { ok: false; why: string }> {
+    if (!this.enabled || !this.identified) return { ok: false, why: "obs_not_connected" };
+    try {
+      const deadline = this.now() + options.timeoutMs;
+      if (!this.gameSource) this.gameSource = await this.findGameSource();
+      if (!this.gameSource) return { ok: false, why: "no_game_source" };
+      const remaining = Math.max(200, deadline - this.now());
+      const reply = await this.request("GetSourceScreenshot", { sourceName: this.gameSource, imageFormat: "jpeg", imageWidth: options.width, imageHeight: options.height, imageCompressionQuality: options.quality }, remaining);
+      if (!reply.ok) {
+        // a renamed / removed source is looked up again next time
+        if (reply.code === 600 || reply.code === 601) this.gameSource = null;
+        return { ok: false, why: reply.comment ?? `obs_code_${reply.code}` };
+      }
+      const imageData = reply.data?.imageData;
+      if (typeof imageData !== "string") return { ok: false, why: "no_image_data" };
+      const base64 = imageData.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "");
+      return base64 === "" ? { ok: false, why: "empty_image" } : { ok: true, base64, mimeType: "image/jpeg", source: this.gameSource };
+    } catch (error) {
+      return { ok: false, why: (error as Error).message };
+    }
   }
 
   // ---- connection -------------------------------------------------------------------------------------------------
@@ -357,7 +396,7 @@ export class ObsController {
     }
   }
 
-  private request(type: string, data: Record<string, unknown>): Promise<{ ok: boolean; code: number; comment?: string; data?: Record<string, unknown> }> {
+  private request(type: string, data: Record<string, unknown>, timeoutMs = this.requestTimeoutMs): Promise<{ ok: boolean; code: number; comment?: string; data?: Record<string, unknown> }> {
     return new Promise((resolve) => {
       const socket = this.socket;
       if (!socket || !this.identified) {
@@ -368,7 +407,7 @@ export class ObsController {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         resolve({ ok: false, code: 0, comment: "timeout" });
-      }, this.requestTimeoutMs);
+      }, timeoutMs);
       this.pending.set(id, { resolve, timer });
       try {
         this.send(socket, 6, { requestType: type, requestId: id, requestData: data });

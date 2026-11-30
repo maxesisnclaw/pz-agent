@@ -127,7 +127,7 @@ export type DagAction =
   | { type: "move_to"; x: number; y: number; z?: number; run?: boolean; sneak?: boolean; arrivalRadius?: number }
   | { type: "flee"; distance?: number; run?: boolean }
   | { type: "door"; key: string; op: DoorOperation; preferSide?: "inside" | "any" }
-  | { type: "climb_window"; key: string }
+  | { type: "climb_window"; key: string; into?: "inside" | "outside" }
   | { type: "fight_nearest"; maxSwings?: number; targetId?: number }
   | { type: "loot_nearby"; containerKey?: string; take?: number[]; maxItems?: number }
   | { type: "store_loot"; containerKey?: string }
@@ -495,7 +495,9 @@ export function parseAction(raw: unknown, step: number, context: CompileContext 
     case "climb_window": {
       const key = str("key") ?? str("objectKey") ?? str("object_key");
       if (!key) return { action: null, issues: [`${at}的 climb_window 需要 key（场景里给出的可翻窗 key）`], notes };
-      return { action: { type: "climb_window", key }, issues, notes };
+      const into = (str("into") ?? "").toLowerCase();
+      if (into !== "" && into !== "inside" && into !== "outside") return { action: null, issues: [`${at}的 climb_window.into 只能是 inside（翻进屋）或 outside（翻出屋）`], notes };
+      return { action: { type: "climb_window", key, ...(into === "" ? {} : { into }) }, issues, notes };
     }
     case "fight_nearest": {
       const action: DagAction = { type: "fight_nearest" };
@@ -897,6 +899,25 @@ function targetLabel(plan: CompiledPlan, target: string): string {
   return plan.nodes.find((node) => node.id === target)?.label ?? "后面的步骤";
 }
 
+/** The engine's own English (bridge statuses and reasons) that must never reach the screen. */
+const ENGINE_ENGLISH = /pathfinding|tiles? short|aborted_|moved less than|zombie within clearance|reached target|stopped by request|\b(?:failed|timeout|arrived|idle)\b/i;
+
+/**
+ * A step's wake note as the viewers may read it: whatever the engine said in English (`failed (pathfinding ended 2.8 tiles
+ * short of the target)`) is cut out, the plain Chinese around it stays. An older note that is only engine words becomes null.
+ */
+export function viewerNote(note: string | null | undefined): string | null {
+  if (!note) return null;
+  const withoutBrackets = note.replace(/[（(][^（）()]*[）)]/g, (group) => (ENGINE_ENGLISH.test(group) ? "" : group));
+  const segments = withoutBrackets
+    .replace(/走路结果：[A-Za-z_]+/g, "走路没成")
+    .split("；")
+    .map((segment) => segment.trim())
+    .filter((segment) => segment !== "" && !ENGINE_ENGLISH.test(segment));
+  const cleaned = segments.join("；").replace(/\s+/g, " ").trim();
+  return cleaned === "" ? null : cleaned;
+}
+
 /**
  * The snapshot `/overlay` and the control surface draw: the step strip with its states, the branches the current step
  * actually plans for, and whether the character is thinking (with what the body is doing meanwhile). Nothing here says
@@ -922,7 +943,7 @@ export function planView(plan: CompiledPlan, progress: Partial<PlanProgress> = {
     activeBranches: branches,
     thinking: progress.thinking === true,
     whileThinkingLabel: progress.whileThinking ? WHILE_THINKING_LABELS[progress.whileThinking] : null,
-    triggerNote: progress.triggerNote ?? null,
+    triggerNote: viewerNote(progress.triggerNote),
     dmnLabel: progress.dmn ? DMN_LABELS[progress.dmn] : null,
     dmnNote: progress.dmn ? `${DMN_LABELS[progress.dmn]} · 正在规划下一步` : null,
   };

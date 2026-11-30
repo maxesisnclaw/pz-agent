@@ -366,8 +366,9 @@ describe("plan executor: an idle plan does not re-plan itself", () => {
 describe("plan executor: a lasting condition is woken for once", () => {
   test("the same bleeding does not cut the next plan and is not handed over twice", async () => {
     const { bridge, exec, wakes } = rig();
+    exec.load(plan({ title: "坐着等", nodes: [{ id: "n1", action: { type: "wait", seconds: 0.3, sit: true } }] }));
+    await sleep(20);
     bridge.player.injuries = [{ part: "UpperArm_R", bleeding: true }];
-    exec.load(plan({ title: "坐着等", nodes: [{ id: "n1", action: { type: "wait", seconds: 0.05, sit: true } }] }));
     await until(() => wakes.length === 1, 2_000, "the first bleeding wake");
     exec.load(plan({ title: "坐着等", nodes: [{ id: "n1", action: { type: "wait", seconds: 0.05, sit: true } }] }));
     await until(() => exec.planView === null, 2_000, "the second plan to end on its own");
@@ -377,11 +378,13 @@ describe("plan executor: a lasting condition is woken for once", () => {
 
   test("a second part starting to bleed is news again", async () => {
     const { bridge, exec, wakes } = rig();
+    exec.load(plan({ title: "坐着等", nodes: [{ id: "n1", action: { type: "wait", seconds: 0.3, sit: true } }] }));
+    await sleep(20);
     bridge.player.injuries = [{ part: "UpperArm_R", bleeding: true }];
-    exec.load(plan({ title: "坐着等", nodes: [{ id: "n1", action: { type: "wait", seconds: 0.3, sit: true } }] }));
     await until(() => wakes.length === 1, 2_000, "the first bleeding wake");
-    bridge.player.injuries = [{ part: "UpperArm_R", bleeding: true }, { part: "Head", bleeding: true }];
     exec.load(plan({ title: "坐着等", nodes: [{ id: "n1", action: { type: "wait", seconds: 0.3, sit: true } }] }));
+    await sleep(30);
+    bridge.player.injuries = [{ part: "UpperArm_R", bleeding: true }, { part: "Head", bleeding: true }];
     await until(() => wakes.length === 2, 2_000, "the new bleeding part");
     expect(wakes[1]!.note).toContain("身上在流血");
   });

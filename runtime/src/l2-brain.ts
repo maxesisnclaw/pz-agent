@@ -6,6 +6,7 @@ import type { EngineStatus, L1Engine } from "./l1-engine";
 import { silentLog, type LogFn } from "./infra";
 import type { Policy, PolicyStore } from "./policy";
 import { inSafehouse, zombiesWithin } from "./world";
+import type { PromptImage } from "./vision-capture";
 
 /** The fixed system prompt prefix of the L2 brain (byte-stable; see prompt.ts). */
 export { SYSTEM_PROMPT } from "./prompt";
@@ -21,7 +22,8 @@ export interface TokenUsage {
 
 /** What the brain sees of a pi session; the real one wraps AgentSession, tests substitute a fake. */
 export interface BrainSession {
-  prompt(text: string): Promise<void>;
+  /** `images`: the live game picture(s) that ride along with this wake-up (only given when the model reads images). */
+  prompt(text: string, images?: PromptImage[]): Promise<void>;
   compact(instructions: string): Promise<{ tokensBefore?: number; summaryChars?: number }>;
   /**
    * Summarise the old part of the conversation while the session keeps running, warm the provider's cache for the shortened
@@ -230,6 +232,11 @@ export class L2Brain {
        * prefix, so the cached prefix stays byte-identical while the model always decides from the current world.
        */
       situation?: () => Promise<string | null>;
+      /**
+       * The live game picture to attach to the wake-up (a clean OBS still), or `undefined`. Never throws, never waits longer
+       * than its own timeout; the wake-up goes out without a picture when it has none.
+       */
+      vision?: () => Promise<PromptImage[] | undefined>;
     },
   ) {
     this.options = { ...DEFAULT_BRAIN_OPTIONS, ...deps.options };
@@ -341,8 +348,18 @@ export class L2Brain {
         this.log("situation_failed", { error: (caught as Error).message });
       }
     }
+    // the still is taken after the situation text so the two describe the same moment; a failed capture is simply no picture
+    let images: PromptImage[] | undefined;
+    if (this.deps.vision) {
+      try {
+        images = await this.deps.vision();
+      } catch (caught) {
+        this.log("l2_vision_skipped", { why: (caught as Error).message });
+      }
+    }
     try {
-      await this.deps.session.prompt(promptText);
+      if (images && images.length > 0) await this.deps.session.prompt(promptText, images);
+      else await this.deps.session.prompt(promptText);
     } catch (caught) {
       error = (caught as Error).message;
       this.lastError = error;

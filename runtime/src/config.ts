@@ -52,6 +52,8 @@ export interface RuntimeConfig {
   currencySymbol: string;
   /** OBS scene control; `obs.url` null = off. */
   obs: ObsConfig;
+  /** Attach OBS's clean game still to every L2 wake-up when the model reads images (`PZ_VISION_CAPTURE`, default on; `false` for headless runs). */
+  visionCapture: boolean;
   /** Bilibili Livehime IPC link; `livehime.enabled` false = the module stays idle and touches nothing. */
   livehime: LivehimeConfig;
 }
@@ -107,6 +109,7 @@ export function loadConfig(envOverrides: Record<string, string | undefined> = {}
     currencyRate: numberOr(read("PZ_CURRENCY_RATE"), 1),
     currencySymbol: trimmed("PZ_CURRENCY_SYMBOL") ?? "$",
     obs: loadObsConfig(read),
+    visionCapture: trimmed("PZ_VISION_CAPTURE") !== "false",
     livehime: loadLivehimeConfig(read),
   };
 }

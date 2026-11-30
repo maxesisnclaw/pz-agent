@@ -382,6 +382,11 @@ export class L1Engine {
     // written while the last step of the running plan is still being done: it starts when that step is, the step is not cut
     const queued = this.dag.queueAfter(compiled.plan);
     if (!queued) this.dag.load(compiled.plan);
+    // The plan that was just handed in answers every plan wake-up still waiting in the queue (a step that came back "blocked"
+    // while the model was thinking, a tail wake that came too late): left there they start a fresh run on a plan that is
+    // already gone, and that run's answer cuts the new plan after a few milliseconds. Chat, directives and the L0 reports stay.
+    const stale = this.events.dropKinds("PLAN");
+    if (stale > 0) this.log("plan_stale_wakes_dropped", { count: stale });
     this.feed.push("assistant", queued ? `接下来按图做事：${compiled.plan.title}` : `按图做事：${compiled.plan.title}`, { tag: "task" });
     // the model's run ends at submit_plan (no closing sentence any more): its one-line reason is the decision the
     // overlay and the owner's feed show

@@ -28,6 +28,7 @@ import { createPiBrainSession } from "./pi-session";
 import { describePolicyChange, PolicyStore } from "./policy";
 import { systemPromptFor } from "./prompt";
 import { TokenCostLedger } from "./token-cost";
+import { createVisionCapture } from "./vision-capture";
 
 /** A stable id per install: sent as the configured session header so the endpoint keeps prompt-cache affinity. */
 function stableSessionId(dataDir: string): string {
@@ -133,6 +134,7 @@ export async function startDaemon(config: RuntimeConfig) {
       model: config.llm.model,
       onUsage: (model, usage) => tokenCost.record(model, usage),
       situation: () => engine.situationText(),
+      vision: () => vision(),
     });
     brainGeneration = generation;
     log("system_prompt_fingerprint", { generation, chars: session.systemPrompt.length, sha256: new Bun.CryptoHasher("sha256").update(session.systemPrompt).digest("hex") });
@@ -203,6 +205,8 @@ export async function startDaemon(config: RuntimeConfig) {
   engine.onChange(pushScene);
   const obsTimer = setInterval(pushScene, 2_000); // backstop: a manual scene change in OBS is corrected within seconds
   obs.start();
+  // the live game picture for L2: a clean still of the game source, only when the model reads images
+  const vision = createVisionCapture({ obs, modelSeesImages: config.llm.vision, enabled: config.visionCapture, log });
 
   // Livehime hands its local RTMP relay over this channel, and tells us when to stop; the module is idle unless PZ_LIVEHIME_IPC=true
   const livehimeIpc = new LivehimeIpc({ enabled: config.livehime.enabled, pipe: config.livehime.pipe, log });

@@ -44,6 +44,13 @@ export class EventQueue {
     return this.events;
   }
 
+  /** Throw away every waiting event of these kinds (a wake-up that a newer plan has already answered); returns how many went. */
+  dropKinds(...kinds: EventKind[]): number {
+    const before = this.events.length;
+    this.events = this.events.filter((event) => !kinds.includes(event.kind));
+    return before - this.events.length;
+  }
+
   drain(): L2Event[] {
     const drained = this.events;
     this.events = [];

@@ -135,6 +135,8 @@ const KITE_ROUNDS = 4;
 const TAIL_WAKE_GRACE_MS = 45_000;
 /** The zombie conditions: a plan's jump on one of them marks those zombies handled. */
 const ZOMBIE_LIVE_EVENTS: ReadonlySet<DagEvent> = new Set<DagEvent>(["zombie_1", "zombie_2plus", "spotted", "zombie_unaware"]);
+/** First steps that are themselves the answer to a zombie on the character / bleeding: a zombie already touching is not news to them. */
+const FIRST_STEPS_THAT_ANSWER: ReadonlySet<string> = new Set(["fight_nearest", "flee", "bandage", "door", "climb_window"]);
 /** After a zombie event sent the plan to a later step, another zombie event may not do it again inside this time. */
 const LIVE_JUMP_DWELL_MS = 1_500;
 /** Steps that can run for minutes and are cut at any moment: `hold_and_finish` does not apply to them once a zombie is on the character. */
@@ -263,18 +265,56 @@ const CODE_WORDS: Record<string, string> = {
 const codeWord = (code: string): string => CODE_WORDS[code] ?? code;
 const codeWordOf = (outcome: ActionOutcome): string => (outcome.code ? codeWord(outcome.code) : outcome.note);
 
+/** Whether a door / window is in the state a `door` step asked for. */
+export function doorReached(op: Extract<DagAction, { type: "door" }>["op"], entry: Pick<DoorEntry, "open" | "locked" | "curtainOpen">): boolean {
+  switch (op) {
+    case "open":
+      return entry.open === true;
+    case "close":
+      return entry.open !== true;
+    case "lock":
+      return entry.locked === true;
+    case "unlock":
+      return entry.locked !== true;
+    case "curtain_close":
+      return entry.curtainOpen !== true;
+    case "curtain_open":
+      return entry.curtainOpen === true;
+  }
+}
+const DOOR_NO_EFFECT: Record<Extract<DagAction, { type: "door" }>["op"], string> = {
+  open: "门没打开，可能上锁、被钉死或走不到门边",
+  close: "门没关上，可能被东西卡住或走不到门边",
+  lock: "门没锁上（要站在屋里才锁得上），或走不到门边",
+  unlock: "锁没解开（可能需要钥匙），或走不到门边",
+  curtain_close: "窗帘没拉上，可能走不到窗边",
+  curtain_open: "窗帘没拉开，可能走不到窗边",
+};
+
+/** What the bridge's move status means, in plain Chinese. */
+const MOVE_WORDS: Record<string, string> = {
+  arrived: "走到了",
+  failed: "没走到目标",
+  aborted_stuck: "走路卡住了",
+  aborted_zombie: "旁边有僵尸太近，走路中止了",
+  moving: "还在走",
+  idle: "没在走",
+};
+
 /**
  * A walk's end in words the thinking layer can act on. The bridge's own reason stays in the text, followed by what is
  * known about why: a pack over the body's limit, a target tile that is furniture, a path that just ends short.
  */
 export function describeMove(move: ActiveMove): string {
-  const base = `走路结果：${move.status}${move.reason ? `（${move.reason}）` : ""}`;
+  // The bridge's own `status` / `reason` are English engine words: they go to the log, never into text the model echoes to the
+  // screen (the route box once showed "failed（pathfinding ended 2.8 tiles short of the target）" to the viewers).
+  const base = MOVE_WORDS[move.status] ?? "走路没成";
   const diagnosis = move.diagnosis;
   const hints: string[] = [];
   if (diagnosis?.overweight) hints.push(`负重已超上限（${Math.round((diagnosis.weightRatio ?? 1) * 100)}%），人几乎走不动，先把东西放进箱子`);
   if (move.status === "aborted_stuck" && !diagnosis?.overweight) hints.push("原地没挪动，前面多半是关着的门、家具拐角或围栏；换个落脚点，或先开门/翻窗");
   if (move.status === "failed" && (move.distanceRemaining ?? 0) >= 1.5) {
-    hints.push(`路走不通，离目标还差 ${Math.round((move.distanceRemaining ?? 0) * 10) / 10} 米，多半被门、家具、围栏或封闭区域挡住；换个目标点，别再走同一条线`);
+    hints.push(`前面被墙、锁门或围栏挡住了，离目标还差 ${Math.round((move.distanceRemaining ?? 0) * 10) / 10} 米；换个目标点，别再走同一条线`);
   }
   if ((move.status === "failed" || move.status === "aborted_stuck") && diagnosis?.targetTileFree === false) hints.push("目标那一格本身是家具或障碍，改走到它旁边的空地");
   if (move.status === "failed" && diagnosis?.targetTileLoaded === false) hints.push("目标那格还没加载，太远了");
@@ -346,6 +386,13 @@ export class DagExecutor {
    * zombie that was not in the handled set shows up, or when none of them is left.
    */
   private readonly liveHandled = new Map<DagEvent, Set<number>>();
+  /**
+   * A freshly loaded plan has not looked around yet. The zombies already after the character and the wounds already bleeding
+   * when it starts are what the thinking layer was woken for and wrote this plan about: the first look takes them over as
+   * known, so they do not cut the plan 3–18 ms after it began (found live 2026-11-30, 18:32–18:33: 「罚站 10 s → 动 10 ms 就被
+   * 同一只僵尸自断 → 再罚站 10 s」). Only a zombie that joins later, one that closes in to arm's reach, or a new wound is news.
+   */
+  private inheritLive = false;
   private lastLiveJumpAt = Number.NEGATIVE_INFINITY;
   /** The next plan, written while the last step of this one was still running: it starts when that step is done. */
   private queuedPlan: CompiledPlan | null = null;
@@ -427,6 +474,8 @@ export class DagExecutor {
     this.dmnAction = null;
     this.releasePlanWaiter();
     this.resetPlanScope();
+    // a new picture does not wipe what the thinking layer was just told: the first look after it starts is the baseline
+    this.inheritLive = true;
     this.log("plan_loaded", { title: plan.title, nodes: plan.nodes.length, reason: plan.reason });
     this.startLoop();
   }
@@ -499,7 +548,12 @@ export class DagExecutor {
         this.announceTail(plan, node);
         const outcome = await this.runNode(node, generation);
         if (generation !== this.generation || this.planValue !== plan) continue; // a new plan took over
-        this.states[node.id] = "done";
+        // A step that did NOT finish and hands the plan back to the thinking layer (blocked, cut by a live event) stays the
+        // current step: it is the orange, waiting node the connector points at, never a green tick (a blocked "walk to the open
+        // door" used to show ✓ with the 「被挡住」 note under it). A step that ran to its end (or only held its wake until it
+        // was done) is done whatever comes next.
+        const handedBack = isAskTarget(node.branches[outcome.event]);
+        this.states[node.id] = handedBack && outcome.event !== "ok" && outcome.finished !== true ? "current" : "done";
         this.hitEvent = outcome.event;
         this.log("plan_node_done", { id: node.id, event: outcome.event, note: outcome.note, source: outcome.source });
         if (this.queuedPlan && this.tailPlan === plan) {
@@ -543,6 +597,7 @@ export class DagExecutor {
 
   private resetPlanScope(): void {
     this.liveHandled.clear();
+    this.inheritLive = false;
     this.lastLiveJumpAt = Number.NEGATIVE_INFINITY;
     this.queuedPlan = null;
     this.tailAskedAt = null;
@@ -945,7 +1000,7 @@ export class DagExecutor {
 
   // ---- one step ---------------------------------------------------------------------------------------------------
 
-  private async runNode(node: DagNode, generation: number): Promise<{ event: DagEvent; source: "result" | "live"; note: string; whileOverride?: WhileThinkingAction }> {
+  private async runNode(node: DagNode, generation: number): Promise<{ event: DagEvent; source: "result" | "live"; note: string; whileOverride?: WhileThinkingAction; finished?: boolean }> {
     const abort = new AbortController();
     this.nodeAbort = abort;
     const signal = abort.signal;
@@ -1024,7 +1079,7 @@ export class DagExecutor {
     if (failure && notInGame(failure)) throw new AbortedError("the game session ended");
     if (held) {
       this.rememberLive(held);
-      return { event: held.event, source: "live", note: `“${EVENT_LABELS[held.event]}”发生在这一步后面，等我把手头做完` };
+      return { event: held.event, source: "live", note: `“${EVENT_LABELS[held.event]}”发生在这一步后面，等我把手头做完`, finished: true };
     }
     if (failure) {
       const failed = outcomeOf(failure);
@@ -1069,6 +1124,32 @@ export class DagExecutor {
     // a zombie event whose zombies are all gone may fire again when zombies come back
     const sets: Array<[DagEvent, ZombieSighting[]]> = [["zombie_2plus", pair], ["zombie_1", touching], ["spotted", chasing], ["zombie_unaware", seen]];
     for (const [event, group] of sets) if (group.length === 0) this.liveHandled.delete(event);
+    if (this.inheritLive) {
+      this.inheritLive = false;
+      const idSet = (group: ZombieSighting[]): Set<number> => new Set(group.flatMap((zombie) => (zombie.id === undefined ? [] : [zombie.id])));
+      const inherited: string[] = [];
+      if (chasing.length > 0) {
+        this.liveHandled.set("spotted", idSet(chasing));
+        inherited.push("spotted");
+      }
+      if (seen.length > 0) {
+        this.liveHandled.set("zombie_unaware", idSet(seen));
+        inherited.push("zombie_unaware");
+      }
+      // a zombie already on the character is the job of a step that answers it; a plan that walks off with one touching still gets cut
+      const first = this.planValue?.nodes[0]?.action.type;
+      if (touching.length === 1 && first !== undefined && FIRST_STEPS_THAT_ANSWER.has(first)) {
+        this.liveHandled.set("zombie_1", idSet(touching));
+        inherited.push("zombie_1");
+      }
+      const bleedingNow = bleedingParts(state).map((injury) => injury.part).sort().join("|");
+      if (bleedingNow) {
+        this.knownLive.set("bleeding", bleedingNow);
+        inherited.push("bleeding");
+      }
+      if ((state.endurance ?? 1) < LOW_ENDURANCE) this.knownLive.set("low_endurance", "low");
+      if (inherited.length > 0) this.log("plan_live_inherited", { events: inherited });
+    }
     const fresh = (event: DagEvent, group: ZombieSighting[]): boolean => {
       const handled = this.liveHandled.get(event);
       if (!handled) return true;
@@ -1202,7 +1283,7 @@ export class DagExecutor {
       case "door":
         return this.door(action, signal);
       case "climb_window":
-        return this.climbWindow(action.key, signal);
+        return this.climbWindow(action.key, signal, action.into);
       case "fight_nearest":
         return this.fightNearest(action, signal);
       case "loot_nearby":
@@ -1375,6 +1456,7 @@ export class DagExecutor {
   /** One B42 craft recipe, queued the way the handcraft window does, then waited out. */
   private async craft(action: Extract<DagAction, { type: "craft" }>, signal: AbortSignal): Promise<ActionOutcome> {
     const shownName = action.label ?? "这件东西";
+    const packBefore = await this.packSignature();
     let reply;
     try {
       reply = await this.bridge.craftStart(action.recipe, action.keyItemId);
@@ -1386,13 +1468,34 @@ export class DagExecutor {
     if (signal.aborted) throw new AbortedError();
     const idle = await this.waitIdle(signal, CRAFT_WAIT_MS);
     if (!idle) return { ok: false, note: `制作${shownName}一直没做完`, code: "craft_stalled" };
+    // a craft consumes or yields items: a pack that is exactly as it was (same items, same count) means nothing was made
+    const packAfter = await this.packSignature();
+    if (packBefore !== null && packAfter !== null && packBefore === packAfter) return { ok: false, event: "blocked", note: `「制作${shownName}」的动作做完了，可背包里什么都没变，没做成`, code: "craft_no_effect" };
     return { ok: true, note: `做完了「制作${shownName}」` };
+  }
+
+  /** The pack as a comparable string (every item id, sorted); null when it cannot be read. */
+  private async packSignature(): Promise<string | null> {
+    const inventory = await this.bridge.inventory().catch(() => null);
+    return inventory ? inventory.items.map((entry) => entry.id).sort((a, b) => a - b).join(",") : null;
   }
 
   private async state(signal: AbortSignal): Promise<PlayerState> {
     const state = await this.bridge.state();
     if (signal.aborted) throw new AbortedError();
     return state;
+  }
+
+  /** Whether the pack holds this item right now (read back from the game); null when the pack cannot be read. */
+  private async carries(itemId: number): Promise<boolean | null> {
+    const inventory = await this.bridge.inventory().catch(() => null);
+    return inventory ? inventory.items.some((entry) => entry.id === itemId) : null;
+  }
+
+  /** The state of the wounds now: true when fewer of them bleed, or fewer are left untreated, than before. */
+  private async woundsEased(before: { bleeding: number; untreated: number }): Promise<boolean> {
+    const now = await this.bridge.state().catch(() => null);
+    return now !== null && (bleedingParts(now).length < before.bleeding || untreatedWounds(now).length < before.untreated);
   }
 
   /** Waits until the game's action queue is empty and no walk is running (two consecutive idle polls). */
@@ -1509,11 +1612,29 @@ export class DagExecutor {
     await this.bridge.doorToggle({ objectKey: action.key, op, preferSide: action.preferSide ?? (op === "lock" ? "inside" : "any") });
     const idle = await this.waitIdle(signal);
     if (!idle) return { ok: false, note: "门窗动作一直没做完" };
-    return { ok: true, note: `${action.key} 的${action.op}做完了` };
+    // An emptied action queue is not a changed door: the game drops a lock from the street, a walk that never got beside the
+    // door, a door stuck shut — all of those end with an empty queue too. The door is read back and has to be in the state
+    // that was asked for.
+    let entry: DoorEntry | undefined;
+    for (let look = 0; look < 3; look++) {
+      entry = (await this.bridge.doors(12).catch(() => null))?.doors.find((candidate) => candidate.objectKey === action.key);
+      if (entry && doorReached(action.op, entry)) return { ok: true, note: `${action.key} 的${action.op}做完了` };
+      if (look < 2) await this.clock.sleep(this.pollMs, signal);
+    }
+    return { ok: false, event: "blocked", code: "door_no_effect", note: entry ? DOOR_NO_EFFECT[action.op] : `${action.key} 这扇门窗现场里读不到了，不知道动作成没成` };
   }
 
-  private async climbWindow(key: string, signal: AbortSignal): Promise<ActionOutcome> {
+  private async climbWindow(key: string, signal: AbortSignal, into?: "inside" | "outside"): Promise<ActionOutcome> {
     const before = await this.state(signal);
+    // the plan was written for where the character stood when the model looked; it may have walked in (or out) since: already on
+    // the wanted side means there is nothing to climb, and climbing would only carry it back (found live 2026-11-30 18:49)
+    if (into !== undefined && before.isOutside === (into === "outside")) return { ok: true, note: into === "inside" ? "已经在屋内了" : "已经在屋外了" };
+    // Which side of the window the character stands on: the walk up to the window changes the coordinates too, so a changed
+    // position alone is not a climb. Only the other side of the window (or the other side of the wall, or another floor) is.
+    const opening = (await this.bridge.doors(20).catch(() => null))?.doors.find((candidate) => candidate.objectKey === key);
+    const sideOf = (state: Pick<PlayerState, "x" | "y">): number | null => (opening ? ((opening.north ? state.y - opening.y : state.x - opening.x) >= 0 ? 1 : -1) : null);
+    const sideBefore = sideOf(before);
+    const crossed = (after: PlayerState): boolean => after.z !== before.z || after.isOutside !== before.isOutside || (sideBefore !== null && sideOf(after) !== sideBefore);
     await this.bridge.climbWindow(key);
     const deadline = this.clock.now() + 15_000;
     let idlePolls = 0;
@@ -1521,13 +1642,12 @@ export class DagExecutor {
       if (signal.aborted) throw new AbortedError();
       await this.clock.sleep(this.pollMs, signal);
       const after = await this.bridge.state();
-      if (after.x !== before.x || after.y !== before.y || after.z !== before.z || after.isOutside !== before.isOutside) {
-        return { ok: true, note: `翻过了 ${key}` };
-      }
+      if (crossed(after)) return { ok: true, note: `翻过了 ${key}` };
       idlePolls = after.currentActions.length === 0 && after.activeMove.status !== "moving" ? idlePolls + 1 : 0;
-      if (idlePolls >= 2 && this.clock.now() > deadline - 12_000) return { ok: true, note: `翻 ${key} 的动作做完了` };
+      // the actions are over and the character is still on the same side: a closed, stuck or blocked window, not a climb
+      if (idlePolls >= 2 && this.clock.now() > deadline - 12_000) return { ok: false, event: "blocked", code: "climb_no_effect", note: "没翻过去（窗户可能关着、上锁或被挡住了）" };
     }
-    return { ok: false, note: `翻 ${key} 之后位置没变`, code: "climb_stalled" };
+    return { ok: false, event: "blocked", note: `翻 ${key} 之后位置没变`, code: "climb_stalled" };
   }
 
   /**
@@ -1748,7 +1868,9 @@ export class DagExecutor {
         await this.bridge.transferItem({ itemId, from: target.containerKey, to: CARRIED });
         const idle = await this.waitIdle(signal, 8_000);
         if (!idle) notes.push(`${itemId} 拿取超时`);
-        else taken += 1;
+        // an emptied queue is not a loaded pack: the game cancels the transfer silently when a wall or a reach is in the way
+        else if ((await this.carries(itemId)) === true) taken += 1;
+        else notes.push(`${itemId} 没进到背包（隔着墙或够不着，游戏把这次拿取取消了）`);
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
         const code = httpCode(error);
@@ -1771,12 +1893,15 @@ export class DagExecutor {
     const movable = inventory.items.filter((item) => !item.equipped && !item.favorite).slice(0, 20);
     if (movable.length === 0) return { ok: true, note: "身上没有要放下的东西" };
     let stored = 0;
+    let missed = 0;
     for (const item of movable) {
       if (signal.aborted) throw new AbortedError();
       try {
         await this.bridge.transferItem({ itemId: item.id, from: CARRIED, to: target.containerKey });
         const idle = await this.waitIdle(signal, 8_000);
-        if (idle) stored += 1;
+        // counted only when the item has really left the pack: the game drops the transfer silently when the box is out of reach
+        if (idle && (await this.carries(item.id)) === false) stored += 1;
+        else if (++missed >= 3 && stored === 0) break;
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
         const code = httpCode(error);
@@ -1793,11 +1918,18 @@ export class DagExecutor {
     const bandage = bleedingParts(state).length > 0 || untreatedWounds(state).length > 0;
     const notes: string[] = [];
     let done = 0;
+    // The dressing counts only when the wounds really eased (fewer bleeding or fewer left untreated): an emptied action queue
+    // is also what a cancelled bandage looks like.
+    const woundsBefore = { bleeding: bleedingParts(state).length, untreated: untreatedWounds(state).length };
+    const dressed = async (): Promise<void> => {
+      if (!(await this.waitIdle(signal))) notes.push("包扎超时");
+      else if (await this.woundsEased(woundsBefore)) done += 1;
+      else notes.push("包扎的动作做完了，可伤口没有好转");
+    };
     if (bandage) {
       try {
         await this.bridge.bandage();
-        if (await this.waitIdle(signal)) done += 1;
-        else notes.push("包扎超时");
+        await dressed();
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
         if (httpCode(error) === "missing_supplies") {
@@ -1814,8 +1946,7 @@ export class DagExecutor {
             notes.push(ripped.note);
             try {
               await this.bridge.bandage();
-              if (await this.waitIdle(signal)) done += 1;
-              else notes.push("包扎超时");
+              await dressed();
               break;
             } catch (again) {
               if (notInGame(again)) throw new AbortedError();

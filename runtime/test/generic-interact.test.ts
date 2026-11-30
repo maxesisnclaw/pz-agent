@@ -226,6 +226,7 @@ describe("running interact and craft steps", () => {
     ];
     bridge.craftEffects.set("RipClothing", () => {
       torn += 1;
+      bridge.inventoryItems.push(item(900 + torn, "RippedSheets", "Ripped Sheets", "Household", 0.1));
     });
     exec.load(plan({ nodes: [{ id: "n1", action: { type: "craft", recipe: "RipClothing", keyItemId: 41, label: "撕开衣服" } }] }));
     await until(() => settled(exec), 3_000, "the craft");
@@ -282,8 +283,9 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
 
   test("no dressing at all: nothing is torn up while the model is already on its way, the body just holds", async () => {
     const { bridge, exec, wakes } = rig();
-    bridge.player.injuries = bleeding;
     exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    await sleep(20);
+    bridge.player.injuries = bleeding;
     await until(() => wakes.length > 0, 1_500, "the wake");
     await sleep(150);
     expect(bridge.called("bandage").length).toBeLessThanOrEqual(1);

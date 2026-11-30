@@ -237,9 +237,12 @@ describe("a walk that stood still is not the model's problem yet", () => {
   });
 
   test("describeMove names the cause of a path that ends short", () => {
-    expect(describeMove({ status: "failed", reason: "pathfinding ended 6.67 tiles short of the target", distanceRemaining: 6.67 })).toContain("路走不通，离目标还差 6.7 米");
+    expect(describeMove({ status: "failed", reason: "pathfinding ended 6.67 tiles short of the target", distanceRemaining: 6.67 })).toContain("前面被墙、锁门或围栏挡住了，离目标还差 6.7 米");
     expect(describeMove({ status: "failed", reason: "x", distanceRemaining: 0.9, diagnosis: { targetTileFree: false } })).toContain("目标那一格本身是家具或障碍");
-    expect(describeMove({ status: "arrived", reason: "reached target" })).toBe("走路结果：arrived（reached target）");
+    // the bridge's English status / reason never reach the text the model echoes to the screen
+    const failed = describeMove({ status: "failed", reason: "pathfinding ended 2.8 tiles short of the target", distanceRemaining: 2.8 });
+    expect(failed).not.toMatch(/[A-Za-z]{3,}/);
+    expect(describeMove({ status: "arrived", reason: "reached target" })).toBe("走到了");
   });
 });
 

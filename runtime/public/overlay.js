@@ -49,6 +49,23 @@ export function goalLine(broadcast) {
 }
 
 /**
+ * The wake note as the viewers read it: the engine's own English (`failed (pathfinding ended 2.8 tiles short of the target)`)
+ * is cut out and the plain Chinese around it stays. The server filters the same way; this is the last guard before the screen.
+ */
+const ENGINE_ENGLISH = /pathfinding|tiles? short|aborted_|moved less than|zombie within clearance|reached target|stopped by request|\b(?:failed|timeout|arrived|idle)\b/i;
+export function viewerText(text) {
+  if (typeof text !== "string" || text === "") return null;
+  const withoutBrackets = text.replace(/[（(][^（）()]*[）)]/g, (group) => (ENGINE_ENGLISH.test(group) ? "" : group));
+  const kept = withoutBrackets
+    .replace(/走路结果：[A-Za-z_]+/g, "走路没成")
+    .split("；")
+    .map((part) => part.trim())
+    .filter((part) => part !== "" && !ENGINE_ENGLISH.test(part));
+  const cleaned = kept.join("；").replace(/\s+/g, " ").trim();
+  return cleaned === "" ? null : cleaned;
+}
+
+/**
  * The line under the route. With a plan: its own reason (`思路`) or, once a sudden event woke the thinking layer, what
  * happened (`应变`). Without either, this life's question — the card never grows by a line.
  */
@@ -56,7 +73,7 @@ export function planReason(broadcast) {
   const plan = broadcast.plan;
   // between two plans the body keeps busy (tidying, a slow watchful step...): say so instead of showing a stalled route
   if (plan.dmnLabel) return { chip: "顺手", text: plan.dmnNote, subject: false };
-  const text = (plan.thinking ? plan.triggerNote : null) || plan.reason || (broadcast.evolution?.currentExperiment ? `当前课题：${broadcast.evolution.currentExperiment}` : null);
+  const text = (plan.thinking ? viewerText(plan.triggerNote) : null) || plan.reason || (broadcast.evolution?.currentExperiment ? `当前课题：${broadcast.evolution.currentExperiment}` : null);
   return { chip: plan.thinking ? "应变" : "思路", text, subject: !text };
 }
 
