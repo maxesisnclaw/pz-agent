@@ -7,22 +7,34 @@
  * to at once (the running action is stopped first), or the thinking layer is woken and — in the same instant — the body
  * does the while-thinking action written into the branch (`kite_away`, `shove_or_fight`, `close_nearest_door`, …). A new
  * plan aborts whatever the body is doing and takes over without a gap; a plan that has to think simply stops there.
+ *
+ * Walking and fighting are not done here at all (bridge 0.7.0): they are orders to the bridge's 60 Hz cerebellum, held by a
+ * renewed lease (`body.ts`). The executor only picks the order, reads how it ended, and — because the cerebellum force-stops
+ * whatever timed action the game is running while it holds a move input — gives the hand back (`/ctl/release`) before any step
+ * that works through the game's own action queue (a door, a loot transfer, a menu entry, a craft, a bandage, sleep) and when a
+ * plan is stopped.
  */
 
 import { BridgeError } from "./bridge-client";
-import type { ActionEnd, ActiveMove, BridgeApi, DoorEntry, EquippedWeapon, GameItem, InteractInvokeReply, InteractOption, PlayerState, RipClothingReply, WorldContainer, ZombieSighting } from "./bridge-types";
+import type { ActionEnd, BridgeApi, CtlIntentRequest, DoorEntry, GameItem, InteractInvokeReply, InteractOption, NavVerb, PlayerState, RipClothingReply, WorldContainer, ZombieSighting } from "./bridge-types";
+import { BodyLink, type BodyEnd, type BodyTiming, type RunOptions } from "./body";
 import { AbortedError, silentLog, systemClock, type Clock, type LogFn } from "./infra";
+import type { MapLedger } from "./map-ledger";
 import {
   askTargetAction,
   implicitWhileFor,
   DAG_EVENTS,
+  DIRECTION_WORDS,
+  DIRECTIONS,
   DMN_LABELS,
   EVENT_LABELS,
   firstLabel,
   isAskTarget,
+  isBodyAction,
   planView,
   resolveDmn,
   WHILE_THINKING_LABELS,
+  type ApproachTarget,
   type CompiledPlan,
   type DagAction,
   type DmnAction,
@@ -33,11 +45,13 @@ import {
   type PlanView,
   type WhileThinkingAction,
 } from "./plan-dag";
-import { bestMeleeWeapon, STOMP_RANGE, swingRange, usableWeapon } from "./skills/combat";
+import type { Safehouse } from "./policy";
+import { bestMeleeWeapon, meleeScore, usableWeapon } from "./skills/combat";
+import { chooseFence, pickOpenDirection } from "./terrain";
 import { shortFn } from "./interact-view";
 import { containerFreeWeight, isFluidContainer, isFloorContainer, isUsableBandage, isVehicleContainer } from "./items";
 import { LiveMonitor, PAIR_RADIUS, SIGHT_RADIUS, snapshotOf, type LiveEvent } from "./live-monitor";
-import { bleedingParts, isWalledOff, untreatedWounds, zombiesWithin } from "./world";
+import { bleedingParts, inSafehouse, isWalledOff, untreatedWounds, zombiesWithin } from "./world";
 
 export const DEFAULT_PLAN_POLL_MS = 250;
 
@@ -65,6 +79,12 @@ export interface DagExecutorDeps {
   onNote?: (text: string) => void;
   /** Whether the character stands in its registered safehouse (the tidy-home DMN only puts loot away there). */
   inSafehouse?: (state: PlayerState) => boolean;
+  /** The registered safehouse (`go_home` walks there). */
+  safehouse?: () => Safehouse | null;
+  /** What this life has learned of the neighbourhood: entered, searched, locked (see `map-ledger.ts`). */
+  ledger?: MapLedger;
+  /** Lease timing of the cerebellum orders: 12 s lease renewed every 4 s, `/ctl/state` every 250 ms. Tests shorten it. */
+  body?: Partial<BodyTiming>;
 }
 
 export interface DagExecutorStatus {
@@ -112,53 +132,52 @@ export const LOOT_WEIGHT_STOP = 0.85;
 const KITE_MIN_ROUND_MS = 300;
 /** Steps that can run for minutes and are cut at any moment: `hold_and_finish` does not apply to them once a zombie is on the character. */
 const OPEN_ENDED_STEPS: ReadonlySet<string> = new Set(["wait", "sleep"]);
-/** A swing at a zombie closer than this is a shove first: no room for a weapon arc, and a shove is what interrupts a lunge. */
-const SHOVE_FIRST_RANGE = 0.8;
 /** Equipping takes about a second: only done while the nearest zombie is farther than this. */
 const SAFE_EQUIP_DISTANCE = 2.5;
-/** A zombie that is closing in on its own is waited for at the spot, not walked into: how far out, and for how long. */
-const HOLD_RANGE = 1.6;
-const HOLD_MAX_MS = 1_800;
-const FIGHT_POLL_MS = 80;
-/** Swings one fight step may make (a plan can ask for fewer); the model rarely asked for more than 6 and was cut mid-kill. */
-export const DEFAULT_MAX_SWINGS = 16;
-/** Extra blows allowed past the budget to finish a zombie that is already on the ground. */
-const FINISH_GRACE_SWINGS = 6;
-const FIGHT_DEADLINE_MS = 40_000;
-/** A weapon whose best blow is under this does not knock a zombie down (butter knife, pocket knife, kitchen knife). */
-export const WEAK_WEAPON_DAMAGE = 0.8;
-/** A weapon whose blow worn down to less than this (of the damage it has when new) is a stick, not a weapon. */
-export const WEAK_EFFECTIVE_DAMAGE = 0.6;
-/** Shoves in a row that did not drop the zombie before a weak small blade is swung at it. */
-const SHOVES_BEFORE_WEAPON = 4;
-/** How far a shove reaches: bare hands (1.1) less the body offset the swing range already takes off. */
-const SHOVE_REACH = 0.9;
-/** Shoves in a row that did not drop the zombie before a weak weapon that is not worth stabbing with is given up on. */
-export const WEAK_SHOVE_LIMIT = 8;
-/** A weak one-handed blade is stabbed with once the shoves failed, but only while wear has left it at least this much of its blow. */
-export const STAB_MIN_EFFECTIVE_DAMAGE = 0.3;
-/** What a weapon's blow is worth right now: its best damage, less what wear has taken (the same weighting `bestMeleeWeapon` scores with). */
-export function effectiveDamage(weapon: { maxDamage?: number; minDamage?: number; condition?: number; conditionMax?: number }): number {
-  const damage = Math.max(weapon.maxDamage ?? 0, weapon.minDamage ?? 0);
-  const max = weapon.conditionMax ?? 0;
-  const durability = max > 0 ? Math.max(0, Math.min(1, (weapon.condition ?? 0) / max)) : 1;
-  return damage * (0.3 + 0.7 * durability);
-}
-/** Bare hands, a nearly broken weapon, a blade too short to knock a zombie back, or a worn farm tool whose blow wear has all but taken. */
-export function isWeakWeapon(state: Pick<PlayerState, "equippedWeapon">): boolean {
-  const weapon = state.equippedWeapon;
-  if (!weapon || weapon.ranged || (weapon.condition ?? 0) <= 1) return true;
-  if ((weapon.maxDamage ?? 0) < WEAK_WEAPON_DAMAGE) return true;
-  return effectiveDamage(weapon) < WEAK_EFFECTIVE_DAMAGE;
-}
-/** A weapon that is weak by `isWeakWeapon` and still worth swinging once the shoves failed: a small one-handed blade. Never a two-handed tool (a rake, a hoe): its blows do not even push back. */
-export function worthStabbing(state: Pick<PlayerState, "equippedWeapon">): boolean {
-  const weapon = state.equippedWeapon;
-  if (!weapon || weapon.ranged || (weapon.condition ?? 0) <= 1 || weapon.twoHanded === true) return false;
-  return effectiveDamage(weapon) >= STAB_MIN_EFFECTIVE_DAMAGE;
-}
-/** Walks in toward a zombie that is out of reach (or a prone one too far to stomp) before a fight step gives up; a landed blow resets it. */
-const MAX_APPROACHES = 6;
+/** A carried weapon replaces the one in the hands only when its blow is worth more than this many times as much (wear included). */
+const WEAPON_SWAP_RATIO = 2;
+/** What a navigation order may take before the run gives up on it (the bridge's own timeout is shorter; this is the backstop). */
+const NAV_DEADLINE_MS = 90_000;
+/** The longest one combat step is held (a fight that still has zombies after this is handed back to the thinking layer). */
+const COMBAT_DEADLINE_MS = 45_000;
+/** Home is "the spot the owner marked" when the character stands within this many tiles of it. */
+const HOME_SPOT_RADIUS = 3;
+/** How far a retreat goes in the thinking gap: a kite is a short pull back, a sprint is a real break-off. */
+const KITE_DISTANCE = 12;
+const KITE_SPRINT_DISTANCE = 25;
+/** The compass in turning order: a watch walk turns 135° (three steps of it) every round. */
+const COMPASS_STEPS: readonly (typeof DIRECTIONS)[number][] = DIRECTIONS;
+
+/** What the cerebellum's navigator says when it cannot get there, in plain words. */
+const NAV_FAIL_WORDS: Record<string, string> = {
+  no_entrance: "这栋屋子没有真正能进的门（门锁死、钉死或够不着，窗也翻不了）",
+  unreachable: "过不去（被墙、锁门或矮护栏隔开了，小脑不会翻矮护栏）",
+  no_building: "那栋建筑不在这里",
+  no_room: "这栋建筑里没有那个房间",
+  no_target: "没有可走到的目标",
+  no_cell: "地图还没加载",
+  goal_not_standable: "目标那一格站不下人（家具、墙或别的障碍）",
+  player_unloaded: "脚下的地图还没加载",
+  timeout: "走了很久还没走到",
+  aborted_zombie: "旁边有僵尸太近，走路中止了",
+  stalled: "半路被卡在一个路点上过不去",
+  stuck: "原地没挪动，前面多半被堵死了",
+};
+/** The reasons that reach the plan as a blocked reason the model can act on (the rest are `nav_<reason>`). */
+const NAV_BLOCKED_CODES: ReadonlySet<string> = new Set(["no_entrance", "unreachable", "no_building", "no_room", "no_target", "goal_not_standable"]);
+/** Why the hand was taken away from an order that was still running. */
+const LOST_WORDS: Record<string, string> = {
+  human_takeover: "主人动了键盘鼠标，把控制权接走了",
+  paused: "游戏暂停了",
+  dead: "人已经不在了",
+  lease_expired: "小脑的租约过期掉线了",
+  replaced: "有别的指令抢走了控制权",
+  faulted: "小脑组件出错退出了",
+  release_requested: "有人把控制权收回去了",
+  bridge_unreachable: "桥一直不回话",
+  not_installed: "小脑还没装上",
+  cerebellum_faulted: "小脑组件出错退出了",
+};
 /** A bandage while thinking is only done with nothing standing within this reach of the character (a bite lands inside it). */
 export const BANDAGE_SAFE_RADIUS = 2.5;
 /** How long a window a step opened stays up after the step's own work is done, so a viewer can read it. */
@@ -206,9 +225,6 @@ const CODE_WORDS: Record<string, string> = {
   not_equippable: "那件东西穿不上",
   not_allowed: "游戏不让动这个箱子",
   no_target: "身边没有能下手的目标",
-  weak_weapon: "手上的家伙太弱，连推好几下都没把僵尸放倒：换武器、拉开或关门",
-  target_out_of_reach: "差一点距离，打不到",
-  too_far_to_stomp: "离得太远，踩不到",
   window_barricaded: "这扇窗钉了木板",
   window_locked: "这扇窗锁着",
   not_a_window: "那是门不是窗",
@@ -275,36 +291,6 @@ const DOOR_NO_EFFECT: Record<Extract<DagAction, { type: "door" }>["op"], string>
   curtain_open: "窗帘没拉开，可能走不到窗边",
 };
 
-/** What the bridge's move status means, in plain Chinese. */
-const MOVE_WORDS: Record<string, string> = {
-  arrived: "走到了",
-  failed: "没走到目标",
-  aborted_stuck: "走路卡住了",
-  aborted_zombie: "旁边有僵尸太近，走路中止了",
-  moving: "还在走",
-  idle: "没在走",
-};
-
-/**
- * A walk's end in words the thinking layer can act on. The bridge's own reason stays in the text, followed by what is
- * known about why: a pack over the body's limit, a target tile that is furniture, a path that just ends short.
- */
-export function describeMove(move: ActiveMove): string {
-  // The bridge's own `status` / `reason` are English engine words: they go to the log, never into text the model echoes to the
-  // screen (the route box once showed "failed（pathfinding ended 2.8 tiles short of the target）" to the viewers).
-  const base = MOVE_WORDS[move.status] ?? "走路没成";
-  const diagnosis = move.diagnosis;
-  const hints: string[] = [];
-  if (diagnosis?.overweight) hints.push(`负重已超上限（${Math.round((diagnosis.weightRatio ?? 1) * 100)}%），人几乎走不动，先把东西放进箱子`);
-  if (move.status === "aborted_stuck" && !diagnosis?.overweight) hints.push("原地没挪动，前面多半是关着的门、家具拐角或围栏；换个落脚点，或先开门/翻窗");
-  if (move.status === "failed" && (move.distanceRemaining ?? 0) >= 1.5) {
-    hints.push(`前面被墙、锁门或围栏挡住了，离目标还差 ${Math.round((move.distanceRemaining ?? 0) * 10) / 10} 米；换个目标点，别再走同一条线`);
-  }
-  if ((move.status === "failed" || move.status === "aborted_stuck") && diagnosis?.targetTileFree === false) hints.push("目标那一格本身是家具或障碍，改走到它旁边的空地");
-  if (move.status === "failed" && diagnosis?.targetTileLoaded === false) hints.push("目标那格还没加载，太远了");
-  return hints.length > 0 ? `${base}；${hints.join("；")}` : base;
-}
-
 /** Things worth carrying out of a box the default-mode action opens: food and drink, dressings, weapons, clothes, bags. */
 const worthTaking = (item: GameItem): boolean =>
   !item.food?.rotten && (item.food !== undefined || item.medical !== undefined || item.weapon !== undefined || item.clothing?.bodyLocation !== undefined || item.bag !== undefined || isFluidContainer(item));
@@ -344,6 +330,8 @@ export class DagExecutor {
   private readonly log: LogFn;
   private readonly pollMs: number;
   private readonly deps: DagExecutorDeps;
+  /** The lease on the bridge's 60 Hz cerebellum: every walk and every fight goes through it. */
+  private readonly body: BodyLink;
 
   private planValue: CompiledPlan | null = null;
   private states: Record<string, PlanNodeState> = {};
@@ -383,6 +371,7 @@ export class DagExecutor {
     this.clock = deps.clock ?? systemClock;
     this.log = deps.log ?? silentLog;
     this.pollMs = deps.pollMs ?? DEFAULT_PLAN_POLL_MS;
+    this.body = new BodyLink(this.bridge, { timing: { pollMs: this.pollMs, ...deps.body }, clock: this.clock, log: this.log });
   }
 
   get currentPlan(): CompiledPlan | null {
@@ -427,6 +416,10 @@ export class DagExecutor {
     this.generation += 1;
     this.nodeAbort?.abort();
     this.whileAbort?.abort();
+    // The body keeps its hand across a plan swap when the new plan's first step walks or fights too (it replaces the order in
+    // place); a step that works through the game's own action queue needs the hand back first (the cerebellum would force-stop it).
+    const first = plan.nodes[0];
+    if (!first || !isBodyAction(first.action)) void this.releaseBody("plan_replaced");
     void this.bridge.stop().catch(() => undefined);
     void this.closeAllUi();
     this.planValue = plan;
@@ -469,6 +462,7 @@ export class DagExecutor {
     this.releasePlanWaiter();
     this.monitor.rebase();
     this.restartAfterLoop = false;
+    await this.releaseBody(`plan_stopped: ${reason}`);
     if (hadWork) await this.bridge.stop().catch(() => undefined);
     await this.closeAllUi();
     this.log("plan_stopped", { reason, hadWork });
@@ -550,6 +544,7 @@ export class DagExecutor {
   private finishPlan(plan: CompiledPlan, options: { quiet?: boolean } = {}): void {
     if (!options.quiet) this.onNote(`「${plan.title}」走完了`);
     this.log("plan_finished", { title: plan.title, quiet: options.quiet ?? false });
+    void this.releaseBody("plan_finished");
     this.planValue = null;
     this.currentNodeId = null;
     this.thinking = false;
@@ -740,16 +735,20 @@ export class DagExecutor {
   private async dmnRound(action: DmnAction, state: PlayerState, signal: AbortSignal): Promise<boolean> {
     switch (action) {
       case "stand_still":
+        await this.releaseBody("dmn_stand_still");
         await this.clock.sleep(DMN_IDLE_MS, signal).catch(() => undefined);
         return true;
       case "sit_rest":
+        await this.releaseBody("dmn_sit_rest");
         return this.dmnSitRest(signal);
       case "cautious_drift":
         return this.dmnDrift(state, signal);
       case "tidy_home":
         // nothing to tidy: a slow turn about the room beats standing in it
+        await this.releaseBody("dmn_tidy_home");
         return (await this.dmnTidyHome(state, signal)) || this.dmnPace(state, signal, { steps: [2, 3], lookMs: 1_200 });
       case "loot_more":
+        await this.releaseBody("dmn_loot_more");
         return (await this.dmnLootMore(state, signal)) || this.dmnPace(state, signal, { steps: [2, 3], lookMs: 1_200 });
     }
   }
@@ -765,35 +764,25 @@ export class DagExecutor {
     }
   }
 
-  /** Outdoors: a few slow steps away from the nearest zombies, or — with none about — in towards the nearest wall instead of the middle of the street. */
+  /**
+   * Outdoors: a slow smooth walk along the safest open compass heading (the bridge's 8-sector report: far clear distance, no zombies
+   * in the wedge, nothing hard right in front) — away from the nearest zombies when there are any, and a pace turning round the
+   * spot when no heading is open — instead of standing in the middle of the street.
+   */
   private async dmnDrift(state: PlayerState, signal: AbortSignal): Promise<boolean> {
     const zombies = state.nearestZombies.filter((zombie) => zombie.floor === state.z && zombie.distance <= DMN_DRIFT_ZOMBIE_RANGE && !isWalledOff(zombie));
-    if (zombies.length > 0) {
-      this.log("plan_dmn_action", { action: "cautious_drift", from: zombies.length });
-      const walked = await this.flee({ type: "flee", distance: 3, run: false }, signal);
-      return walked.ok;
-    }
-    const buildings = (await this.bridge.buildings(30).catch(() => null))?.buildings ?? [];
-    // the nearest wall decides: standing at it already is the point (soak r3 walked back and forth between two houses when the
-    // nearest one was skipped for being too close)
-    const wall = buildings.sort((a, b) => a.distance - b.distance)[0];
-    // at the wall (or with no wall in reach) the body keeps a slow watch walk instead of standing on the grass for 30 s like a frozen
-    // character (found live 2026-11-30, 21:00 stream)
-    if (!wall || wall.distance <= 2.5) return this.dmnPace(state, signal, { steps: [3, 4.5], lookMs: 900 });
-    const toCenter = Math.hypot(wall.centerX - state.x, wall.centerY - state.y) || 1;
-    const step = Math.min(wall.distance - 1.5, 6);
-    this.log("plan_dmn_action", { action: "cautious_drift", toWall: Math.round(wall.distance) });
-    const walked = await this.walkTo(
-      { x: state.x + ((wall.centerX - state.x) / toCenter) * step, y: state.y + ((wall.centerY - state.y) / toCenter) * step, z: state.z },
-      { run: false, arrivalRadius: 1, timeoutMs: 12_000 },
-      signal,
-    );
+    const sectors = await this.bridge.sectors(15).catch(() => null);
+    if (signal.aborted) throw new AbortedError();
+    const direction = pickOpenDirection(sectors, { minClear: 4 });
+    if (!direction) return this.dmnPace(state, signal, { steps: [3, 4.5], lookMs: 900 });
+    this.log("plan_dmn_action", { action: "cautious_drift", from: zombies.length, direction });
+    const walked = await this.navigate("head", { dir: direction, dist: zombies.length > 0 ? 6 : 4 }, { run: false, timeoutMs: 15_000 }, signal, { arrived: "向开阔处挪了几步", what: "戒备移动" });
     return walked.ok;
   }
 
   /**
-   * A small, slow watch walk for the idle seconds when nothing else is to be done: a few tiles out in a heading that turns
-   * every round (so the character faces a different way each time, like looking around), a short look, then back towards
+   * A small, slow watch walk for the idle seconds when nothing else is to be done: a few tiles out on a compass heading that turns
+   * 135° every round (so the character faces a different way each time, like looking around), a short look, then back towards
    * where the idle time began — never a run, never far from that spot. A walk that fails (a wall in the way) is not
    * retried here: the next round simply picks the next heading.
    */
@@ -806,17 +795,11 @@ export class DagExecutor {
     }
     this.dmnPaceRound += 1;
     const fromAnchor = Math.hypot(state.x - anchor.x, state.y - anchor.y);
-    let target: { x: number; y: number; z: number };
-    if (fromAnchor >= DMN_PACE_LEASH) {
-      target = { x: anchor.x, y: anchor.y, z: state.z };
-    } else {
-      // 135° a round: every heading of the compass in eight rounds, never two the same way running
-      const heading = (this.dmnPaceRound * 135 * Math.PI) / 180;
-      const length = options.steps[this.dmnPaceRound % 2];
-      target = { x: state.x + Math.cos(heading) * length, y: state.y + Math.sin(heading) * length, z: state.z };
-    }
-    this.log("plan_dmn_action", { action: "pace", round: this.dmnPaceRound, back: fromAnchor >= DMN_PACE_LEASH });
-    const walked = await this.walkTo(target, { run: false, arrivalRadius: 0.8, timeoutMs: 10_000 }, signal);
+    const back = fromAnchor >= DMN_PACE_LEASH;
+    this.log("plan_dmn_action", { action: "pace", round: this.dmnPaceRound, back });
+    const walked = back
+      ? await this.navigate("goto", { x: Math.floor(anchor.x), y: Math.floor(anchor.y) }, { run: false, arrivalRadius: 0.8, timeoutMs: 10_000 }, signal, { arrived: "走回了原地", what: "回到原地" })
+      : await this.navigate("head", { dir: COMPASS_STEPS[(this.dmnPaceRound * 3) % COMPASS_STEPS.length]!, dist: options.steps[this.dmnPaceRound % 2] }, { run: false, timeoutMs: 10_000 }, signal, { arrived: "绕着看了看", what: "四下看看" });
     if (walked.ok) await this.clock.sleep(options.lookMs, signal).catch(() => undefined);
     return walked.ok;
   }
@@ -1032,21 +1015,24 @@ export class DagExecutor {
     this.log("plan_while_thinking", { action });
     switch (action) {
       case "kite_away":
-        await this.flee({ type: "flee", distance: 4, run: false }, signal);
+        await this.kite(KITE_DISTANCE, signal);
         return;
       case "kite_sprint":
-        await this.flee({ type: "flee", distance: 8, run: true }, signal);
+        await this.kite(KITE_SPRINT_DISTANCE, signal);
         return;
       case "shove_or_fight":
-        await this.fightNearest({ type: "fight_nearest", maxSwings: 2 }, signal, false);
+        await this.fightWhileThinking(signal);
         return;
       case "close_nearest_door":
+        await this.releaseBody("while_close_door");
         await this.closeNearestDoor(signal);
         return;
       case "climb_escape_window":
+        await this.releaseBody("while_climb_window");
         await this.climbEscapeWindow(signal);
         return;
       case "stand_still":
+        await this.releaseBody("while_stand_still");
         await this.bridge.stop().catch(() => undefined);
         await this.clock.sleep(400, signal).catch(() => undefined);
         return;
@@ -1059,6 +1045,44 @@ export class DagExecutor {
   }
 
   /**
+   * The thinking gap's retreat: the cerebellum backs the character off along the most open safe sector (its own scored arc with a
+   * look-ahead over walls, doors and fences) until it is clear, and a new plan replaces the order the moment it arrives.
+   */
+  private async kite(distance: number, signal: AbortSignal): Promise<void> {
+    const end = await this.drive({ kind: "combat", stance: "peel_retreat", params: { distance } }, signal, { deadlineMs: COMBAT_DEADLINE_MS });
+    if (end.kind !== "fuse") await this.releaseBody("kite_done");
+  }
+
+  /**
+   * The thinking gap's fight: the cerebellum clears the pocket (raised weapon, a step or a swing in every gap, the fallen pressed
+   * down) for as long as anything is on the character and no new plan has arrived — not two shoves and then standing. A fuse
+   * (stamina, a crowd, new bleeding) turns it into a retreat at once.
+   */
+  private async fightWhileThinking(signal: AbortSignal): Promise<void> {
+    const before = (await this.bridge.state().catch(() => null))?.zombieKills ?? 0;
+    let end: BodyEnd;
+    try {
+      end = await this.drive({ kind: "combat", stance: "clear_pocket" }, signal, { calmMs: this.body.timing.calmMs, emptyMs: this.body.timing.emptyMs, deadlineMs: COMBAT_DEADLINE_MS });
+    } finally {
+      await this.tallyKills(before);
+    }
+    if (end.kind === "fuse") {
+      await this.kite(KITE_SPRINT_DISTANCE, signal);
+      return;
+    }
+    await this.releaseBody("while_fight_done");
+  }
+
+  /** Kills made since `before` (`/state.zombieKills`), told to the shift's tally: three or more of them in one fight is a crowded one. */
+  private async tallyKills(before: number): Promise<number> {
+    const now = (await this.bridge.state().catch(() => null))?.zombieKills ?? before;
+    const kills = Math.max(0, now - before);
+    for (let n = 0; n < kills; n++) this.deps.onKill?.(kills >= 3 ? "crowded" : "solo");
+    if (kills > 0) this.log("plan_kill", { kills, crowded: kills >= 3 });
+    return kills;
+  }
+
+  /**
    * The thinking gap of a bleeding character: dress the wound at once instead of bleeding for the ten seconds the model needs.
    * With a standing zombie within arm's reach (a bite lands there) the dressing waits and the body sprints clear first; a wound
    * with nothing to dress it with is not worth a minute of tearing cloth while the thinking layer is already on its way.
@@ -1068,9 +1092,10 @@ export class DagExecutor {
     const reachable = (zombie: ZombieSighting): boolean => zombie.knockedDown !== true && (zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false));
     if (zombiesWithin(state, BANDAGE_SAFE_RADIUS).some(reachable)) {
       this.log("plan_bandage_now_deferred", { reason: "zombie within reach" });
-      await this.flee({ type: "flee", distance: 8, run: true }, signal);
+      await this.kite(KITE_SPRINT_DISTANCE, signal);
       return;
     }
+    await this.releaseBody("while_bandage");
     if (bleedingParts(state).length === 0) return;
     let dressed = false;
     for (let attempt = 0; attempt < 2 && !dressed; attempt++) {
@@ -1118,17 +1143,28 @@ export class DagExecutor {
   // ---- the actions ------------------------------------------------------------------------------------------------
 
   private async runAction(action: DagAction, signal: AbortSignal, scope: NodeScope): Promise<ActionOutcome> {
+    // The cerebellum force-stops whatever timed action the game is running while it holds a move input: a step that works through
+    // the game's own queue (a door, a transfer, a menu entry, a craft, a bandage, sleep) gets the hand back first.
+    if (!isBodyAction(action)) await this.releaseBody("timed_action_step");
     switch (action.type) {
       case "move_to":
         return this.moveTo(action, signal);
-      case "flee":
-        return this.flee(action, signal);
+      case "enter_building":
+        return this.enterBuilding(action, signal);
+      case "go_room":
+        return this.goRoom(action, signal);
+      case "go_home":
+        return this.goHome(signal);
+      case "approach":
+        return this.approach(action, signal);
+      case "head":
+        return this.head(action, signal);
+      case "combat":
+        return this.combat(action, signal);
       case "door":
         return this.door(action, signal);
       case "climb_window":
         return this.climbWindow(action.key, signal, action.into);
-      case "fight_nearest":
-        return this.fightNearest(action, signal);
       case "loot_nearby":
         return this.lootNearby(action, signal);
       case "store_loot":
@@ -1393,89 +1429,268 @@ export class DagExecutor {
     }
   }
 
-  /**
-   * One walk, with the stalls that are not the route's fault handled here instead of costing the thinking layer a round
-   * (found live 2026-11-29: six `aborted_stuck` in nine minutes, each one an eight-second model call). A walk that stood
-   * still is tried again twice — a door that was opening, a hit-stun, a doorway animation — and only then reported, with
-   * what the bridge knows about why.
-   */
-  private async walkTo(target: { x: number; y: number; z: number }, options: { run?: boolean; arrivalRadius?: number; timeoutMs?: number }, signal: AbortSignal): Promise<{ ok: boolean; note: string }> {
-    let result = await this.walkOnce(target, options, signal);
-    for (let retry = 0; retry < 2 && result.stuck; retry++) {
-      this.log("plan_walk_stuck_retry", { retry: retry + 1, note: result.note });
-      await this.bridge.stop().catch(() => undefined);
-      await this.clock.sleep(450, signal);
-      result = await this.walkOnce(target, options, signal);
+  // ---- orders to the 60 Hz cerebellum -----------------------------------------------------------------------------
+  //
+  // Everything that walks or fights is one order to the bridge's cerebellum (`body.ts` holds the lease): the semantic navigation
+  // verbs (edge-semantic A*: locked doors are walls, low fences are not hopped, doors are pushed open) and the four combat
+  // stances. Nothing in this file moves the character step by step, polls its position or retries a blind walk any more.
+
+  /** One order, run until it ends. A bridge that refuses it (a faulted component, no player yet) is an outcome, not a crash. */
+  private async drive(intent: CtlIntentRequest, signal: AbortSignal, options: RunOptions = {}): Promise<BodyEnd> {
+    try {
+      return await this.body.run(intent, signal, options);
+    } catch (error) {
+      if (notInGame(error)) throw new AbortedError("the game session ended");
+      const code = httpCode(error);
+      if (code) return { kind: "lost", reason: code, state: null };
+      throw error;
     }
-    return { ok: result.ok, note: result.note };
   }
 
-  private async walkOnce(target: { x: number; y: number; z: number }, options: { run?: boolean; arrivalRadius?: number; timeoutMs?: number }, signal: AbortSignal): Promise<{ ok: boolean; note: string; stuck: boolean }> {
-    const timeoutMs = options.timeoutMs ?? 45_000;
-    const started = await this.bridge.walkTo({
-      x: target.x,
-      y: target.y,
-      z: target.z,
-      run: options.run ?? false,
-      arrivalRadius: options.arrivalRadius,
-      minZombieClearance: 0,
-      timeoutMs,
-      wait: false,
-    });
-    const moveId = started.moveId;
-    let move: ActiveMove = started;
-    const deadline = this.clock.now() + timeoutMs + 2_000;
-    while (move.status === "moving") {
-      if (signal.aborted) {
-        await this.bridge.stop().catch(() => undefined);
-        throw new AbortedError();
+  /** The hand goes back to the game when a step will not use it any more; cheap when it is not ours. */
+  private async releaseBody(reason: string): Promise<void> {
+    await this.body.release(reason);
+  }
+
+  /** A navigation order, to its end, in the outcome a plan step understands. */
+  private async navigate(stance: NavVerb, anchor: Record<string, unknown>, params: Record<string, unknown>, signal: AbortSignal, words: { arrived: string; what: string }): Promise<ActionOutcome & { end: BodyEnd }> {
+    const end = await this.drive({ kind: "navigate", stance, anchor, params }, signal, { deadlineMs: NAV_DEADLINE_MS });
+    return { ...this.navOutcome(end, words), end };
+  }
+
+  private navOutcome(end: BodyEnd, words: { arrived: string; what: string }): ActionOutcome {
+    switch (end.kind) {
+      case "arrived": {
+        const tail = end.reason === "blocked_short" ? "（前面被挡住，只走到了半路）" : "";
+        return { ok: true, note: `${words.arrived}${tail}` };
       }
-      if (this.clock.now() >= deadline) {
-        await this.bridge.stop().catch(() => undefined);
-        return { ok: false, note: "走路超时", stuck: false };
+      case "failed": {
+        const text = NAV_FAIL_WORDS[end.reason] ?? "走路没成";
+        return { ok: false, event: "blocked", code: NAV_BLOCKED_CODES.has(end.reason) ? end.reason : `nav_${end.reason}`, note: `${words.what}没走成：${text}` };
       }
-      await this.clock.sleep(this.pollMs, signal);
-      const state = await this.bridge.state();
-      move = state.activeMove;
-      if (moveId !== undefined && move.moveId !== undefined && move.moveId !== moveId) return { ok: false, note: "被另一段路覆盖", stuck: false };
+      case "fuse":
+        return this.fuseOutcome(end);
+      case "lost":
+        return { ok: false, event: "blocked", code: end.reason, note: `${words.what}被中断：${LOST_WORDS[end.reason] ?? "身体的控制权没了"}` };
+      case "not_adopted":
+        return { ok: false, event: "blocked", code: "not_adopted", note: `${words.what}没开始：小脑没接这一单（游戏暂停了，或还没进局）` };
+      case "timeout":
+        return { ok: false, event: "blocked", code: "nav_timeout", note: `${words.what}走了很久还没走到` };
+      case "calm":
+      case "peeled":
+        return { ok: true, note: words.arrived };
     }
-    return { ok: move.status === "arrived", note: describeMove(move), stuck: move.status === "aborted_stuck" && move.diagnosis?.overweight !== true };
+  }
+
+  /** The cerebellum's fuse as the plan's own event: the thinking layer is woken at once with the tactic still to pick. */
+  private fuseOutcome(end: Extract<BodyEnd, { kind: "fuse" }>): ActionOutcome {
+    switch (end.fuse) {
+      case "stamina":
+        return { ok: false, event: "low_endurance", code: "fuse_stamina", note: "耐力见底了，小脑已经开始脱战，快换战术（拉开、进屋关门或歇口气）" };
+      case "bleeding":
+        return { ok: false, event: "bleeding", code: "fuse_bleeding", note: "又添了新伤口在流血，小脑已经开始脱战，先脱身再包扎" };
+      case "crowd":
+        return { ok: false, event: "zombie_2plus", code: "fuse_crowd", note: `围上来的僵尸太多（${end.reason.replace(/^too_many:?/, "") || "多"} 只贴脸），小脑已经开始脱战，别硬接` };
+      case "blocked":
+        return { ok: false, event: "blocked", code: "fuse_blocked", note: "被围在原地退不开了，小脑在拼着推开，快换办法" };
+    }
+  }
+
+  /** Where a thing the plan names stands, from the bridge's own lists. */
+  private async resolveApproach(target: ApproachTarget, state: PlayerState): Promise<{ x: number; y: number } | { blocked: ActionOutcome }> {
+    const gone = (what: string, code = "object_not_found"): { blocked: ActionOutcome } => ({ blocked: { ok: false, event: "blocked", code, note: `现场找不到${what}` } });
+    const withX = target.x !== undefined && target.y !== undefined;
+    if (target.z !== undefined && Math.round(target.z) !== state.z) return { blocked: { ok: false, event: "blocked", code: "other_floor", note: "目标不在这一层，先走楼梯" } };
+    if (target.kind === "point" || (withX && !target.key)) return { x: target.x!, y: target.y! };
+    const key = target.key!;
+    switch (target.kind) {
+      case "container": {
+        const found = (await this.bridge.containers(24, { includeFloor: true, includeVehicles: true }).catch(() => null))?.containers.find((container) => container.containerKey === key);
+        return found ? { x: found.x, y: found.y } : gone(`${key} 这个容器`, "container_not_found");
+      }
+      case "door": {
+        const found = (await this.bridge.doors(24).catch(() => null))?.doors.find((door) => door.objectKey === key);
+        return found ? { x: found.x, y: found.y } : gone(`${key} 这扇门窗`);
+      }
+      case "bed": {
+        const found = (await this.bridge.beds(24, null).catch(() => null))?.beds.find((bed) => bed.objectKey === key);
+        return found ? { x: found.x, y: found.y } : gone(`${key} 这张床`, "no_bed");
+      }
+      case "fixture": {
+        const fixtures = (await this.bridge.nearbyFixtures(12).catch(() => null))?.fixtures ?? [];
+        const found = fixtures.find((fixture) => fixture.kind === key || fixture.name === key) ?? fixtures.find((fixture) => `${fixture.x},${fixture.y}` === key.replace(/\s+/g, ""));
+        return found ? { x: found.x, y: found.y } : gone(`“${key}”这个设施`);
+      }
+    }
+  }
+
+  private async approach(action: Extract<DagAction, { type: "approach" }>, signal: AbortSignal): Promise<ActionOutcome> {
+    const state = await this.state(signal);
+    const spot = await this.resolveApproach(action.target, state);
+    if ("blocked" in spot) return spot.blocked;
+    const result = await this.navigate("approach", { x: spot.x, y: spot.y }, { standoff: 1.0 }, signal, { arrived: "走到了跟前", what: "走过去" });
+    return { ok: result.ok, note: result.note, code: result.code, event: result.event };
+  }
+
+  private async enterBuilding(action: Extract<DagAction, { type: "enter_building" }>, signal: AbortSignal): Promise<ActionOutcome> {
+    const state = await this.state(signal);
+    if (!state.isOutside && state.buildingDefId === action.buildingDefId) {
+      this.deps.ledger?.visit(action.buildingDefId);
+      return { ok: true, note: "人已经在那栋屋里了" };
+    }
+    const result = await this.navigate("enter_building", { buildingDefId: action.buildingDefId }, { allowWindow: action.allowWindow === true, timeoutMs: 60_000 }, signal, { arrived: "走进了屋里", what: "进屋" });
+    if (result.end.kind === "arrived") this.deps.ledger?.visit(action.buildingDefId, { x: state.x, y: state.y });
+    else if (result.end.kind === "failed" && result.end.reason === "no_entrance") {
+      this.deps.ledger?.markLocked(action.buildingDefId);
+      return { ...result, note: `${NAV_FAIL_WORDS.no_entrance}；在地图账本里记成“全锁”，别再来第二次` };
+    }
+    return { ok: result.ok, note: result.note, code: result.code, event: result.event };
+  }
+
+  private async goRoom(action: Extract<DagAction, { type: "go_room" }>, signal: AbortSignal): Promise<ActionOutcome> {
+    const state = await this.state(signal);
+    if (!action.buildingDefId && (state.isOutside || !state.buildingDefId)) {
+      return { ok: false, event: "blocked", code: "no_room", note: "人在室外，go_room 要写 buildingDefId（或先 enter_building 进屋）" };
+    }
+    const anchor: Record<string, unknown> = { roomName: action.room, ...(action.buildingDefId ? { buildingDefId: action.buildingDefId } : {}) };
+    const result = await this.navigate("go_room", anchor, { timeoutMs: 60_000 }, signal, { arrived: `走到了 ${action.room}`, what: `去 ${action.room}` });
+    return { ok: result.ok, note: result.note, code: result.code, event: result.event };
+  }
+
+  /** Home by the cerebellum: into the safehouse building (a locked-out door gets one try through a window), then to the spot the owner marked. */
+  private async goHome(signal: AbortSignal): Promise<ActionOutcome> {
+    const home = this.deps.safehouse?.() ?? null;
+    if (!home) return { ok: false, event: "blocked", code: "no_safehouse", note: "还没登记安全屋" };
+    let state = await this.state(signal);
+    const inBuilding = (): boolean => !state.isOutside && (home.buildingDefId ? state.buildingDefId === home.buildingDefId : inSafehouse(state, home));
+    if (home.buildingDefId && !inBuilding()) {
+      let entered = await this.navigate("enter_building", { buildingDefId: home.buildingDefId }, { timeoutMs: 60_000 }, signal, { arrived: "进了安全屋", what: "回安全屋" });
+      if (entered.end.kind === "failed" && entered.end.reason === "no_entrance") {
+        entered = await this.navigate("enter_building", { buildingDefId: home.buildingDefId }, { allowWindow: true, timeoutMs: 60_000 }, signal, { arrived: "翻窗进了安全屋", what: "回安全屋" });
+      }
+      if (!entered.ok) return { ok: false, note: entered.note, code: entered.code, event: entered.event };
+      state = await this.state(signal);
+    }
+    if (Math.hypot(home.x - state.x, home.y - state.y) > HOME_SPOT_RADIUS) {
+      const walked = await this.navigate("goto", { x: Math.floor(home.x), y: Math.floor(home.y) }, { arrivalRadius: 1.5, timeoutMs: 45_000 }, signal, { arrived: "回到安全屋了", what: "回安全屋" });
+      return { ok: walked.ok, note: walked.note, code: walked.code, event: walked.event };
+    }
+    return { ok: true, note: "回到安全屋了" };
+  }
+
+  private async head(action: Extract<DagAction, { type: "head" }>, signal: AbortSignal): Promise<ActionOutcome> {
+    const result = await this.navigate("head", { dir: action.direction, dist: action.distance ?? 6 }, { run: action.run === true, timeoutMs: 45_000 }, signal, { arrived: `向${DIRECTION_WORDS[action.direction]}走了一段`, what: `向${DIRECTION_WORDS[action.direction]}走` });
+    return { ok: result.ok, note: result.note, code: result.code, event: result.event };
   }
 
   private async moveTo(action: Extract<DagAction, { type: "move_to" }>, signal: AbortSignal): Promise<ActionOutcome> {
     const state = await this.state(signal);
-    const distance = Math.hypot(action.x - state.x, action.y - state.y);
     const sneakBefore = state.sneaking;
     if (action.sneak === true && state.sneaking !== true) await this.bridge.sneak(true).catch(() => undefined);
     try {
-      const walked = await this.walkTo(
-        { x: action.x, y: action.y, z: action.z ?? state.z },
-        { run: action.run, arrivalRadius: action.arrivalRadius, timeoutMs: Math.min(90_000, Math.max(8_000, Math.round(distance * 900) + 6_000)) },
-        signal,
-      );
-      return { ok: walked.ok, note: walked.ok ? `走到了 ${action.x},${action.y}` : walked.note };
+      if (action.z !== undefined && Math.round(action.z) !== state.z) return { ok: false, event: "blocked", code: "other_floor", note: "目标不在这一层，先走楼梯" };
+      const params: Record<string, unknown> = { run: action.run === true, timeoutMs: 60_000, ...(action.arrivalRadius !== undefined ? { arrivalRadius: action.arrivalRadius } : {}) };
+      const result = await this.navigate("goto", { x: Math.floor(action.x), y: Math.floor(action.y) }, params, signal, { arrived: `走到了 ${action.x},${action.y}`, what: "走过去" });
+      return { ok: result.ok, note: result.note, code: result.code, event: result.event };
     } finally {
       if (action.sneak === true && sneakBefore === false) await this.bridge.sneak(false).catch(() => undefined);
     }
   }
 
-  /** Away from the sum of the nearby zombies' directions: a real kite, not a scripted retreat. */
-  private async flee(action: Extract<DagAction, { type: "flee" }>, signal: AbortSignal): Promise<ActionOutcome> {
-    const state = await this.state(signal);
-    const zombies: ZombieSighting[] = state.nearestZombies.filter((zombie) => zombie.floor === state.z && zombie.distance <= 14);
-    let dx = 0;
-    let dy = 0;
-    for (const zombie of zombies) {
-      const distance = Math.hypot(state.x - zombie.x, state.y - zombie.y) || 1;
-      dx += (state.x - zombie.x) / distance;
-      dy += (state.y - zombie.y) / distance;
+  /**
+   * The best carried melee weapon goes into the hands first — when none is usable, or when what is carried is more than twice as good
+   * as a worn one (a rake worn to a stick) — but only while nothing is within arm's reach (equipping takes a second).
+   */
+  private async ensureWeapon(signal: AbortSignal): Promise<void> {
+    let state = await this.state(signal);
+    const closest = Math.min(Number.POSITIVE_INFINITY, ...state.nearestZombies.filter((zombie) => zombie.floor === state.z && !isWalledOff(zombie)).map((zombie) => zombie.distance));
+    if (closest < SAFE_EQUIP_DISTANCE) return;
+    const inventory = await this.bridge.inventory().catch(() => null);
+    const best = inventory ? bestMeleeWeapon(inventory.items) : null;
+    if (!best) return;
+    const held = usableWeapon(state) ? meleeScore(state.equippedWeapon!) : 0;
+    const wanted = (): boolean => !usableWeapon(state) || (best.item.id !== state.equippedWeapon?.id && best.score > held * WEAPON_SWAP_RATIO);
+    for (let attempt = 0; attempt < 2 && wanted(); attempt++) {
+      try {
+        await this.releaseBody("equip_weapon");
+        await this.bridge.equipWeapon(best.item.id);
+        await this.waitIdle(signal, 15_000);
+        state = await this.state(signal);
+      } catch (error) {
+        if (notInGame(error)) throw new AbortedError();
+        this.log("plan_equip_failed", { item: best.item.id, code: httpCode(error) });
+        return;
+      }
     }
-    const length = Math.hypot(dx, dy);
-    if (length < 0.001) return { ok: true, note: "附近没有要躲的僵尸" };
-    const distance = action.distance ?? 6;
-    const target = { x: state.x + (dx / length) * distance, y: state.y + (dy / length) * distance, z: state.z };
-    const walked = await this.walkTo(target, { run: action.run ?? true, arrivalRadius: 0.8, timeoutMs: 20_000 }, signal);
-    return { ok: walked.ok, note: walked.ok ? `拉着距离退到 ${Math.round(target.x)},${Math.round(target.y)}` : walked.note };
+    this.log(usableWeapon(state) ? "plan_equip_verified" : "plan_equip_unverified", { item: best.item.id, name: state.equippedWeapon?.name ?? null });
+  }
+
+  /** The cerebellum order of one combat step: the stance's anchor and parameters come from the bridge's own reports of the ground. */
+  private async combatOrder(action: Extract<DagAction, { type: "combat" }>): Promise<{ intent: CtlIntentRequest } | { blocked: ActionOutcome }> {
+    const params: Record<string, unknown> = {
+      ...(action.maxZombies !== undefined ? { maxEngaged: action.maxZombies } : {}),
+      ...(action.staminaFloor !== undefined ? { staminaFloor: action.staminaFloor } : {}),
+    };
+    switch (action.stance) {
+      case "clear_pocket":
+        return { intent: { kind: "combat", stance: "clear_pocket", params } };
+      case "lure_to_fence": {
+        const fence = chooseFence(await this.bridge.fences(20).catch(() => null), action.fence);
+        if (!fence) return { blocked: { ok: false, event: "blocked", code: "no_fence", note: "周围没有能借的矮护栏或可翻窗，改 clear_pocket 或 peel_retreat" } };
+        return { intent: { kind: "combat", stance: "lure_to_fence", anchor: { x: fence.x, y: fence.y, side: fence.side, stand: fence.suggestedStand }, params } };
+      }
+      case "hold_doorway": {
+        const doors = (await this.bridge.doors(15).catch(() => null))?.doors ?? [];
+        const door = action.doorKey ? doors.find((entry) => entry.objectKey === action.doorKey) : doors.filter((entry) => entry.type !== "window" && entry.insideSquare).sort((a, b) => a.distance - b.distance)[0];
+        if (!door) return { blocked: { ok: false, event: "blocked", code: "no_door", note: action.doorKey ? `现场没有 ${action.doorKey} 这扇门` : "附近没有能守的门口" } };
+        const square = door.insideSquare ?? { x: door.x, y: door.y };
+        return { intent: { kind: "combat", stance: "hold_doorway", anchor: { x: square.x, y: square.y }, params } };
+      }
+      case "peel_retreat":
+        return { intent: { kind: "combat", stance: "peel_retreat", params: { ...params, ...(action.direction ? { dir: action.direction } : {}), ...(action.distance !== undefined ? { distance: action.distance } : {}) } } };
+    }
+  }
+
+  /**
+   * A fight (or a retreat) handed to the cerebellum: it raises the weapon on the nearest standing zombie, steps and swings in the
+   * gaps, presses down the fallen and backs off along a scored arc. The step ends when nothing is left standing or fallen
+   * around for a moment, when a retreat is clear, or when a fuse blows — and the plan's own branch answers the fuse.
+   */
+  private async combat(action: Extract<DagAction, { type: "combat" }>, signal: AbortSignal): Promise<ActionOutcome> {
+    const order = await this.combatOrder(action);
+    if ("blocked" in order) return order.blocked;
+    if (action.stance !== "peel_retreat") await this.ensureWeapon(signal);
+    const killsBefore = (await this.state(signal)).zombieKills ?? 0;
+    let end: BodyEnd;
+    let kills = 0;
+    try {
+      end = await this.drive(order.intent, signal, action.stance === "peel_retreat" ? { deadlineMs: COMBAT_DEADLINE_MS } : { calmMs: this.body.timing.calmMs, emptyMs: this.body.timing.emptyMs, deadlineMs: COMBAT_DEADLINE_MS });
+    } finally {
+      // a fight that is cut short (a new plan, a stop) still counts what it killed
+      kills = await this.tallyKills(killsBefore);
+    }
+    const doneKills = kills > 0 ? `打倒 ${kills} 只，` : "";
+    switch (end.kind) {
+      case "calm":
+        await this.releaseBody("fight_done");
+        if (!end.sawZombies) return { ok: false, event: "blocked", code: "no_target", note: "附近没有能打的僵尸" };
+        return { ok: true, note: `${doneKills}周围清干净了` };
+      case "peeled":
+        return { ok: true, note: "已经脱离，周围没有追上来的了" };
+      case "timeout":
+        await this.releaseBody("fight_deadline");
+        return { ok: kills > 0, event: kills > 0 ? undefined : "blocked", code: kills > 0 ? undefined : "no_kill", note: kills > 0 ? `${doneKills}打了很久，还没清完` : "打了很久一只也没倒" };
+      case "fuse": {
+        const outcome = this.fuseOutcome(end);
+        return { ...outcome, note: `${doneKills}${outcome.note}` };
+      }
+      case "lost":
+        return { ok: false, event: "blocked", code: end.reason, note: `${doneKills}战斗被中断：${LOST_WORDS[end.reason] ?? "身体的控制权没了"}` };
+      case "not_adopted":
+        return { ok: false, event: "blocked", code: "not_adopted", note: "小脑没接这一单（游戏暂停了，或还没进局）" };
+      default:
+        return { ok: false, event: "blocked", code: "combat_failed", note: "战斗没有打起来" };
+    }
   }
 
   private async door(action: Extract<DagAction, { type: "door" }>, signal: AbortSignal): Promise<ActionOutcome> {
@@ -1539,193 +1754,6 @@ export class DagExecutor {
     return { ok: false, event: "blocked", note: `翻 ${key} 之后位置没变`, code: "climb_stalled" };
   }
 
-  /**
-   * A fight the plan asked for, run the way a player holds a doorway.
-   *
-   * What the 2026-11-29 live run taught, in order of what happens to a character: (1) a zombie that is already coming
-   * is waited for where the character stands, facing it — walking into it closes the gap faster than a swing can be
-   * timed and the bite lands first; (2) the first press goes in the moment it is inside the game's own reach, and a
-   * zombie closer than a weapon's arc gets a shove (the shove is what interrupts the lunge); (3) a knocked-down zombie is
-   * stomped at once — no sleep, no thinking — because it is on its feet again in about a second; (4) a second zombie
-   * closing in on a standing one ends the step with `zombie_2plus` so the plan's own branch (a kite) takes over instead
-   * of a duel with two; (5) a weapon is only equipped while nothing is within arm's reach, and the equip is verified.
-   */
-  private async fightNearest(action: Extract<DagAction, { type: "fight_nearest" }>, signal: AbortSignal, bailOnCrowd = true): Promise<ActionOutcome> {
-    let state = await this.state(signal);
-    if (state.currentActions.length > 0 || state.activeMove.status === "moving") {
-      await this.bridge.stop().catch(() => undefined);
-      await this.waitIdle(signal, 4_000);
-      state = await this.state(signal);
-    }
-    const closest = (): number => Math.min(Number.POSITIVE_INFINITY, ...state.nearestZombies.filter((zombie) => zombie.floor === state.z && !isWalledOff(zombie)).map((zombie) => zombie.distance));
-    // nothing usable in the hands, or something so weak it is not a weapon (a worn rake): a better carried one is taken while nothing is near
-    if ((!usableWeapon(state) || isWeakWeapon(state)) && closest() >= SAFE_EQUIP_DISTANCE) {
-      const inventory = await this.bridge.inventory().catch(() => null);
-      const found = inventory ? bestMeleeWeapon(inventory.items) : null;
-      const better = found && found.item.id !== state.equippedWeapon?.id && found.item.weapon && !isWeakWeapon({ equippedWeapon: { ...found.item.weapon, id: found.item.id, name: found.item.name } as EquippedWeapon }) ? found : null;
-      const best = !usableWeapon(state) ? found : better;
-      for (let attempt = 0; best && attempt < 2 && (!usableWeapon(state) || (best === better && state.equippedWeapon?.id !== best.item.id)); attempt++) {
-        try {
-          await this.bridge.equipWeapon(best.item.id);
-          await this.waitIdle(signal, 15_000);
-          state = await this.state(signal);
-        } catch (error) {
-          if (notInGame(error)) throw new AbortedError();
-          this.log("plan_equip_failed", { item: best.item.id, code: httpCode(error) });
-          break;
-        }
-      }
-      if (best && (!usableWeapon(state) || state.equippedWeapon?.id !== best.item.id)) this.log("plan_equip_unverified", { item: best.item.id, equipped: state.equippedWeapon?.name ?? null });
-      else if (best) this.log("plan_equip_verified", { item: best.item.id, name: state.equippedWeapon?.name ?? null });
-    }
-    const maxSwings = action.maxSwings ?? DEFAULT_MAX_SWINGS;
-    let swings = 0;
-    // the blow before this one put the target on the ground (or stomped it): finishing it is not cut by the swing budget
-    let finishing = false;
-    // shoves in a row that did not knock the target down
-    let shoveRun = 0;
-    let kills = 0;
-    let approach = 0;
-    let stall = 0;
-    let lastDistance = Number.POSITIVE_INFINITY;
-    let holdStartedAt: number | null = null;
-    let holdDistance = Number.POSITIVE_INFINITY;
-    const deadline = this.clock.now() + FIGHT_DEADLINE_MS;
-    while (this.clock.now() < deadline) {
-      // the budget ends the fight, except in the middle of finishing a zombie that is already down (a stomp is a second
-      // away from the kill; stopping there hands it back to its feet and the thinking layer a wait)
-      if (swings >= maxSwings && !(finishing && swings < maxSwings + FINISH_GRACE_SWINGS)) break;
-      if (signal.aborted) throw new AbortedError();
-      state = await this.state(signal);
-      // everything close enough to walk to and swing at; a zombie behind a wall or a shut door is not a fight
-      const candidates = state.nearestZombies.filter((zombie) => zombie.floor === state.z && zombie.distance <= 6 && !isWalledOff(zombie));
-      const target = action.targetId !== undefined ? candidates.find((zombie) => zombie.id === action.targetId) ?? candidates[0] : candidates[0];
-      if (!target) return { ok: kills > 0, note: kills > 0 ? `打倒 ${kills} 只，附近没有别的僵尸了` : "附近没有能打的僵尸", code: kills > 0 ? undefined : "no_target" };
-      const prone = target.knockedDown === true;
-      // a weak weapon is not swung: the shove goes in instead, and the shove is as short as bare hands (reach 0.9)
-      const weakGear = isWeakWeapon(state);
-      const stabbable = worthStabbing(state);
-      // a weak weapon is not swung: the shove goes in instead (a small blade is tried only after several shoves did not drop it; a worn farm tool never)
-      const shoving = !prone && weakGear && (shoveRun < SHOVES_BEFORE_WEAPON || !stabbable);
-      const reach = shoving ? Math.min(swingRange(state), SHOVE_REACH) : swingRange(state);
-      const armed = usableWeapon(state) !== null;
-      if (swings >= maxSwings && candidates.some((zombie) => zombie !== target && zombie.knockedDown !== true && zombie.distance < PAIR_RADIUS && (zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false)))) break;
-      // a second one on its way while the first still stands: the duel is over, the plan's own branch takes it from here
-      if (bailOnCrowd && !(prone && target.distance < STOMP_RANGE)) {
-        const crowd = candidates.filter((zombie) => zombie !== target && zombie.knockedDown !== true && zombie.distance < PAIR_RADIUS && (zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false)));
-        if (crowd.length > 0 && !prone) {
-          return { ok: false, event: "zombie_2plus", note: `${kills > 0 ? `已打倒 ${kills} 只，` : ""}第二只僵尸离我 ${Math.round(crowd[0]!.distance * 10) / 10} 米贴上来了，先拉开别被夹住`, code: "zombie_2plus" };
-        }
-      }
-      if (target.distance > reach || (prone && target.distance >= STOMP_RANGE)) {
-        // 1) a standing zombie that is on its way is waited for, facing it: its own step closes the gap
-        const closing = !prone && target.targetsPlayer === true && target.distance <= reach + HOLD_RANGE;
-        if (closing) {
-          const now = this.clock.now();
-          if (holdStartedAt === null || target.distance < holdDistance - 0.05) {
-            if (holdStartedAt === null) holdStartedAt = now;
-            holdDistance = target.distance;
-          }
-          if (now - holdStartedAt < HOLD_MAX_MS) {
-            await this.clock.sleep(FIGHT_POLL_MS, signal);
-            continue;
-          }
-        }
-        if (approach >= MAX_APPROACHES) return { ok: false, note: "够不到那只僵尸", code: "out_of_reach" };
-        approach += 1;
-        // a prone one is stepped up to within the stomp distance (0.45 < 0.6), a standing one to just inside the swing; the
-        // walk is cut the instant the target is inside the strike distance, so the first blow goes in while it is still
-        // arriving (a bare-handed character walked all the way into an unaware zombie and was grabbed before it could swing:
-        // the first press then waited 3.5 s behind the hit-stun, real machine 2026-11-29)
-        const walked = await this.closeIn(target, prone ? 0.45 : Math.max(0.3, reach - 0.25), prone ? STOMP_RANGE - 0.05 : reach - 0.02, prone ? 3_000 : 6_000, signal);
-        if (!walked.ok) this.log("plan_fight_approach_short", { note: walked.note });
-        continue;
-      }
-      holdStartedAt = null;
-      holdDistance = Number.POSITIVE_INFINITY;
-      // A short blade (a butter knife, a pocket knife) or bare hands do not knock a zombie back: eight stabs later it is
-      // still coming and bites. The shove is what puts it on the floor, and the stomp that follows is what kills it. Only
-      // after several shoves that did not take it down is the weapon tried.
-      const weak = weakGear;
-      // the weak weapon that is not worth stabbing with is given up on after a run of shoves that dropped nothing: the thinking layer decides (swap, kite, shut a door) instead of the fight going on until the bites land
-      if (!prone && weak && !stabbable && shoveRun >= WEAK_SHOVE_LIMIT) {
-        const name = state.equippedWeapon?.name ?? "空手";
-        return { ok: kills > 0, note: `${kills > 0 ? `打倒 ${kills} 只，` : ""}手上的${name}太弱，连推 ${shoveRun} 下都没把僵尸放倒，别再硬耗：换武器、拉开或关门`, code: kills > 0 ? undefined : "weak_weapon" };
-      }
-      const mode = prone ? "stomp" : armed && (weak ? shoveRun >= SHOVES_BEFORE_WEAPON && stabbable : target.distance >= SHOVE_FIRST_RANGE) ? "melee" : "shove";
-      let reply = null;
-      let refusals = 0;
-      for (let attempt = 0; attempt < 3 && !reply; attempt++) {
-        try {
-          reply = await this.bridge.attack({ targetId: target.id, mode });
-        } catch (error) {
-          if (notInGame(error)) throw new AbortedError();
-          const code = httpCode(error);
-          if (code === "target_out_of_reach" || code === "too_far_to_stomp") {
-            approach += 1;
-            break;
-          }
-          if (code !== "attack_refused") return { ok: kills > 0, note: `游戏拒绝了攻击（${code ?? "未知"}）`, code: code ?? "attack_failed" };
-          refusals += 1;
-          await this.clock.sleep(175, signal);
-        }
-      }
-      if (!reply) {
-        if (approach >= MAX_APPROACHES) return { ok: kills > 0, note: "挥了几次都没打中（可能隔着门或墙）", code: refusals > 0 ? "attack_refused" : "blocked_by_obstacle" };
-        continue;
-      }
-      swings += 1;
-      finishing = false;
-      shoveRun = reply.mode === "shove" && reply.kills === 0 && !reply.targetKnockedDown ? shoveRun + 1 : 0;
-      // a blow that went in is progress: the walks in and out of reach that a knock-down costs do not eat the budget for the next one
-      approach = 0;
-      if (reply.kills > 0) {
-        kills += reply.kills;
-        stall = 0;
-        const crowded = candidates.length >= 3;
-        this.deps.onKill?.(crowded ? "crowded" : "solo");
-        this.log("plan_kill", { targetId: reply.targetId, mode: reply.mode, kills, crowded });
-        continue;
-      }
-      if (reply.mode === "none") return { ok: kills > 0, note: "这一下什么都没做（没有武器也没有推）", code: "attack_refused" };
-      // a blow that landed (the game\'s own hit list held the target) is progress even when the target stays on its feet and in
-      // place: a knife does not knock a zombie down. Only swings that hit nothing are "blocked by a door or wall"
-      // (found live 2026-11-29: five knife stabs that all landed were reported as "没打中" and the fight was abandoned).
-      stall = reply.hitTarget !== true && !reply.targetKnockedDown && Math.abs(reply.distance - lastDistance) < 0.25 ? stall + 1 : 0;
-      lastDistance = reply.distance;
-      if (stall >= 3) return { ok: kills > 0, note: `挥了 ${swings} 次都没打中（可能隔着门或墙）`, code: "blocked_by_obstacle" };
-      // 3) it just went down: the stomp is the very next thing, with no pause for it to get up in
-      if (reply.targetKnockedDown || reply.mode === "stomp") finishing = true;
-      if (reply.targetKnockedDown) continue;
-      await this.clock.sleep(FIGHT_POLL_MS, signal);
-    }
-    return { ok: kills > 0, note: kills > 0 ? `打倒 ${kills} 只僵尸，挥了 ${swings} 次` : `挥了 ${swings} 次，一只也没倒`, code: kills > 0 ? undefined : "no_kill" };
-  }
-
-  /** Walks at a zombie and stops the moment it is inside `strikeDistance` (polling every 80 ms), or when the walk ends. */
-  private async closeIn(target: ZombieSighting, arrivalRadius: number, strikeDistance: number, timeoutMs: number, signal: AbortSignal): Promise<{ ok: boolean; note: string }> {
-    const state0 = await this.state(signal);
-    const started = await this.bridge.walkTo({ x: target.x, y: target.y, z: state0.z, run: false, arrivalRadius, minZombieClearance: 0, timeoutMs, wait: false });
-    const deadline = this.clock.now() + timeoutMs + 1_000;
-    let move: ActiveMove = started;
-    while (move.status === "moving" && this.clock.now() < deadline) {
-      if (signal.aborted) {
-        await this.bridge.stop().catch(() => undefined);
-        throw new AbortedError();
-      }
-      await this.clock.sleep(FIGHT_POLL_MS, signal);
-      const state = await this.bridge.state();
-      move = state.activeMove;
-      const now = state.nearestZombies.find((zombie) => (target.id !== undefined ? zombie.id === target.id : zombie === state.nearestZombies[0]));
-      if (move.status === "moving" && now && now.floor === state.z && now.distance <= strikeDistance) {
-        await this.bridge.stop().catch(() => undefined);
-        return { ok: true, note: `在 ${Math.round(now.distance * 100) / 100} 米处停下，够得着了` };
-      }
-    }
-    if (move.status === "moving") await this.bridge.stop().catch(() => undefined);
-    return { ok: move.status === "arrived", note: describeMove(move) };
-  }
-
   private async lootNearby(action: Extract<DagAction, { type: "loot_nearby" }>, signal: AbortSignal): Promise<ActionOutcome> {
     const containers = (await this.bridge.containers(6, { includeFloor: true, includeVehicles: true })).containers;
     const target = action.containerKey
@@ -1773,6 +1801,8 @@ export class DagExecutor {
       }
     }
     const note = taken > 0 ? `从 ${target.containerKey} 拿了 ${taken} 件${notes.length ? `（${notes.join("；")}）` : ""}` : `一件也没拿到：${notes.join("；") || "箱子是空的"}`;
+    // the map ledger learns what this box still holds: a house whose boxes are all empty is 已搜空 and is not walked into again
+    if (before.buildingDefId && !before.isOutside) this.deps.ledger?.recordLoot(before.buildingDefId, { containerKey: target.containerKey, taken, left: Math.max(0, target.items.filter((item) => !item.food?.rotten).length - taken) });
     const overweight = taken === 0 && notes.some((entry) => entry.includes("负重") || entry.includes("太重"));
     return { ok: taken > 0, note, code: taken > 0 ? undefined : overweight ? "overweight" : cancelled > 0 ? "action_cancelled" : "nothing_taken" };
   }
@@ -1988,12 +2018,13 @@ export class DagExecutor {
     // was written for, and a door step in a "get inside and shut it" plan was cut the same way, so those plans ran nothing
     // while the thinking layer needed 4-9 s per round and the character died in the gap.
     // Only when the plan left the event on the default hand-over; a branch that jumps to a later step is the author's call.
-    if ((action.type === "flee" || action.type === "door" || action.type === "climb_window") && (target === undefined || isAskTarget(target))) {
+    if ((action.type === "door" || action.type === "climb_window" || action.type === "go_home" || (action.type === "combat" && action.stance === "peel_retreat")) && (target === undefined || isAskTarget(target))) {
       return event === "zombie_1" || event === "zombie_2plus" || event === "spotted" || event === "zombie_unaware" || event === "bleeding";
     }
-    // a fight step is *supposed* to have a zombie on it (or walking at it): those are not news, they are the job.
-    // A second zombie closing in is: the plan's own `zombie_2plus` branch decides whether to keep swinging.
-    if (action.type === "fight_nearest") return event === "zombie_1" || event === "spotted" || event === "zombie_unaware";
+    // A fight step is *supposed* to have zombies on it (or walking at it), and the cerebellum copes with a pocket of up to
+    // `maxEngaged` itself: those are not news, they are the job. A crowd that is too big, an empty stamina bar or fresh bleeding
+    // reach the plan as the cerebellum's own fuse (the step ends with that event), so the plan's branch still decides.
+    if (action.type === "combat" && action.stance !== "peel_retreat") return event === "zombie_1" || event === "zombie_2plus" || event === "spotted" || event === "zombie_unaware";
     if (action.type === "bandage") return event === "bleeding";
     return false;
   }

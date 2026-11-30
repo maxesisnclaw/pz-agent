@@ -5,6 +5,7 @@ import { AlertLog } from "./alerts";
 import { BilibiliDanmaku, DanmakuInbox, danmakuWakeAllowed } from "./bilibili-danmaku";
 import { MaintainerPing } from "./maintainer-ping";
 import { BridgeClient } from "./bridge-client";
+import { loadChangelog } from "./changelog";
 import { ChatOutbox } from "./chat";
 import type { RuntimeConfig } from "./config";
 import { startControlServer } from "./control-server";
@@ -22,6 +23,7 @@ import {
 } from "./generations";
 import { createLogger } from "./infra";
 import { L1Engine, type DeathFacts } from "./l1-engine";
+import { MapLedger } from "./map-ledger";
 import { L2Brain } from "./l2-brain";
 import { createStreamLink, LivehimeIpc } from "./livehime-ipc";
 import { ObsController } from "./obs-controller";
@@ -142,12 +144,15 @@ export async function startDaemon(config: RuntimeConfig) {
     return created;
   };
 
+  // what this life has learned of the map (entered, searched out, locked, clues, what home holds): thrown away with the life
+  const mapLedger = new MapLedger({ file: join(config.dataDir, "map-ledger.json"), generation: () => ledger.generation });
   const engine = new L1Engine({
     bridge,
     policy,
     events,
     log,
     explored,
+    ledger: mapLedger,
     options: { tickMs: config.tickMs },
     onDeath: (facts) => void handleDeath(facts),
   });
@@ -313,6 +318,7 @@ export async function startDaemon(config: RuntimeConfig) {
     livehime,
     danmaku: { status: () => danmaku.status(), reply: () => inbox.currentReply() },
     maintainerPing: () => maintainerPing.status(),
+    changelog: loadChangelog(undefined, Date.now(), log),
     log,
     cost24h: () => tokenCost.window24h(),
     generation: () => cycle.status() as GenerationStatus,

@@ -1,6 +1,6 @@
 ﻿import { describe, expect, test } from "bun:test";
 import { deathFactsText } from "../src/daemon";
-import { DagExecutor, isWeakWeapon, type PlanWake } from "../src/dag-executor";
+import { DagExecutor, type PlanWake } from "../src/dag-executor";
 import type { DeathSnapshot } from "../src/generations";
 import { compilePlan } from "../src/plan-dag";
 import { door, FakeBridge, HOME, item } from "./fake-bridge";
@@ -77,51 +77,6 @@ describe("spotted does not chain-skip the plan", () => {
     await until(() => stateOf(exec, "n5") === "current" || stateOf(exec, "n5") === "done", 4_000, "n5");
     expect(stateOf(exec, "n4")).toBe("skipped");
     expect(bridge.called("doorToggle")).toHaveLength(0);
-  });
-});
-
-describe("a short blade pushes first, stomps next, and is not cut mid-kill", () => {
-  const knife = () => item(1, "SwissArmy", "瑞士军刀", "Weapon", 0.3, { weapon: { maxDamage: 0.4, minDamage: 0.2, maxRange: 0.9, condition: 8, conditionMax: 10, twoHanded: false, ranged: false } });
-
-  test("weak weapon detection", () => {
-    expect(isWeakWeapon({ equippedWeapon: null })).toBe(true);
-    expect(isWeakWeapon({ equippedWeapon: { id: 1, name: "k", fullType: "k", maxDamage: 0.4, maxRange: 0.9, condition: 8, conditionMax: 10, twoHanded: false, ranged: false } })).toBe(true);
-    expect(isWeakWeapon({ equippedWeapon: { id: 2, name: "c", fullType: "c", maxDamage: 1.1, maxRange: 1.3, condition: 8, conditionMax: 10, twoHanded: false, ranged: false } })).toBe(false);
-  });
-
-  test("a standing zombie is shoved down and stomped, the knife is never swung", async () => {
-    const { bridge, exec, kills } = rig();
-    bridge.inventoryItems = [knife()];
-    bridge.setZombies([{ id: 5, distance: 0.8, x: HOME.x + 0.8, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "fight_nearest" } }] }));
-    await until(() => settled(exec), 5_000, "the fight");
-    expect(bridge.attacks.map((attack) => attack.mode)).toEqual(["shove", "stomp"]);
-    expect(kills).toEqual(["solo"]);
-  });
-
-  test("the default budget is 16 blows: ten that land without a knock-down still end in the kill", async () => {
-    const { bridge, exec, kills } = rig();
-    bridge.inventoryItems = [knife()];
-    bridge.setZombies([{ id: 6, distance: 2.6, x: HOME.x + 2.6, y: HOME.y, targetsPlayer: true, meleeReachable: false }]);
-    bridge.landingBlows = 10;
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "fight_nearest" } }] }));
-    await until(() => settled(exec), 8_000, "the fight");
-    expect(kills).toEqual(["solo"]);
-    const modes = bridge.attacks.map((attack) => attack.mode);
-    expect(modes.slice(0, 4)).toEqual(["shove", "shove", "shove", "shove"]);
-    expect(modes).toContain("melee"); // only after four shoves that did not take it down
-    expect(modes.at(-1)).toBe("stomp");
-  });
-
-  test("a zombie that has just gone down is stomped even when the plan's swing budget is spent", async () => {
-    const { bridge, exec, kills } = rig();
-    const crowbar = item(1, "Crowbar", "Crowbar", "Weapon", 1.5, { weapon: { maxDamage: 1.1, minDamage: 0.4, maxRange: 1.3, condition: 8, conditionMax: 10, twoHanded: false, ranged: false } });
-    bridge.inventoryItems = [crowbar];
-    bridge.setZombies([{ id: 7, distance: 2.6, x: HOME.x + 2.6, y: HOME.y, targetsPlayer: true, meleeReachable: false }]);
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "fight_nearest", maxSwings: 1 } }] }));
-    await until(() => settled(exec), 5_000, "the fight");
-    expect(bridge.attacks.map((attack) => attack.mode)).toEqual(["melee", "stomp"]);
-    expect(kills).toEqual(["solo"]);
   });
 });
 

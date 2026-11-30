@@ -48,6 +48,9 @@ runtime/
     maintainer-ping.ts   content-free "come and take a look" doorbell (cooldown, Intake POST) pressed via submit_plan.ping_maintainer
     control-server.ts  control HTTP + console page + live stream   daemon.ts / main.ts   wiring + entry
     token-cost.ts      rolling 24 h spend ledger
+    body.ts            the lease on the bridge's 60 Hz cerebellum (/ctl/intent, /ctl/state, /ctl/release)   terrain.ts   pure readers of /topology /sectors /fences
+    map-ledger.ts      this life's map: entered / searched out / locked / clues / what home holds          changelog.ts  release notes of the overlay's version card
+    (runtime/changelog.json is the card's text, read once when the daemon starts)
   public/              index.html · app.js · styles.css   (the console; zero build, served by control-server.ts)
                        overlay.html/.js/.css · standby.html/.js/.css · live.js/.css   (stream pages for OBS browser sources)
   test/                bun test (fake bridge in fake-bridge.ts, DOM-driven page tests with happy-dom)
@@ -240,12 +243,10 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
   carries the issues and the tail, `autopsy_repaired` says what was fixed.
 * **Plan steps added in 0.5.2.** `rip_clothing{itemId?}` tears a carried, not-worn cotton garment or sheet into `Base.RippedSheets`
   (bridge `POST /action/rip_clothing`); `maintain_needs{bandage}` with nothing to dress with does it by itself and then bandages, so a
-  character without bandages no longer bleeds out beside a wardrobe. `fight_nearest` waits for a zombie that is already coming (facing it,
-  at most ~1.8 s) instead of walking into its reach, shoves first when the zombie is closer than a weapon arc (< 0.8), stomps a knocked-down
-  one at once (walk to 0.45, no pause), equips a weapon only while nothing is within 2.5 tiles (and verifies `/state.equippedWeapon`), and
-  ends with `zombie_2plus` when a second standing zombie comes within 2.2 tiles so the plan's own branch (a kite) takes over.
-  `loot_nearby` stops at 85 % of the carry limit and never takes an item that would exceed the limit. A walk that ended `aborted_stuck` is
-  retried twice before the thinking layer is told (not when the pack is over the limit), and the note carries the bridge's `diagnosis`.
+  character without bandages no longer bleeds out beside a wardrobe. *(The 0.5.x `fight_nearest` — an HTTP loop of single swings, stomps and walks with
+  its hold / approach / weak-weapon rules — and the blind `walk_to` retry with its `diagnosis` notes are gone in V2: see "V2: the 60 Hz body" below; the names
+  `fight_nearest` and `flee` only survive as aliases the plan compiler maps to `combat`.)*
+  `loot_nearby` stops at 85 % of the carry limit and never takes an item that would exceed the limit.
 
 * **Native interaction layer (bridge 0.6.0).** The plan is no longer limited to the fixed actions: any item (a can, medicine, a book, a flashlight, a wet
   garment, a bottle, a watch) or world object (sink, stove, light, curtain, furniture, a car) can be looked up with `discover_interactions` and done with a plan
@@ -272,11 +273,11 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
 * **Route A (bridge 0.6.1): the life-side buttons are gone, the game's own menus are the way to live.** Where the paragraphs above name the plan
   steps `maintain_needs`, `rip_clothing`, `wear_clothing`, `equip_weapon` or `watch_tv`, read: retired.
   * **A hard cut of the plan's action surface** (`DAG_ACTION_TYPES`, `compilePlan`, the `submit_plan` schema): the physical, real-time primitives stay
-    (`move_to`, `flee`, `fight_nearest`, `door`, `climb_window`, `loot_nearby`, `store_loot`, `wait`), `maintain_needs` is now the pure first-aid step
+    (`door`, `climb_window`, `loot_nearby`, `store_loot`, `wait`; walking and fighting became the V2 orders below), `maintain_needs` is now the pure first-aid step
     `bandage` (no eating or drinking in it), and `sleep` stays (below). Eating, drinking, wearing, tearing, holding a weapon, the television — and
     everything else — are `interact` (the game's right-click entry) or `craft`. A plan that still writes one of the five retired types is refused with
     `REMOVED_ACTIONS[type]`: the way to say it now. Internal callers keep using the old bridge endpoints (`/action/wear_item`, `/action/rip_clothing`,
-    `/action/equip_weapon`): the default-mode `loot_more` puts on missing clothes, `bandage` tears cloth when it has no dressing, `fight_nearest` takes the best weapon.
+    `/action/equip_weapon`): the default-mode `loot_more` puts on missing clothes, `bandage` tears cloth when it has no dressing, `combat` takess the best weapon.
   * **Safe-state prefetch, zero extra model round trips** (`prefetch.ts`, called by `readSituation`). While the character is *safe* — no zombie within 6 tiles that
     a swing could reach (`meleeReachable`) or that is hunting it (`targetsPlayer`), no placement cursor (`/state.placementCursor`), not asleep — the picture reads, locally:
     1. the menu of one representative of every kind of carried / worn thing, grouped by `(fullType, worn, wet, sealed/open, empty)`, at most 12 groups (food, drink, medicine, wearables and wet clothes first; worn things last);
@@ -309,11 +310,9 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
     The executor reads the stove dial's report back (`/interact/ui_status`), says `没通电` as a blocked step when the stove has no electricity, keeps the dial up for `PANEL_DWELL_MS` and closes it by its own `uiToken` — the HUD is never touched.
     The television's device panel is only a dial, so after it opens the set is switched on at volume 0.15 (`/action/tv`) — `看电视` is a numbered entry like any other.
   * **Sleep stays a primitive.** The bridge can answer the vanilla sleep dialog (`confirm`), but the world menu of this client lists no sleep entry on any bed (checked on two floors), so there is no `#number` to press; `sleep{bedKey?}` keeps using `/action/sleep`.
-  * **Fight and first-aid fixes from soak-060.** (1) A worn `叶耙` (`MaxDamage 0.5`, `KnockdownMod 0`, two-handed, condition 2/4) was swung ten times after four useless shoves and the character was bitten. Now `isWeakWeapon` also catches a good head worn down to a stick
-    (`effectiveDamage = best blow × (0.3 + 0.7 × condition/max) < 0.6`); a weak weapon is never swung unless it is a small one-handed blade (`worthStabbing`: not two-handed, effective blow ≥ 0.3), after four shoves; anything else keeps shoving and after `WEAK_SHOVE_LIMIT` (8)
-    shoves that dropped nothing the step ends `blocked / weak_weapon` ("换武器、拉开或关门") instead of fighting on; and while nothing is within 2.5 tiles a better carried weapon replaces a weak one. (2) An unwritten `bleeding` exit is now `ask_l2:bandage_now` under every
+  * **Fight and first-aid fixes from soak-060.** (1) *(Retired in V2: the weak-weapon judgement — `isWeakWeapon`, `worthStabbing`, `WEAK_SHOVE_LIMIT` — belonged to the HTTP fight. The cerebellum decides shove or swing from the weapon's own reach and `shoveBelow`; the executor only puts a carried melee weapon in the hands first when none is usable or it is more than twice as good, `meleeScore` in `skills/combat.ts`.)* (2) An unwritten `bleeding` exit is now `ask_l2:bandage_now` under every
     `default_while_thinking` (it used to inherit it, so a character with a rag in the pocket bled for the ten seconds a model call takes); an explicit exit still wins.
-  * **A key of another floor is not made up.** The picture lists only the floor the character stands on, so a plan that goes up the stairs (`move_to` with `z:1`) and then opens a wardrobe up there named a box that was
+  * **A key of another floor is not made up.** The picture lists only the floor the character stands on, so a plan that went up the stairs (the 0.6 `move_to` with `z:1`; the 0.7 navigator walks one floor only) and then opened a wardrobe up there named a box that was
     "not in the picture" and was refused, over and over (found in the real run of 2026-11-30: a character spent eight minutes unable to take the jeans in its own bedroom). `knownKeys.floor` is the current floor; an engine key (`obj:x,y,z:…`,
     `door:x,y,z:…`) that names another floor is accepted and the step itself says if it is not there; a key of this floor that is not in the picture is still refused.
   * **The menu would let the character eat anything.** The bridge's own `/action/eat` never ate raw meat, rotten, tainted, burnt, frozen or poisonous food; the numbered entries come from the game's menu, so the prefetch applies the same rule (`isSafeFood`) and gives no
@@ -347,6 +346,56 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
     ended `cancelled`/`invalid` since then makes the step `blocked / action_cancelled` (never for the step's own abort); `interact`, `craft`,
     `door`, `climb_window`, `loot_nearby`, `store_loot` and `bandage` all use it, and keep their semantic read-backs (door state, crossed window,
     pack after a craft/transfer, wounds after a dressing). Against a bridge older than 0.6.2 the cursor is `undefined` and they behave as before.
+
+## V2: the 60 Hz body (bridge 0.7.0)
+
+Two clocks, one contract. The thinking layer is a 10–20 s brain; the bridge runs a **60 Hz cerebellum** (`pzagent.cerebellum`, `docs/bridge-api.md` "Bridge 0.7.0")
+that walks, finds its way and fights inside the game's own frame. The runtime no longer polls positions, swings single blows over HTTP or retries blind walks:
+it hands the cerebellum **one immutable order at a time**, keeps it alive, reads how it ended, and gives the hand back when the next step does not want it.
+
+```
+L2 (10–20 s)   submit_plan: enter_building · go_room · go_home · approach · head · combat{clear_pocket|lure_to_fence|hold_doorway|peel_retreat}   (30–60 s orders)
+   │
+dag-executor   picks the order (body orders) or runs the timed step (door · loot · interact · craft · bandage · sleep · wait)
+   │  body.ts: POST /ctl/intent {ttlMs 12000}  →  every 250 ms GET /ctl/state  →  every 4 s the same body again (lease renewal)  →  POST /ctl/release
+bridge 0.7.0   Cerebellum: BridgeInputComponent each rendered frame · edge-semantic A* · Combat stances with short-horizon prediction
+```
+
+* **The lease (`body.ts`).** `BodyLink.run(intent, signal, {calmMs?, emptyMs?, deadlineMs?})` posts the order with `ttlMs: 12000`, reads `/ctl/state` every
+  250 ms, re-posts the *same body* every 4 s (the bridge treats `same kind/stance/anchor/params` as a renewal: the running state machine is kept, only the lease is
+  extended) and returns how the order ended: `arrived` (`lastRelease` `nav_arrived`, navigator reason `entered_building` / `reached` / `blocked_short`), `failed`
+  (`nav_failed`: `no_entrance`, `unreachable`, `no_building`, `no_room`, `stalled`, …), `calm` (combat: nothing standing or fallen in the pocket for 1.5 s;
+  an empty pocket from the start ends after 0.9 s with `sawZombies:false`), `peeled`, `fuse`, `lost` (`human_takeover`, `paused`, `dead`, `lease_expired`, `replaced`,
+  `faulted`), `not_adopted` (nothing took the order within 4 s: a paused game) and `timeout`. Orders and releases leave through one chain, in the order they were asked for.
+  The timing (`ttlMs`, `renewMs`, `pollMs`, `pendingMs`, `calmMs`, `emptyMs`) is `BodyTiming`; tests shorten it.
+* **Plan action → order.** `move_to` is the low-level fallback (`navigate/goto {x,y}`, `run`, `arrivalRadius`); `enter_building{buildingDefId, allowWindow?}` →
+  `navigate/enter_building`; `go_room{room, buildingDefId?}` → `navigate/go_room {roomName, buildingDefId?}` (refused up front outdoors without a building);
+  `go_home` → `enter_building` of the safehouse building (one more try with `allowWindow` when the door answers `no_entrance`), then `goto` the marked spot;
+  `approach{target:{kind,key?,x?,y?}}` → the key resolved through `/containers`, `/nearby/doors`, `/nearby/beds` or `/nearby/fixtures` to a square, then
+  `navigate/approach {x,y}` with `standoff 1`; `head{direction,distance?,run?}` → `navigate/head {dir,dist}`. `combat{stance}`: `clear_pocket` (`maxEngaged`, `staminaFloor`),
+  `lure_to_fence` (the entry of `/fences` the plan named or the nearest one: `{x,y,side,stand: suggestedStand}`; none = a plain-words block), `hold_doorway` (the interior square of
+  `doorKey` or the nearest door with one), `peel_retreat` (`dir`, `distance`). A best carried melee weapon goes into the hands first while nothing is within 2.5 tiles.
+  `fight_nearest` / `flee` are accepted by the compiler only as aliases (`combat clear_pocket` / `combat peel_retreat`, with a note to the model). The navigator is single-floor: a `z` of another floor is a block.
+* **Fuses are events.** The cerebellum's own fuse (`combat.fused`, `fuseReason`) ends the step *at once* with the plan's event: `stamina` → `low_endurance`, a new wound →
+  `bleeding`, `too_many:n` → `zombie_2plus`, `retreat_blocked` → `blocked`; the body is already disengaging (the hand is left to the next order). A combat step is not cut by
+  `zombie_1` / `zombie_2plus` / `spotted` / `zombie_unaware` (the stance copes with up to `maxEngaged` itself); `peel_retreat` and `go_home` are the answer to zombies and are not cut by them either
+  (unless the plan routed the event to a later step on purpose).
+* **When the hand goes back.** The cerebellum force-stops any timed action the game is running as soon as it holds a move input, so `/ctl/release` is sent: before every step that
+  works through the game's own queue (door, loot, store, bandage, sleep, interact, craft, wait), when a plan is stopped or finishes, when a replacing plan starts with such a step,
+  when a combat step ended calm or at its deadline, and at the end of a thinking-gap order that was not replaced. Two body steps in a row never release between them (the second order replaces the first in place), and an order the bridge ended itself needs no release (`BodyLink.held`).
+* **The thinking gap and the idle seconds (default-mode action) use the same body.** `shove_or_fight` is `clear_pocket` until the new plan arrives or the pocket is empty (a fuse turns it into a retreat);
+  `kite_away` / `kite_sprint` are `peel_retreat` (12 / 25 tiles), repeated while something still hunts the character; `bandage_now` with a zombie in reach is a `peel_retreat` first; DMN `cautious_drift` heads along the
+  safest open sector of `/sectors` (the most clear distance, no zombies in the wedge) in 4–6 tiles, and the watch walk is `head` on a heading that turns 135° a round with a `goto` back to where the idle began.
+* **The picture (`situation.ts`, `terrain.ts`).** `/topology`, `/sectors` and `/fences` are read next to the older lists (an older bridge's 404 drops those lines and falls back to the plain building line):
+  `位置拓扑` (building and room, the rooms reachable through open edges and unlocked doors with their zombies, the exits with their real state), `八方向通畅` (open directions best first, zombies, what is shut right beside the character),
+  `战术地形` (fences / climbable windows with coordinates, the side the zombies are on and the side to stand on), `周边建筑` (id, bearing, how many unlocked doors can *really* be reached, windows, zombies in and around, and the ledger's mark
+  `已搜空` / `全锁` / `自家安全屋`), `地图账本` (counts, clues, the safehouse's supplies). `knownKeys` gains `beds`, `buildings` and `fences`, so `submit_plan` refuses an `enter_building` of an unknown id, a `lure_to_fence` with no fence around, and a made-up door or bed.
+* **The map ledger (`map-ledger.ts`, `data/map-ledger.json`).** Per generation (a new life starts empty; the file carries the generation it belongs to): buildings entered (`visits`, one per spell), looted (`lootRuns`), what their boxes still hold (`remaining`),
+  `searchedOut` (looted at least once and every box seen empty, or three empty boxes seen) and `allLocked` (an `enter_building` that answered `no_entrance`; a later visit lifts it); high-value clues seen in passing (a car, a garage / tool shed, water, a pharmacy or armoury that is
+  not emptied; same kind within four tiles is one entry, at most 40); the safehouse's food / drink / medical / weapon counts, replaced each time the character counts them at home. A look that changes nothing writes nothing.
+* **The version card (`changelog.ts`, `public/overlay.*`).** `runtime/changelog.json` (newest release first; plain Chinese, no engine words) is read once when the daemon starts; `broadcast.changelog = {version, date, items, prev?, startedAt}`.
+  `/overlay` shows `.cl-card` in the danmaku card's slot (right above the AI card, 760 px, right-aligned): up for the first 25 s after the daemon started and for 20 s of every 15 minutes, never while a danmaku reply is showing;
+  `?preview=1&changelog=1` holds it for a screenshot.
 
 ## Control surface (`0.0.0.0:18899`, `Authorization: Bearer <PZ_CONTROL_TOKEN>`)
 

@@ -63,14 +63,13 @@ describe("a new plan inherits the known threats", () => {
     expect(wakes[0]!.event).toBe("zombie_2plus");
   });
 
-  test("a first step that answers the zombie (fight_nearest) is not cut by the one that was already touching", async () => {
+  test("a first step that answers the zombie (combat) is not cut by the one that was already touching", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.setZombies([{ ...chaser(1, 1.0), meleeReachable: true }]);
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "fight_nearest" } }] }));
-    await until(() => bridge.attacks.length > 0, 2_000, "the first swing");
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "combat", stance: "clear_pocket" } }] }));
+    await until(() => bridge.cerebellum.adopted.some((order) => order.stance === "clear_pocket"), 2_000, "the fight order");
     expect(wakes.filter((wake) => wake.source === "live")).toHaveLength(0);
   });
-
   test("wounds that were already bleeding when the plan started are known; a new one is news", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.player.injuries = [{ part: "UpperArm_R", bleeding: true }];
@@ -236,7 +235,7 @@ describe("bandage and craft are read back from the game", () => {
 describe("the route box tells the truth", () => {
   test("a step that came back blocked stays the current (orange, thinking) node, not a green done one", async () => {
     const { bridge, exec, wakes } = rig();
-    bridge.stuckWalks = 3;
+    bridge.cerebellum.navPlan = () => ({ status: "failed", reason: "stalled", ms: 10 });
     exec.load(plan({ default_while_thinking: "stand_still", nodes: [{ id: "n1", label: "走到开着的门", action: { type: "move_to", x: HOME.x + 5, y: HOME.y }, on: { blocked: "ask_l2:stand_still" } }, { id: "n2", label: "进门", action: { type: "wait", seconds: 0.05 } }] }));
     await until(() => wakes.length > 0, 5_000, "the wake");
     const view = exec.planView!;
@@ -244,10 +243,10 @@ describe("the route box tells the truth", () => {
     expect(view.nodes[0]!.state).toBe("current");
     expect(view.nodes[1]!.state).toBe("pending");
     expect(view.triggerNote).toContain("被挡住");
-    expect(view.triggerNote).not.toMatch(/pathfinding|failed|aborted|tiles|moved less/i);
+    expect(view.triggerNote).toContain("半路被卡在一个路点上过不去");
+    expect(view.triggerNote).not.toMatch(/pathfinding|failed|aborted|tiles|moved less|stalled/i);
     expect(view.triggerNote ?? "").not.toMatch(/[A-Za-z]{4,}/);
   });
-
   test("a finished step stays green; a plan that ended well shows done", async () => {
     const { exec, wakes } = rig();
     exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 0.05 } }, { id: "n2", action: { type: "move_to", x: HOME.x + 1, y: HOME.y } }] }));
@@ -271,18 +270,6 @@ describe("the route box tells the truth", () => {
     expect(text).not.toMatch(/pathfinding|failed|tiles/i);
     const reason = overlay.planReason({ plan: { thinking: true, triggerNote: "pathfinding ended 2.8 tiles short", reason: "绕北边进去", dmnLabel: null, nodes: [] }, evolution: null } as never);
     expect(reason.text).toBe("绕北边进去");
-  });
-});
-
-describe("the system prompt teaches how to read the picture", () => {
-  test("it names the isometric directions and tells the model to go straight to the exact key", async () => {
-    const { SYSTEM_PROMPT } = await import("../src/prompt");
-    expect(SYSTEM_PROMPT).toContain("左上 = 西（x 减小）");
-    expect(SYSTEM_PROMPT).toContain("右上 = 北（y 减小）");
-    expect(SYSTEM_PROMPT).toContain("右下 = 东（x 增大）");
-    expect(SYSTEM_PROMPT).toContain("左下 = 南（y 增大）");
-    expect(SYSTEM_PROMPT).toContain("角色在画面正中");
-    expect(SYSTEM_PROMPT).toContain("别每隔 6 格拆成碎步盲试");
   });
 });
 

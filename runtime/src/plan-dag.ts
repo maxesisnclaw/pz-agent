@@ -122,13 +122,42 @@ export interface InteractionRef {
 export type InteractionMap = ReadonlyMap<string, InteractionRef>;
 
 export type DoorOperation = "open" | "close" | "lock" | "unlock" | "curtain_close" | "curtain_open";
-/** What the step asks the body to do. Every one of these is a single player-level action, nothing scripted. */
+
+export type Direction8 = "N" | "NE" | "E" | "SE" | "S" | "SW" | "W" | "NW";
+export const DIRECTIONS: readonly Direction8[] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+export type CombatStanceName = "clear_pocket" | "lure_to_fence" | "hold_doorway" | "peel_retreat";
+export const COMBAT_STANCES: readonly CombatStanceName[] = ["clear_pocket", "lure_to_fence", "hold_doorway", "peel_retreat"];
+export const COMBAT_LABELS: Record<CombatStanceName, string> = {
+  clear_pocket: "迎战僵尸",
+  lure_to_fence: "借护栏打僵尸",
+  hold_doorway: "守住门口",
+  peel_retreat: "撤离脱战",
+};
+export type ApproachKind = "container" | "door" | "fixture" | "bed" | "point";
+export const APPROACH_KINDS: readonly ApproachKind[] = ["container", "door", "fixture", "bed", "point"];
+export interface ApproachTarget {
+  kind: ApproachKind;
+  key?: string;
+  x?: number;
+  y?: number;
+  z?: number;
+}
+
+/**
+ * What the step asks the body to do. A step is either one player-level timed action (door, loot, interact, craft, …) or an order
+ * to the 60 Hz cerebellum of the bridge (bridge 0.7.0): the semantic navigation verbs and the four combat stances. The body keeps
+ * walking and fighting on its own while the order's lease is renewed; the plan only says what, never how.
+ */
 export type DagAction =
   | { type: "move_to"; x: number; y: number; z?: number; run?: boolean; sneak?: boolean; arrivalRadius?: number }
-  | { type: "flee"; distance?: number; run?: boolean }
+  | { type: "enter_building"; buildingDefId: string; allowWindow?: boolean }
+  | { type: "go_room"; room: string; buildingDefId?: string }
+  | { type: "go_home" }
+  | { type: "approach"; target: ApproachTarget }
+  | { type: "head"; direction: Direction8; distance?: number; run?: boolean }
+  | { type: "combat"; stance: CombatStanceName; fence?: { x: number; y: number }; doorKey?: string; direction?: Direction8; maxZombies?: number; staminaFloor?: number; distance?: number }
   | { type: "door"; key: string; op: DoorOperation; preferSide?: "inside" | "any" }
   | { type: "climb_window"; key: string; into?: "inside" | "outside" }
-  | { type: "fight_nearest"; maxSwings?: number; targetId?: number }
   | { type: "loot_nearby"; containerKey?: string; take?: number[]; maxItems?: number }
   | { type: "store_loot"; containerKey?: string }
   /** First aid only: stop the bleeding with what the character has (eating, drinking, clothes and weapons go through `interact`). */
@@ -157,12 +186,20 @@ export type DagAction =
 
 export type DagActionType = DagAction["type"];
 
+/** Actions that are an order to the 60 Hz cerebellum (the executor holds a renewed lease for them and gives the hand back when they end). */
+export const BODY_ACTION_TYPES: readonly DagActionType[] = ["move_to", "enter_building", "go_room", "go_home", "approach", "head", "combat"];
+export const isBodyAction = (action: DagAction): boolean => (BODY_ACTION_TYPES as readonly string[]).includes(action.type);
+
 export const DAG_ACTION_TYPES: readonly DagActionType[] = [
+  "enter_building",
+  "go_room",
+  "go_home",
+  "approach",
+  "head",
   "move_to",
-  "flee",
+  "combat",
   "door",
   "climb_window",
-  "fight_nearest",
   "loot_nearby",
   "store_loot",
   "bandage",
@@ -213,6 +250,12 @@ export interface KnownKeys {
   windows?: readonly string[];
   containers?: readonly string[];
   items?: readonly (string | number)[];
+  /** Beds seen around (`bed:` / `obj:` keys). */
+  beds?: readonly string[];
+  /** `BuildingDef` ids of the buildings the picture names (nearby ones and the ledger's), for `enter_building`. */
+  buildings?: readonly string[];
+  /** Low fences and climbable windows within 16 tiles that `lure_to_fence` can use; undefined = the bridge could not say. */
+  fences?: ReadonlyArray<{ x: number; y: number }>;
   /** Every short `#number` the [现场] shows this turn. */
   interactionRefs?: readonly string[];
   /** The floor the character stands on: the picture lists only this floor, so a key of another floor is not in it and is not a made-up key either. */
@@ -329,6 +372,29 @@ const trimLabel = (value: unknown): string | null => {
 const DEV_WORDS = /(?:^|[^A-Za-z])(?:IS|on)[A-Z][A-Za-z]+|[a-z][A-Z][a-z]|\w\.\w|_\w/;
 export const hasDevWords = (text: string): boolean => DEV_WORDS.test(text);
 
+export const DIRECTION_WORDS: Record<Direction8, string> = { N: "北", NE: "东北", E: "东", SE: "东南", S: "南", SW: "西南", W: "西", NW: "西北" };
+
+const DIRECTION_ALIASES: Record<string, Direction8> = {
+  north: "N", northeast: "NE", east: "E", southeast: "SE", south: "S", southwest: "SW", west: "W", northwest: "NW",
+  北: "N", 东北: "NE", 东: "E", 东南: "SE", 南: "S", 西南: "SW", 西: "W", 西北: "NW",
+};
+
+/** A compass direction in whatever way a model writes it (`NE`, `ne`, `north_east`, `东北`); null when it is not one. */
+export function normalizeDirection(value: unknown): Direction8 | null {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  const upper = text.toUpperCase();
+  if ((DIRECTIONS as readonly string[]).includes(upper)) return upper as Direction8;
+  return DIRECTION_ALIASES[text.toLowerCase().replace(/[\s_-]+/g, "")] ?? null;
+}
+
+const STANCE_ALIASES: Record<string, CombatStanceName> = {
+  clear: "clear_pocket", pocket: "clear_pocket", fight: "clear_pocket", attack: "clear_pocket", melee: "clear_pocket",
+  lure: "lure_to_fence", fence: "lure_to_fence", lure_fence: "lure_to_fence",
+  hold: "hold_doorway", doorway: "hold_doorway", hold_door: "hold_doorway", door: "hold_doorway",
+  peel: "peel_retreat", retreat: "peel_retreat", kite: "peel_retreat", flee: "peel_retreat", disengage: "peel_retreat", run_away: "peel_retreat",
+};
+
 /** How a step reads in the viewer's words, used when the author left the label out. */
 export function actionLabel(action: DagAction): string {
   if (action.type === "interact" && action.label && hasDevWords(action.label)) return "动手操作一下";
@@ -336,16 +402,26 @@ export function actionLabel(action: DagAction): string {
   switch (action.type) {
     case "move_to":
       return "走到指定位置";
-    case "flee":
-      return action.run === false ? "背向撤离" : "跑开";
+    case "enter_building":
+      return action.allowWindow ? "进屋（门锁了就翻窗）" : "走进那栋屋子";
+    case "go_room":
+      return "走到屋里的房间";
+    case "go_home":
+      return "回安全屋";
+    case "approach": {
+      const names: Record<ApproachKind, string> = { container: "走到箱子旁", door: "走到门窗旁", fixture: "走到设施旁", bed: "走到床边", point: "走到指定位置" };
+      return names[action.target.kind];
+    }
+    case "head":
+      return `向${DIRECTION_WORDS[action.direction]}走`;
+    case "combat":
+      return COMBAT_LABELS[action.stance];
     case "door": {
       const names: Record<DoorOperation, string> = { open: "开门", close: "关门", lock: "锁门", unlock: "开锁", curtain_close: "拉窗帘", curtain_open: "拉开窗帘" };
       return names[action.op];
     }
     case "climb_window":
       return "翻窗";
-    case "fight_nearest":
-      return "迎战僵尸";
     case "loot_nearby":
       return "翻找物资";
     case "store_loot":
@@ -382,7 +458,7 @@ interface ActionParse {
 export const REMOVED_ACTIONS: Readonly<Record<string, string>> = {
   wear_clothing: "穿衣服、戴帽子、背包已经改走 interact：在 [现场] 里找那件东西后面的“#编号 穿上”，写 {\"type\":\"interact\",\"ref\":\"#编号\"}",
   rip_clothing: "撕布条已经改走 interact（或 craft）：[现场] 里衣物后面的“#编号 撕成碎布条”，写 {\"type\":\"interact\",\"ref\":\"#编号\"}；也可以 craft 撕布条配方",
-  equip_weapon: "拿武器已经改走 interact：[现场] 里那件武器后面的“#编号 装备/双手持握”，写 {\"type\":\"interact\",\"ref\":\"#编号\"}（fight_nearest 开打时会自己拿身上最好的近战）",
+  equip_weapon: "拿武器已经改走 interact：[现场] 里那件武器后面的“#编号 装备/双手持握”，写 {\"type\":\"interact\",\"ref\":\"#编号\"}（combat 开打前会自己拿身上最好的近战）",
   watch_tv: "看电视已经改走 interact：[现场] 电视后面的“#编号 打开/看节目”，写 {\"type\":\"interact\",\"ref\":\"#编号\"}",
   maintain_needs: "吃喝已经改走 interact：[现场] 里食物、水瓶、水槽后面的“#编号 吃/喝水/灌满水瓶”；只剩止血用 {\"type\":\"bandage\"}",
 };
@@ -435,10 +511,18 @@ export function parseAction(raw: unknown, step: number, context: CompileContext 
   // tolerate a flat node ({"type":"move_to","x":..}) and a nested {"action":{"type":"..."}}
   const body = isObject(raw.action) ? raw.action : raw;
   const typeText = [body.type, body.kind, body.action].find((value) => typeof value === "string") as string | undefined;
-  const type = typeText ? snakeCase(typeText) : "";
+  let type = typeText ? snakeCase(typeText) : "";
   if (!type) return { action: null, issues: [`${at}的 action 缺少 type；可用：${DAG_ACTION_TYPES.join("、")}`], notes };
   const removed = REMOVED_ACTIONS[type];
   if (removed) return { action: null, issues: [`${at}的动作“${typeText}”已经撤掉：${removed}`], notes };
+  // The old single-blow fight and the blind run are gone: a model's habit of writing them lands on the cerebellum's stances.
+  let aliasStance: CombatStanceName | null = null;
+  const typeAlias: Record<string, CombatStanceName> = { fight_nearest: "clear_pocket", fight: "clear_pocket", attack: "clear_pocket", flee: "peel_retreat", run_away: "peel_retreat", retreat: "peel_retreat", kite: "peel_retreat" };
+  if (typeAlias[type]) {
+    aliasStance = typeAlias[type]!;
+    notes.push(`${at}的“${typeText}”按 combat ${aliasStance} 处理（身体由 60Hz 小脑接手）`);
+    type = "combat";
+  }
   if (!(DAG_ACTION_TYPES as readonly string[]).includes(type)) {
     return { action: null, issues: [`${at}的动作“${typeText}”不认识；可用：${DAG_ACTION_TYPES.join("、")}`], notes };
   }
@@ -453,7 +537,7 @@ export function parseAction(raw: unknown, step: number, context: CompileContext 
     case "move_to": {
       const x = num("x");
       const y = num("y");
-      if (x === null || y === null) return { action: null, issues: [`${at}的 move_to 需要 x 和 y（格子坐标，数字）`], notes };
+      if (x === null || y === null) return { action: null, issues: [`${at}的 move_to 需要 x 和 y（格子坐标，数字）；去建筑、房间、容器、门窗优先用 enter_building / go_room / approach`], notes };
       const action: DagAction = { type: "move_to", x, y };
       const z = num("z");
       if (z !== null) action.z = z;
@@ -468,15 +552,98 @@ export function parseAction(raw: unknown, step: number, context: CompileContext 
       }
       return { action, issues, notes };
     }
-    case "flee": {
-      const action: DagAction = { type: "flee" };
-      const distance = num("distance");
+    case "enter_building": {
+      const raw = body.buildingDefId ?? body.building_def_id ?? body.buildingId ?? body.building;
+      const id = typeof raw === "number" && Number.isFinite(raw) ? String(Math.round(raw)) : typeof raw === "string" ? raw.trim() : "";
+      if (!/^\d{1,20}$/.test(id)) return { action: null, issues: [`${at}的 enter_building 需要 buildingDefId（[现场] 周边建筑里“编号 xxx”的那串数字）`], notes };
+      const action: DagAction = { type: "enter_building", buildingDefId: id };
+      const allowWindow = bool("allowWindow");
+      if (allowWindow !== null) action.allowWindow = allowWindow;
+      return { action, issues, notes };
+    }
+    case "go_room": {
+      const room = str("room") ?? str("roomName") ?? str("room_name");
+      if (!room) return { action: null, issues: [`${at}的 go_room 需要 room（房间名，例如 kitchen、bedroom、livingroom，[现场] 的“本栋”里有）`], notes };
+      const action: DagAction = { type: "go_room", room };
+      const rawBuilding = body.buildingDefId ?? body.building_def_id;
+      const building = typeof rawBuilding === "number" ? String(Math.round(rawBuilding)) : typeof rawBuilding === "string" ? rawBuilding.trim() : "";
+      if (building) {
+        if (!/^\d{1,20}$/.test(building)) return { action: null, issues: [`${at}的 go_room.buildingDefId 要写 [现场] 里的那串数字`], notes };
+        action.buildingDefId = building;
+      }
+      return { action, issues, notes };
+    }
+    case "go_home":
+      return { action: { type: "go_home" }, issues, notes };
+    case "approach": {
+      const rawTarget = isObject(body.target) ? body.target : body;
+      const kindText = typeof rawTarget.kind === "string" ? snakeCase(rawTarget.kind) : typeof rawTarget.targetKind === "string" ? snakeCase(rawTarget.targetKind) : "";
+      const kind = kindText === "window" ? "door" : kindText === "box" || kindText === "chest" ? "container" : kindText;
+      if (!(APPROACH_KINDS as readonly string[]).includes(kind)) return { action: null, issues: [`${at}的 approach.target.kind 只能是 ${APPROACH_KINDS.join("、")}；收到“${kindText || "空"}”`], notes };
+      const target: ApproachTarget = { kind: kind as ApproachKind };
+      const key = typeof rawTarget.key === "string" && rawTarget.key.trim() !== "" ? rawTarget.key.trim() : null;
+      if (key) target.key = key;
+      const x = toNumber(rawTarget.x);
+      const y = toNumber(rawTarget.y);
+      if (x !== null) target.x = x;
+      if (y !== null) target.y = y;
+      const z = toNumber(rawTarget.z);
+      if (z !== null) target.z = Math.round(z);
+      if (target.kind === "point" && (target.x === undefined || target.y === undefined)) return { action: null, issues: [`${at}的 approach 走到 point 要写 x 和 y`], notes };
+      if (target.kind !== "point" && !target.key && (target.x === undefined || target.y === undefined)) {
+        return { action: null, issues: [`${at}的 approach 走到 ${target.kind} 要写 key（[现场] 里列出的 key）；设施没有 key 就写它的 x、y`], notes };
+      }
+      return { action: { type: "approach", target }, issues, notes };
+    }
+    case "head": {
+      const direction = normalizeDirection(body.direction ?? body.dir ?? body.heading);
+      if (!direction) return { action: null, issues: [`${at}的 head 需要 direction：${DIRECTIONS.join("、")}（正北是 N，北边就是地图上方）`], notes };
+      const action: DagAction = { type: "head", direction };
+      const distance = num("distance") ?? num("dist");
       if (distance !== null) {
-        if (distance < 1 || distance > 40) return { action: null, issues: [`${at}的 flee.distance 要在 1 到 40 米之间`], notes };
+        if (distance < 1 || distance > 60) return { action: null, issues: [`${at}的 head.distance 要在 1 到 60 米之间`], notes };
         action.distance = distance;
       }
       const run = bool("run");
       if (run !== null) action.run = run;
+      return { action, issues, notes };
+    }
+    case "combat": {
+      const stanceText = str("stance") ?? str("posture") ?? aliasStance ?? "clear_pocket";
+      const stanceKey = snakeCase(stanceText);
+      const stance = COMBAT_STANCES.find((candidate) => candidate === stanceKey) ?? STANCE_ALIASES[stanceKey] ?? null;
+      if (!stance) return { action: null, issues: [`${at}的 combat.stance“${stanceText}”不认识；可用：${COMBAT_STANCES.join("、")}`], notes };
+      if (stance !== stanceText && !aliasStance) notes.push(`${at}的战术姿态“${stanceText}”按 ${stance} 处理`);
+      const action: Extract<DagAction, { type: "combat" }> = { type: "combat", stance };
+      if (body.fence !== undefined && body.fence !== null) {
+        const fence = isObject(body.fence) ? body.fence : null;
+        const fx = fence ? toNumber(fence.x) : null;
+        const fy = fence ? toNumber(fence.y) : null;
+        if (fx === null || fy === null) return { action: null, issues: [`${at}的 combat.fence 要写成 {"x":..,"y":..}，照抄 [现场] 里“战术地形”那一行的坐标`], notes };
+        action.fence = { x: Math.floor(fx), y: Math.floor(fy) };
+      }
+      const doorKey = str("doorKey") ?? str("door_key");
+      if (doorKey) action.doorKey = doorKey;
+      if (body.direction !== undefined && body.direction !== null) {
+        const direction = normalizeDirection(body.direction);
+        if (!direction) return { action: null, issues: [`${at}的 combat.direction 只能是 ${DIRECTIONS.join("、")}`], notes };
+        action.direction = direction;
+      }
+      const maxZombies = num("maxZombies") ?? num("max_zombies");
+      if (maxZombies !== null) {
+        if (maxZombies < 1 || maxZombies > 8) return { action: null, issues: [`${at}的 combat.maxZombies 要在 1 到 8 之间`], notes };
+        action.maxZombies = Math.round(maxZombies);
+      }
+      const staminaFloor = num("staminaFloor") ?? num("stamina_floor");
+      if (staminaFloor !== null) {
+        if (staminaFloor < 0 || staminaFloor > 0.9) return { action: null, issues: [`${at}的 combat.staminaFloor 要在 0 到 0.9 之间（耐力比例）`], notes };
+        action.staminaFloor = staminaFloor;
+      }
+      const distance = num("distance");
+      if (distance !== null) {
+        if (distance < 1 || distance > 40) return { action: null, issues: [`${at}的 combat.distance 要在 1 到 40 米之间（撤离的距离）`], notes };
+        action.distance = distance;
+      }
       return { action, issues, notes };
     }
     case "door": {
@@ -502,17 +669,6 @@ export function parseAction(raw: unknown, step: number, context: CompileContext 
       const into = (str("into") ?? "").toLowerCase();
       if (into !== "" && into !== "inside" && into !== "outside") return { action: null, issues: [`${at}的 climb_window.into 只能是 inside（翻进屋）或 outside（翻出屋）`], notes };
       return { action: { type: "climb_window", key, ...(into === "" ? {} : { into }) }, issues, notes };
-    }
-    case "fight_nearest": {
-      const action: DagAction = { type: "fight_nearest" };
-      const maxSwings = num("maxSwings");
-      if (maxSwings !== null) {
-        if (maxSwings < 1 || maxSwings > 20) return { action: null, issues: [`${at}的 maxSwings 要在 1 到 20 之间`], notes };
-        action.maxSwings = Math.round(maxSwings);
-      }
-      const targetId = num("targetId");
-      if (targetId !== null) action.targetId = Math.round(targetId);
-      return { action, issues, notes };
     }
     case "loot_nearby": {
       const action: DagAction = { type: "loot_nearby" };
@@ -681,7 +837,7 @@ export function keyFloor(key: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-function keyIssue(kind: "门/窗" | "容器" | "物品", value: string, available: readonly (string | number)[], floor?: number): string | null {
+function keyIssue(kind: "门/窗" | "容器" | "物品" | "床", value: string, available: readonly (string | number)[], floor?: number): string | null {
   if (available.length === 0) return null;
   // the picture lists the floor the character stands on: a box or a door of the floor above or below cannot be in it, and a plan that goes up the stairs and then opens it is fine (the step itself says if it is not there)
   const keyOn = keyFloor(value);
@@ -850,6 +1006,31 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
     if (itemId !== undefined && known.items && known.items.length > 0) {
       const problem = keyIssue("物品", String(itemId), known.items);
       if (problem) issues.push(`第 ${step} 步：${problem}`);
+    }
+    if (action.type === "approach" && action.target.key && KEY_PATTERN.test(action.target.key)) {
+      const pool: Record<ApproachKind, readonly string[] | undefined> = {
+        container: known.containers,
+        door: [...(known.doors ?? []), ...(known.windows ?? [])],
+        bed: known.beds,
+        fixture: undefined,
+        point: undefined,
+      };
+      const available = pool[action.target.kind];
+      const problem = available ? keyIssue(action.target.kind === "container" ? "容器" : action.target.kind === "door" ? "门/窗" : "床", action.target.key, available, known.floor) : null;
+      if (problem) issues.push(`第 ${step} 步：${problem}`);
+    }
+    if (action.type === "enter_building" && known.buildings && known.buildings.length > 0 && !known.buildings.includes(action.buildingDefId)) {
+      issues.push(`第 ${step} 步：建筑 ${action.buildingDefId} 不在 [现场] 的周边建筑里；能进的编号：${known.buildings.slice(0, 8).join("、")}${known.buildings.length > 8 ? " 等" : ""}`);
+    }
+    if (action.type === "combat" && action.doorKey && KEY_PATTERN.test(action.doorKey)) {
+      const problem = keyIssue("门/窗", action.doorKey, openings, known.floor);
+      if (problem) issues.push(`第 ${step} 步：${problem}`);
+    }
+    if (action.type === "combat" && action.stance === "lure_to_fence" && known.fences) {
+      if (known.fences.length === 0) issues.push(`第 ${step} 步：现场 16 格内没有能借的矮护栏或可翻窗，lure_to_fence 用不了；空地直接 clear_pocket，尸群大就 peel_retreat`);
+      else if (action.fence && !known.fences.some((fence) => Math.abs(fence.x - action.fence!.x) <= 1 && Math.abs(fence.y - action.fence!.y) <= 1)) {
+        issues.push(`第 ${step} 步：(${action.fence.x},${action.fence.y}) 不是 [现场] 里列出的护栏；可用：${known.fences.slice(0, 5).map((fence) => `(${fence.x},${fence.y})`).join("、")}`);
+      }
     }
   }
   if (issues.length > 0) {

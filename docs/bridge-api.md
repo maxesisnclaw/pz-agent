@@ -814,16 +814,16 @@ POST /ctl/intent
 ```
 
 An order is immutable and holds the hand only while its lease lives: re-POST the same body (same kind/stance/anchor/params) to
-renew it (the running state machine is kept); a different body replaces the order. Defaults: `ttlMs` 400 for combat, 20000 for
-navigate. `POST /ctl/release {"reason":"..."}` drops the hand at once. `POST /ctl/install` / `/ctl/uninstall` swap the component
+renew it (the running state machine is kept); a different body replaces the order. Defaults (`Intent.java`): `ttlMs` 400 for combat,
+8000 for navigate, clamped to 100‒600000; the runtime always sends 12000 and renews every 4 s. `POST /ctl/release {"reason":"..."}` drops the hand at once. `POST /ctl/install` / `/ctl/uninstall` swap the component
 explicitly (an intent installs it on demand); a faulted component stays out until the game restarts.
 
 | stance | anchor | params (all optional) |
 |---|---|---|
-| `clear_pocket` | – | `engageRange` 9, `maxEngaged` 3, `staminaFloor` 0.15, `useWeapon` true, `predict` true, `boneOffset` 0.2, `swingMargin` 0.08, `windupWeapon` 0.22, `windupShove` 0.14, `lockWeapon` 0.45, `lockShove` 0.40, `biteRadius` 0.95, `leadMax` 0.25, `dangerGap` 1.15, `finishSafe` 3.5 |
-| `lure_to_fence` | `{x,y,side:"N"\|"W",stand:"S1"\|"S2"\|"auto"}` – an entry of `/fences` | `standDist` 0.85, `flank` 0 + the pocket params |
+| `clear_pocket` | – | `engageRange` 9, `maxEngaged` 3, `staminaFloor` 0.15, `useWeapon` true, `predict` true, `boneOffset` 0.2, `swingMargin` 0.08, `windupWeapon` 0.22, `windupShove` 0.14, `lockWeapon` 0.62, `lockShove` 0.52, `biteRadius` 0.95, `leadMax` 0.25, `shoveBelow` 0.95, `dangerGap` 1.15, `finishSafe` 3.5 (all read in `Combat.configure`) |
+| `lure_to_fence` | `{x,y,side:"N"\|"W",stand:"S1"\|"S2"\|"auto"}` – an entry of `/fences` (`side` default `N`, `stand` default `auto` = the side the character is on) | `standDist` 0.85, `flank` 0 + the pocket params |
 | `hold_doorway` | `{x,y}` the doorway square | the pocket params; `leash` 1.6 = how far from the frame square it may give ground |
-| `peel_retreat` | – | `dir` (compass or degrees, else away from the horde), `distance` 25 |
+| `peel_retreat` | – (`dir` may be given in the anchor instead) | `dir` (compass or degrees, else away from the horde), `distance` 25 |
 | `enter_building` | `{buildingDefId}` or `{x,y}` inside it | `run`, `allowWindow`, `allowHop`, `clearance`, `timeoutMs`, `arrivalRadius` |
 | `go_room` | `{roomDefId}` or `{roomName,[buildingDefId]}` | same |
 | `approach` | `{x,y}` of the object / container / door | `standoff` 1.0 + same |
@@ -838,16 +838,24 @@ Combat stances (all frames on the main thread, no allocation in the hot path):
   standing is about to arrive. Retreats along a 24-candidate arc scored by 5-tile look-ahead (walls, doors, fences, zombie sectors)
   when the hands are busy and a zombie is inside `dangerGap`.
 * **short-horizon prediction** (0.2-0.5 s, linear extrapolation of each zombie's smoothed velocity, +20 % inside 3 tiles for the lunge):
-  the swing/stomp is vetoed when a second standing zombie is predicted inside `biteRadius` during the foot-lock (`lockWeapon` 0.45 s; a
+  the swing/stomp is vetoed when a second standing zombie is predicted inside `biteRadius` during the foot-lock (`lockWeapon` 0.62 s; a
   measured swing keeps `attackStarted` for 0.60-0.85 s, p50 0.72 s) and the retreat arc has room (quality >= 0.35, not blocked);
-  a retreat that does not move the character for 0.33 s sets `pinned` (event `pinned`): the veto is off for 1 s and the hands do the work
+  a retreat that does not move the character (< 0.12 tiles) for 0.33 s sets `pinned` (event `pinned`, counter `pinnedEvents`): the veto is off for 1 s and the hands do the work
   (a veto without an exit used to freeze the character between three zombies);
+  **lineUp** (`clear_pocket` only, not while pinned): when the standing zombies within 4.5 tiles come from directions more than 75 degrees apart and the target is
+  inside 3.4 tiles, the character backs off along the open side so they string out into a line (counter `lineUpFrames`);
   the swing is released `closing x windup` early (<= `leadMax`); a vaulting fence zombie is pre-announced; retreat candidates look
   5 tiles ahead.
 * **lure_to_fence** – stands `standDist` from the fence line, aims at the vaulter and shoves it the moment `ClimbFenceStarted` /
   `ClimbWindowStarted` is set (any hit pins it: `climbFenceWindowHit`), then harvests it on the ground.
-* **fuses** (emitted as events and the stance turns into a running disengage): `stamina`, `bleeding` (a new bleeding/bitten part),
-  `too_many:<n>` standing zombies within 5 tiles, `retreat_blocked`.
+* **fuses** (emitted as `fuse` events, `combat.fused` / `combat.fuseReason` in `/ctl/state`, and the stance turns into a running disengage that releases
+  with `fuse_cleared` after 2 s without a standing zombie within 8 tiles): `stamina` (endurance below `staminaFloor`), `bleeding` (a new bleeding/bitten part), `too_many:<n>`
+  (more than `maxEngaged` standing zombies within 5 tiles), `retreat_blocked` (no retreat arc for 0.5 s with a zombie inside 1.5 tiles). `peel_retreat` ends itself with
+  `peeled` (25 tiles or 1.5 s calm after 3 tiles).
+* **release reasons** (`lastRelease.reason` in `/ctl/state`, the way a runtime tells how an order ended — an order that finished by itself has `intent: null`):
+  `nav_arrived` (navigator `reason` `entered_building` / `reached` / `blocked_short`), `nav_failed` (navigator `reason` `no_entrance`, `unreachable`, `no_building`, `no_room`,
+  `no_target`, `goal_not_standable`, `player_unloaded`, `timeout`, `aborted_zombie`, `stalled`, `stuck`), `peeled`, `fuse_cleared`, `lease_expired`, `human_takeover`,
+  `paused`, `dead`, `release_requested`, `uninstall`.
 
 Planning: the A* runs in slices of 0.8 ms per frame (status `planning` -> `moving`), so a failed search over 4000 nodes (~11 ms in
 one piece) no longer shows up as a long frame. Stalls are caught two ways: 2.5 s without 0.15 tiles of progress, and 6 s without reaching the

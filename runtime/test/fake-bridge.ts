@@ -2,8 +2,6 @@ import { BridgeError } from "../src/bridge-client";
 import type {
   ActionEnd,
   ActiveMove,
-  AttackReply,
-  AttackRequest,
   BedEntry,
   BedsReply,
   BridgeApi,
@@ -51,7 +49,15 @@ import type {
   WalkRequest,
   WorldContainer,
   ZombieSighting,
+  CtlIntentReply,
+  CtlIntentRequest,
+  CtlState,
+  DebugPerfReply,
+  FencesReply,
+  SectorsReply,
+  TopologyReply,
 } from "../src/bridge-types";
+import { FakeCerebellum } from "./fake-cerebellum";
 
 export function item(id: number, fullType: string, name: string, category: string, weight: number, extra: Partial<GameItem> = {}): GameItem {
   return { id, fullType: `Base.${fullType}`, name, category, weight, container: "inventory", equipped: false, favorite: false, ...extra };
@@ -135,6 +141,9 @@ export class FakeBridge implements BridgeApi {
   private move: ActiveMove = { status: "idle" };
   private moveTimer: ReturnType<typeof setTimeout> | null = null;
 
+  /** The simulated 60 Hz cerebellum behind `/ctl/*`, `/topology`, `/sectors` and `/fences` (bridge 0.7.0). */
+  readonly cerebellum: FakeCerebellum;
+
   constructor(overrides: Partial<PlayerState> = {}) {
     this.player = {
       ok: true,
@@ -175,6 +184,29 @@ export class FakeBridge implements BridgeApi {
       activeMove: { status: "idle" },
       ...overrides,
     };
+    const bridge = this;
+    this.cerebellum = new FakeCerebellum({
+      get player() {
+        return bridge.player;
+      },
+      buildingEntrances: (id) => {
+        const building = bridge.buildingList.find((entry) => (entry.buildingDefId ?? String(entry.defId)) === id || String(entry.defId) === id);
+        return building ? { usable: building.entrances.doorsUnlocked, windows: building.entrances.windowsClimbable, centerX: building.centerX, centerY: building.centerY } : null;
+      },
+      cancelTimedActions: () => bridge.cancelActions(),
+      setZombieList: (zombies) => {
+        bridge.player.nearestZombies = zombies;
+        bridge.player.zombieCount = zombies.length;
+        bridge.bump();
+      },
+      killedOne: () => {
+        bridge.zombieKills += 1;
+        bridge.player.zombieKills = bridge.zombieKills;
+        bridge.bump();
+      },
+      refreshDistances: () => bridge.refreshZombieDistances(),
+      bump: () => bridge.bump(),
+    });
   }
 
   // ---- test helpers -------------------------------------------------------------------------------------------
@@ -194,7 +226,7 @@ export class FakeBridge implements BridgeApi {
   }
 
   /** Recompute the distance of zombies placed on the map (the real `/state` always derives it from coordinates). */
-  private refreshZombieDistances() {
+  refreshZombieDistances() {
     for (const zombie of this.player.nearestZombies) {
       if (this.placedZombies.has(zombie)) {
         zombie.distance = Math.round(Math.hypot(zombie.x - this.player.x, zombie.y - this.player.y) * 100) / 100;
@@ -216,7 +248,7 @@ export class FakeBridge implements BridgeApi {
     return this.containerList.find((entry) => entry.containerKey === key);
   }
 
-  private bump() {
+  bump() {
     this.seq += 1;
     this.recomputeWeight();
   }
@@ -442,14 +474,55 @@ export class FakeBridge implements BridgeApi {
     return { ok: true, ...this.move };
   }
 
-  async stop() {
-    this.record("stop");
+  /** What the game does when a new order takes the hand, or `/action/stop` is asked: the queued timed actions are dropped as cancelled. */
+  cancelActions() {
     for (const entry of this.pending) this.finish(entry.seq, entry.action.type, "cancelled");
     this.pending = [];
     if (this.moveTimer) clearTimeout(this.moveTimer);
     this.move = { status: "idle", reason: "stopped by request" };
     this.bump();
+  }
+
+  async stop() {
+    this.record("stop");
+    this.cancelActions();
     return { ok: true as const, activeMove: this.move };
+  }
+
+  // ---- bridge 0.7.0: the 60 Hz cerebellum --------------------------------------------------------------------------
+
+  async ctlIntent(intent: CtlIntentRequest): Promise<CtlIntentReply> {
+    this.record("ctlIntent", intent);
+    return this.cerebellum.ctlIntent(intent);
+  }
+
+  async ctlRelease(reason = "release_requested"): Promise<CtlState> {
+    this.record("ctlRelease", reason);
+    return this.cerebellum.ctlRelease(reason);
+  }
+
+  async ctlState(): Promise<CtlState> {
+    return this.cerebellum.ctlState();
+  }
+
+  async topology(radius = 20): Promise<TopologyReply> {
+    this.record("topology", radius);
+    return this.cerebellum.topology(radius);
+  }
+
+  async sectors(range = 20): Promise<SectorsReply> {
+    this.record("sectors", range);
+    return this.cerebellum.sectors(range);
+  }
+
+  async fences(radius = 16): Promise<FencesReply> {
+    this.record("fences", radius);
+    return this.cerebellum.fences(radius);
+  }
+
+  async debugPerf(): Promise<DebugPerfReply> {
+    this.record("debugPerf");
+    return this.cerebellum.debugPerf();
   }
 
   async eat(args: { itemId?: number } = {}): Promise<QueuedReply> {
@@ -678,8 +751,6 @@ export class FakeBridge implements BridgeApi {
   bedList: BedEntry[] = [];
   /** Kills the character has made, what `/state.zombieKills` answers. */
   zombieKills = 0;
-  /** Every attack the character asked for, in order. */
-  attacks: Array<{ targetId?: number; mode?: string }> = [];
   /** `saveName`s passed to `/debug/new_singleplayer`. */
   newWorlds: string[] = [];
   /** How often `/debug/click_to_start` was accepted. */
@@ -688,17 +759,6 @@ export class FakeBridge implements BridgeApi {
   sleepMs = 30;
   /** Fatigue the character is left with after falling asleep (the real game drains it during the night). */
   sleepFatigueAfter = 0.1;
-  /** Runs after every accepted attack, so a test can change the world mid-fight (a third zombie arriving). */
-  onAttack: (() => void) | null = null;
-  /**
-   * Swings that answer like a hit landing on a closed door: no knock-down, no kill, the distance unchanged. The real
-   * game does exactly that when a wall or shut door stands between the character and the zombie.
-   */
-  stalledAttackReplies = 0;
-  /** The next this-many attacks land (the hit list holds the target) without knocking it down: a knife on a standing zombie. */
-  landingBlows = 0;
-  /** The next this-many attacks on a prone zombie answer too_far_to_stomp whatever the distance (it keeps shuffling away). */
-  tooFarStomps = 0;
 
   /** A bed at `x,y` in the current building. */
   addBed(objectKey: string, bedType: string, x: number, y: number, extra: Partial<BedEntry> = {}) {
@@ -741,61 +801,6 @@ export class FakeBridge implements BridgeApi {
     return { ok: true, accepted: true, itemId, name: item.name, fullType: item.fullType, twoHanded: item.weapon.twoHanded ?? false, ranged: item.weapon.ranged ?? false };
   }
 
-  /**
-   * The same observable rules as the real swing: a standing zombie is knocked down by the first hit, a prone one is
-   * finished (stomp) by the next; a kill raises `/state.zombieKills` and `kills` in the reply.
-   */
-  async attack(request: AttackRequest): Promise<AttackReply> {
-    this.record("attack", request);
-    this.attacks.push({ targetId: request.targetId, mode: request.mode });
-    const living = this.player.nearestZombies.filter((zombie) => zombie.floor === this.player.z);
-    const target = request.targetId !== undefined
-      ? living.find((zombie) => zombie.id === request.targetId)
-      : living.find((zombie) => zombie.distance <= 3.2);
-    if (!target) this.http("/action/attack", "no_target");
-    const armed = this.player.equippedWeapon !== undefined && this.player.equippedWeapon !== null && !this.player.equippedWeapon.ranged;
-    // the real bridge answers before pressing anything the game could not reach (bridge 0.5.1)
-    const reach = this.player.meleeReach ?? 1.1;
-    const knockedDown = target.knockedDown === true;
-    if (target.distance > reach) this.http("/action/attack", "target_out_of_reach");
-    if (knockedDown && (target.distance >= 0.6 || this.tooFarStomps > 0)) {
-      if (this.tooFarStomps > 0) this.tooFarStomps -= 1;
-      this.http("/action/attack", "too_far_to_stomp");
-    }
-    if (this.stalledAttackReplies > 0) {
-      this.stalledAttackReplies -= 1;
-      return {
-        ok: true,
-        accepted: true,
-        mode: armed ? "melee" : "shove",
-        targetId: target.id!,
-        targetAlive: true,
-        targetKnockedDown: target.knockedDown === true,
-        distance: target.distance,
-        zombieKills: this.zombieKills,
-        kills: 0,
-      };
-    }
-    if (this.landingBlows > 0 && !knockedDown) {
-      this.landingBlows -= 1;
-      return { ok: true, accepted: true, mode: request.mode === "shove" || !armed ? "shove" : "melee", targetId: target.id!, targetAlive: true, targetKnockedDown: false, distance: target.distance, hitTarget: true, zombieKills: this.zombieKills, kills: 0 };
-    }
-    // the game does what was asked: a shove is a shove even with a weapon in the hands
-    const mode = knockedDown ? "stomp" : request.mode === "shove" || !armed ? "shove" : "melee";
-    if (!knockedDown) {
-      target.knockedDown = true;
-      this.bump();
-      this.onAttack?.();
-      return { ok: true, accepted: true, mode, targetId: target.id!, targetAlive: true, targetKnockedDown: true, distance: target.distance, zombieKills: this.zombieKills, kills: 0 };
-    }
-    this.player.nearestZombies = this.player.nearestZombies.filter((zombie) => zombie !== target);
-    this.player.zombieCount = this.player.nearestZombies.length;
-    this.zombieKills += 1;
-    this.player.zombieKills = this.zombieKills;
-    this.bump();
-    this.onAttack?.();
-    return { ok: true, accepted: true, mode: "stomp", targetId: target.id!, targetAlive: false, targetKnockedDown: true, distance: target.distance, zombieKills: this.zombieKills, kills: 1 };
-  }
 
   async newSingleplayer(request: NewSingleplayerRequest): Promise<NewSingleplayerReply> {
     this.record("newSingleplayer", request);

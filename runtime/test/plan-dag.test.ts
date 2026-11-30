@@ -171,7 +171,7 @@ describe("route A: the life-side buttons are gone, the game's own menu entries a
         expect(result.issues[0]).toContain("interact");
       }
     }
-    expect(DAG_ACTION_TYPES).toEqual(["move_to", "flee", "door", "climb_window", "fight_nearest", "loot_nearby", "store_loot", "bandage", "sleep", "wait", "interact", "craft"]);
+    expect(DAG_ACTION_TYPES).toEqual(["enter_building", "go_room", "go_home", "approach", "head", "move_to", "combat", "door", "climb_window", "loot_nearby", "store_loot", "bandage", "sleep", "wait", "interact", "craft"]);
   });
 
   test("interact{ref} compiles to the real target / path / fn / label the number stood for, with the game's own word as the step label", () => {

@@ -588,41 +588,6 @@ export interface EquipWeaponReply {
   ranged: boolean;
 }
 
-export type AttackMode = "auto" | "melee" | "shove" | "stomp";
-
-export interface AttackRequest {
-  /** `ZombieSighting.id`. */
-  targetId?: number;
-  /** Or the tile to hit near: the closest zombie to it on the same floor. */
-  x?: number;
-  y?: number;
-  mode?: AttackMode;
-}
-
-export interface AttackReply {
-  ok: true;
-  accepted: boolean;
-  /** What the game actually did: melee, shove or stomp. */
-  mode: "melee" | "shove" | "stomp" | "none";
-  /** The mode that was asked for (`auto` when the bridge had to choose), bridge 0.5.1. */
-  intended?: AttackMode;
-  targetId: number;
-  targetAlive: boolean;
-  targetKnockedDown: boolean;
-  distance: number;
-  /** The melee reach the swing used (bridge 0.5.1). */
-  reach?: number;
-  /** The swing had the target in its hit list — false means it whiffed (bridge 0.5.1). */
-  hitTarget?: boolean;
-  /** How many targets the swing's hit list held (bridge 0.5.1). */
-  hitCount?: number;
-  /** Presses it took to get the swing going (hit-stun is retried inside the bridge), bridge 0.5.1. */
-  attempts?: number;
-  zombieKills: number;
-  /** Kills this one attack added (0 or 1). */
-  kills: number;
-}
-
 export interface NewSingleplayerRequest {
   saveName: string;
   preset?: "Apocalypse" | "Outbreak" | "Extinction" | "Rising" | "Sandbox";
@@ -791,6 +756,297 @@ export interface CraftStartReply {
   queue: string[];
   keyItem: string | null;
 }
+// ---- bridge 0.7.0: the 60 Hz cerebellum (`/ctl/*`) and the semantic space reports -------------------------------------------
+
+export type CtlKind = "combat" | "navigate" | "idle";
+export type CombatStance = "clear_pocket" | "lure_to_fence" | "hold_doorway" | "peel_retreat";
+export type NavVerb = "enter_building" | "go_room" | "approach" | "head" | "goto";
+export type Compass = "N" | "NE" | "E" | "SE" | "S" | "SW" | "W" | "NW";
+
+/** `POST /ctl/intent` body (CerebellumApi / Intent.java): an immutable order that lives only as long as its lease (`ttlMs`) is renewed. */
+export interface CtlIntentRequest {
+  kind: CtlKind;
+  /** The combat stance, or the navigation verb for `navigate`. */
+  stance?: CombatStance | NavVerb;
+  anchor?: Record<string, unknown>;
+  params?: Record<string, unknown>;
+  ttlMs?: number;
+}
+
+export interface CtlIntentReply {
+  ok: true;
+  accepted: boolean;
+  seq: number;
+  kind: CtlKind;
+  stance: string;
+  ttlMs: number;
+  note?: string;
+}
+
+/** An order as `/ctl/state` echoes it (`Intent.toJson`). */
+export interface CtlIntentView {
+  seq: number;
+  kind: CtlKind;
+  stance: string;
+  anchor: Record<string, unknown>;
+  params: Record<string, unknown>;
+  ttlMs: number;
+}
+
+export interface CtlPocketZombie {
+  id: number;
+  x: number;
+  y: number;
+  dist: number;
+  prone: boolean;
+  crawling?: boolean;
+  climbing?: boolean;
+  steppedOn?: boolean;
+  speedType?: number;
+  vx?: number;
+  vy?: number;
+}
+
+/** `Combat.stats()`; `fused` + `fuseReason` (`stamina`, `bleeding`, `too_many:<n>`, `retreat_blocked`) are what wake the thinking layer. */
+export interface CtlCombatStats {
+  stance: string;
+  phase: number;
+  phaseName: string;
+  fused: boolean;
+  fuseReason: string;
+  swings: number;
+  shoves: number;
+  chops: number;
+  stomps: number;
+  hitsObserved: number;
+  predictionVetoes?: number;
+  predictionBackoffs?: number;
+  leadPreSwings?: number;
+  fencePins?: number;
+  fenceLungeVaults?: number;
+  fenceOtherVaults?: number;
+  retreatFrames?: number;
+  steppedOnFrames?: number;
+  facingSnaps?: number;
+  pinnedEvents?: number;
+  lineUpFrames?: number;
+  damageEvents?: number;
+  newBleedEvents?: number;
+  weaponReach?: number;
+  shoveReach?: number;
+  bareHanded?: boolean;
+  targetId?: number;
+  retreatQuality?: number;
+}
+
+/** `Navigator.describe()`. `status` is idle | planning | moving | arrived | failed. */
+export interface CtlNavigatorState {
+  moveId: number;
+  verb: string;
+  status: "idle" | "planning" | "moving" | "arrived" | "failed";
+  reason: string;
+  distanceRemaining?: number;
+  replans?: number;
+  goalAdjustedTo?: { x: number; y: number };
+  planMicros?: number;
+  planNodes?: number;
+  planCost?: number;
+  pathNodes?: number;
+  waypointIndex?: number;
+  headShortfall?: number;
+  blockedBy?: string;
+  blockedEdges?: unknown[];
+}
+
+export interface CtlEvent {
+  seq: number;
+  frame: number;
+  atMs: number;
+  /** `intent`, `release`, `fuse`, `fuse_cleared`, `peeled`, `pinned`, `fault`, `nav_*`, `fence_*`, `door_toggle`, `climb`, `damage`, `bleed_new`, ... */
+  type: string;
+  text: string;
+}
+
+/** `GET /ctl/state` (`Cerebellum.stateJson`). */
+export interface CtlState {
+  ok?: true;
+  version: string;
+  installed: boolean;
+  armed: boolean;
+  faulted: boolean;
+  faultText: string;
+  faults: number;
+  paused: boolean;
+  frame: number;
+  humanGuard: boolean;
+  humanTakeovers: number;
+  /** null when the hand is free (never adopted, released, or finished). */
+  intent: CtlIntentView | null;
+  leaseRemainingMs: number;
+  /** Why the hand was last given back: `nav_arrived`, `nav_failed`, `peeled`, `fuse_cleared`, `lease_expired`, `human_takeover`, `paused`, `dead`, `release_requested`, `uninstall`, ... */
+  lastRelease: { reason: string; frame: number; atMs: number };
+  fps: number;
+  pocket: { tracked: number; standing: number; prone: number; nearestStanding: number | null; zombies: CtlPocketZombie[] };
+  combat: CtlCombatStats;
+  navigator: CtlNavigatorState;
+  aimErrDeg: number;
+  events: CtlEvent[];
+  eventSeq: number;
+  traceFrames: number;
+}
+
+export interface TopologyRoom {
+  roomDefId: string | null;
+  name: string;
+  buildingDefId: string | null;
+  floor: number;
+  areaSquares: number;
+  dist: number;
+  zombies: number;
+}
+
+export interface TopologySquare {
+  x: number;
+  y: number;
+  roomDefId: string | null;
+  room: string | null;
+  outside: boolean;
+}
+
+export interface TopologyOpening {
+  kind: "door" | "window" | "fence" | "open_wall" | "other";
+  x: number;
+  y: number;
+  side: "N" | "W";
+  from: TopologySquare | null;
+  to: TopologySquare | null;
+  state: { open?: boolean; locked?: boolean; lockedByKey?: boolean; barricaded?: boolean; obstructed?: boolean; smashed?: boolean; glassRemoved?: boolean; edgeKind: string };
+  passableNow: boolean;
+  /** Whether the BFS reached its outside square; null = beyond the scanned box. */
+  reachable: boolean | null;
+  /** Building entrances only: */
+  bearing?: Compass;
+  distance?: number;
+}
+
+export interface TopologyBuilding {
+  buildingDefId: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  bearing: Compass;
+  distance: number;
+  usableEntrances: number;
+  usableEntrancesBeyondScan: number;
+  lockedOrBlockedDoors: number;
+  climbableWindows: number;
+  openWalls: number;
+  residential: boolean;
+  entrances: TopologyOpening[];
+}
+
+/** `GET /topology` (`Reports.topology`). */
+export interface TopologyReply {
+  ok?: true;
+  origin: { x: number; y: number; z: number; roomDefId: string | null; room: string | null; buildingDefId: string | null; inside: boolean };
+  radius: number;
+  bfsRadius: number;
+  bfsSquares: number;
+  reachableRooms: TopologyRoom[];
+  openings: TopologyOpening[];
+  fences: TopologyOpening[];
+  buildings?: TopologyBuilding[];
+  cached: boolean;
+  computeMs: number;
+  costMs?: number;
+}
+
+export interface SectorEntry {
+  dir: Compass;
+  clearDist: number;
+  /** wall | solid | door_locked | door_blocked | window | low_fence | unloaded | range | none */
+  blockedBy: string;
+  firstWallDist: number | null;
+  lowFenceDist: number | null;
+  doorDist: number | null;
+  doorState: string | null;
+  windowDist: number | null;
+  indoorOutdoorToggleDist: number | null;
+  zombies: number;
+  nearestZombie: number | null;
+}
+
+/** `GET /sectors` (`Reports.sectors`). */
+export interface SectorsReply {
+  ok?: true;
+  origin: { x: number; y: number; z: number };
+  range: number;
+  sectors: SectorEntry[];
+  costMs?: number;
+}
+
+export interface FenceSide {
+  x: number;
+  y: number;
+  standable: boolean;
+  room: string | null;
+  safeStand: Array<{ x: number; y: number; depth: number; lateral: number }>;
+}
+
+export interface FenceEntry {
+  kind: "fence" | "window";
+  x: number;
+  y: number;
+  side: "N" | "W";
+  orientation: string;
+  distance: number;
+  bearing: Compass;
+  S1: FenceSide;
+  S2: FenceSide;
+  sideNames: { S1: string; S2: string };
+  zombiesS1: number;
+  zombiesS2: number;
+  suggestedStand: "S1" | "S2" | "auto";
+  state: Record<string, unknown>;
+}
+
+/** `GET /fences` (`Reports.fences`). */
+export interface FencesReply {
+  ok?: true;
+  origin: { x: number; y: number; z: number };
+  radius: number;
+  count: number;
+  fences: FenceEntry[];
+  costMs?: number;
+}
+
+interface PerfStats {
+  avg: number;
+  p50: number;
+  p99: number;
+  max: number;
+}
+
+/** `GET /debug/perf` (`Telemetry.perfJson` + the cerebellum's own counters). */
+export interface DebugPerfReply {
+  ok?: true;
+  frames: number;
+  window: number;
+  frameUs: PerfStats;
+  combatUs: PerfStats;
+  navUs: PerfStats;
+  slowFramesOver1ms: number;
+  maxUsEver: number;
+  faults: number;
+  faulted: boolean;
+  degraded: boolean;
+  fps: number;
+  queries: Record<string, unknown>;
+  allocBytesPerFrame: Record<string, unknown>;
+  installedFrame: number;
+}
+
 /** The perception + action surface the L1 engine and skills depend on (implemented by BridgeClient and test fakes). */
 export interface BridgeApi {
   health(): Promise<BridgeHealth>;
@@ -830,8 +1086,6 @@ export interface BridgeApi {
   sleep(objectKey: string): Promise<SleepReply>;
   /** Put a carried weapon in the hands (`/action/equip_weapon`, bridge 0.5.0). */
   equipWeapon(itemId: number): Promise<EquipWeaponReply>;
-  /** One swing at one zombie (`/action/attack`, bridge 0.5.0). */
-  attack(request: AttackRequest): Promise<AttackReply>;
   /** Development only: build a brand-new single-player world (`/debug/new_singleplayer`). */
   newSingleplayer(request: NewSingleplayerRequest): Promise<NewSingleplayerReply>;
   /** Development only: leave the loading screen without a mouse (`/debug/click_to_start`). */
@@ -854,4 +1108,19 @@ export interface BridgeApi {
   /** B42 craft recipes the character has learned and can make (or nearly) right now (`/craft/recipes`). */
   craftRecipes(scope?: CraftScope, limit?: number): Promise<CraftRecipesReply>;
   /** Queues one craft recipe by name, the way the handcraft window does (`/craft/start`). */
-  craftStart(recipe: string, keyItemId?: number): Promise<CraftStartReply>;}
+  craftStart(recipe: string, keyItemId?: number): Promise<CraftStartReply>;
+  /** Hand the 60 Hz cerebellum one immutable order (`/ctl/intent`, bridge 0.7.0); re-posting the same body renews the lease. */
+  ctlIntent(intent: CtlIntentRequest): Promise<CtlIntentReply>;
+  /** Give the hand back at once (`/ctl/release`). */
+  ctlRelease(reason?: string): Promise<CtlState>;
+  /** Intent, lease, pocket, combat counters, navigator state and the last events (`/ctl/state`). */
+  ctlState(): Promise<CtlState>;
+  /** Rooms, openings and buildings by passable edges (`/topology`, radius 4‒45). */
+  topology(radius?: number): Promise<TopologyReply>;
+  /** Eight compass sectors: clear distance, what blocks, zombies (`/sectors`, range 2‒40). */
+  sectors(range?: number): Promise<SectorsReply>;
+  /** Low fences and climbable windows as lure anchors (`/fences`, radius 2‒40). */
+  fences(radius?: number): Promise<FencesReply>;
+  /** Frame-time histogram and query costs of the cerebellum (`/debug/perf`). */
+  debugPerf(): Promise<DebugPerfReply>;
+}

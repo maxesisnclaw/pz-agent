@@ -18,7 +18,7 @@ function rig(bridge = new FakeBridge({ multiplayer: false })) {
   const wakes: PlanWake[] = [];
   const notes: string[] = [];
   const kills: string[] = [];
-  const exec = new DagExecutor({ bridge, pollMs: 5, onAskL2: (wake) => wakes.push(wake), onNote: (text) => notes.push(text), onKill: (kind) => kills.push(kind) });
+  const exec = new DagExecutor({ bridge, pollMs: 5, body: { renewMs: 40, ttlMs: 400, pendingMs: 600 }, onAskL2: (wake) => wakes.push(wake), onNote: (text) => notes.push(text), onKill: (kind) => kills.push(kind) });
   return { bridge, exec, wakes, notes, kills };
 }
 
@@ -28,6 +28,9 @@ const wearMenu = (id: number): { fn: string; entry: InteractOption; refs: Intera
   const entry: InteractOption = { path: [1], label: "穿上", fn, class: "direct", available: true, reason: null, children: [] };
   return { fn, entry, refs: new Map([["#1", { target: { kind: "item" as const, itemId: id }, path: [1], fn, label: "穿上", class: "direct" }]]) };
 };
+
+/** The orders the cerebellum really adopted (a renewal is not a new order), optionally of one stance. */
+const adopted = (bridge: FakeBridge, stance?: string) => bridge.cerebellum.adopted.filter((intent) => stance === undefined || intent.stance === stance);
 
 const frontDoor = (extra: Partial<ReturnType<typeof door>> = {}) => door("door:front", "door", HOME.x + 1, HOME.y, extra);
 
@@ -99,7 +102,7 @@ describe("plan executor: walking the steps", () => {
 });
 
 describe("plan executor: the thinking gap never stands still", () => {
-  test("zombie on the character → wake with kite_away, the body backs off, a new plan takes over without a gap", async () => {
+  test("zombie on the character → wake with kite_away, the cerebellum pulls the body back, a new plan takes over without a gap", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.doorList = [frontDoor()];
     exec.load(
@@ -116,8 +119,9 @@ describe("plan executor: the thinking gap never stands still", () => {
     await until(() => wakes.length > 0, 1_500, "the wake");
     expect(wakes[0]).toMatchObject({ event: "zombie_1", whileThinking: "kite_away", source: "live", nodeId: "n1", nodeLabel: "等着" });
     expect(exec.planView).toMatchObject({ thinking: true, whileThinkingLabel: "背向拉开" });
-    // the kite ran: a walk away from the zombie, not a stand-still
-    await until(() => bridge.called("walkTo").length > 0, 1_500, "the kite walk");
+    // the kite is one order to the cerebellum (a scored retreat along the most open sector), never a blind walk
+    await until(() => adopted(bridge, "peel_retreat").length > 0, 1_500, "the retreat order");
+    expect(bridge.called("walkTo")).toHaveLength(0);
     expect(bridge.called("doorToggle")).toHaveLength(0);
 
     // a new plan arrives: the body switches to it at once
@@ -125,8 +129,7 @@ describe("plan executor: the thinking gap never stands still", () => {
     exec.load(plan({ nodes: [{ action: { type: "door", key: "door:front", op: "close" } }] }));
     await until(() => bridge.called("doorToggle").length > 0, 1_500, "the new plan to start");
   });
-
-  test("shove_or_fight: the body shoves the one touching it down and stomps it while the thinking layer is called", async () => {
+  test("shove_or_fight: the cerebellum clears the pocket while the thinking layer is called, not two shoves and a stand", async () => {
     const { bridge, exec, wakes, kills } = rig();
     exec.load(
       plan({
@@ -141,10 +144,10 @@ describe("plan executor: the thinking gap never stands still", () => {
     await until(() => wakes.length > 0, 1_500, "the wake");
     expect(wakes[0]).toMatchObject({ event: "zombie_1", whileThinking: "shove_or_fight" });
     await until(() => kills.length > 0, 3_000, "the kill");
-    expect(bridge.attacks.map((attack) => attack.mode)).toEqual(["shove", "stomp"]);
+    expect(adopted(bridge, "clear_pocket")).toHaveLength(1);
+    expect(bridge.zombieKills).toBe(1);
     expect(kills).toEqual(["solo"]);
   });
-
   test("close_nearest_door: the open door next to the character is pulled shut", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.doorList = [frontDoor({ open: true, insideSquare: { x: HOME.x + 1, y: HOME.y, z: 0 } })];
@@ -185,7 +188,7 @@ describe("plan executor: the thinking gap never stands still", () => {
 
   test("hold_and_finish: the step that is nearly done is allowed to finish before the new plan is waited for", async () => {
     const { bridge, exec, wakes } = rig();
-    bridge.walkMs = 250;
+    bridge.cerebellum.navMs = 250;
     exec.load(
       plan({
         nodes: [
@@ -206,29 +209,29 @@ describe("plan executor: the thinking gap never stands still", () => {
 });
 
 describe("plan executor: the player-level actions", () => {
-  test("bare hands: shove, then stomp the prone zombie", async () => {
+  test("a combat step is one clear_pocket order: the cerebellum fights, the step ends when nothing is left, and the hand goes back", async () => {
     const { bridge, exec, kills } = rig();
     bridge.setZombies([{ id: 11, distance: 1.2, x: HOME.x + 1.2, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
-    exec.load(plan({ nodes: [{ action: { type: "fight_nearest" }, label: "打倒它" }] }));
+    exec.load(plan({ nodes: [{ action: { type: "combat", stance: "clear_pocket" }, label: "打倒它" }] }));
     await until(() => settled(exec), 4_000, "the fight");
-    expect(bridge.attacks.map((attack) => attack.mode)).toEqual(["shove", "stomp"]);
+    expect(adopted(bridge, "clear_pocket")).toHaveLength(1);
+    expect(bridge.zombieKills).toBe(1);
     expect(kills).toEqual(["solo"]);
+    expect(bridge.cerebellum.releases).toContain("fight_done");
   });
-
-  test("with a weapon: the best carried melee weapon is equipped and the walk stops inside the game's own reach", async () => {
+  test("with a weapon: the best carried melee weapon is put in the hands first (nothing near), then the cerebellum takes the fight", async () => {
     const { bridge, exec, kills } = rig();
     const crowbar = item(1, "Crowbar", "Crowbar", "Weapon", 1.5, { weapon: { maxDamage: 1.1, minDamage: 0.4, maxRange: 1.3, condition: 8, conditionMax: 10, twoHanded: false, ranged: false } });
     bridge.inventoryItems = [crowbar];
     bridge.setZombies([{ id: 12, distance: 2.6, x: HOME.x + 2.6, y: HOME.y, targetsPlayer: true, meleeReachable: false }]);
-    exec.load(plan({ nodes: [{ action: { type: "fight_nearest", maxSwings: 4 }, label: "拿撬棍解决" }] }));
+    exec.load(plan({ nodes: [{ action: { type: "combat", stance: "clear_pocket" }, label: "拿撬棍解决" }] }));
     await until(() => settled(exec), 5_000, "the fight");
     expect(bridge.called("equipWeapon")[0]!.args).toBe(crowbar.id);
-    const walk = bridge.called("walkTo")[0]!.args as { arrivalRadius?: number };
-    expect(walk.arrivalRadius).toBeLessThanOrEqual(1.1);
-    expect(bridge.attacks.map((attack) => attack.mode)).toEqual(["melee", "stomp"]);
+    const names = bridge.calls.map((call) => call.name);
+    expect(names.indexOf("equipWeapon")).toBeLessThan(names.indexOf("ctlIntent"));
+    expect(adopted(bridge, "clear_pocket")).toHaveLength(1);
     expect(kills).toEqual(["solo"]);
   });
-
   test("clothing: wearing something is the game's own menu entry, written as the #number the thinking layer saw", async () => {
     const { bridge, exec } = rig();
     const shirt = item(2, "Shirt", "Shirt", "Clothing", 0.2, { clothing: { bodyLocation: "Torso" } });
@@ -394,16 +397,15 @@ describe("plan executor: a step that is the answer to a zombie is not cut by tha
   const hunters = (...distances: number[]) =>
     distances.map((distance, index) => ({ id: index + 1, distance, x: HOME.x + distance, y: HOME.y, targetsPlayer: true, meleeReachable: true }));
 
-  test("a flee step runs its walk although two zombies are on the character; no wake, no hand-over", async () => {
+  test("a peel_retreat step runs although two zombies are on the character; no wake, no hand-over", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.setZombies(hunters(1.5, 1.9));
-    exec.load(plan({ nodes: [{ id: "n1", label: "跑开", action: { type: "flee", distance: 6 } }] }));
-    await until(() => bridge.called("walkTo").length > 0, 1_500, "the flee walk");
-    await until(() => settled(exec), 3_000, "the flee to finish");
+    exec.load(plan({ nodes: [{ id: "n1", label: "撤开", action: { type: "combat", stance: "peel_retreat" } }] }));
+    await until(() => adopted(bridge, "peel_retreat").length > 0, 1_500, "the retreat order");
+    await until(() => settled(exec), 3_000, "the retreat to finish");
     expect(wakes.filter((wake) => wake.source === "live")).toHaveLength(0);
     expect(wakes[0]).toMatchObject({ event: "ok", source: "result", nodeId: "n1" });
   });
-
   test("a door step shut with a zombie spotted is finished, not handed over", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.doorList = [frontDoor({ insideSquare: { x: HOME.x + 1, y: HOME.y, z: 0 } })];
@@ -417,12 +419,12 @@ describe("plan executor: a step that is the answer to a zombie is not cut by tha
   test("a plan that routed the event to a later step on purpose still jumps there", async () => {
     const { bridge, exec } = rig();
     bridge.doorList = [frontDoor()];
-    bridge.walkMs = 800; // the run is still going when the zombie reaches the character
+    bridge.cerebellum.peelMs = 800; // the retreat is still going when the zombie reaches the character
     bridge.setZombies(hunters(8));
     exec.load(
       plan({
         nodes: [
-          { id: "n1", action: { type: "flee", distance: 30 }, on: { zombie_1: "n3" } },
+          { id: "n1", action: { type: "combat", stance: "peel_retreat", distance: 30 }, on: { zombie_1: "n3" } },
           { id: "n2", action: { type: "door", key: "door:front", op: "open" } },
           { id: "n3", action: { type: "door", key: "door:front", op: "close" } },
         ],
@@ -432,12 +434,15 @@ describe("plan executor: a step that is the answer to a zombie is not cut by tha
     bridge.setZombies(hunters(1.5));
     await until(() => bridge.called("doorToggle").length > 0, 2_000, "the jump target");
     expect(bridge.called("doorToggle").map((call) => (call.args as { op: string }).op)).toEqual(["close"]);
+    // the timed step gets the hand back first: the retreat order was released before the door was touched
+    expect(bridge.cerebellum.releases.length).toBeGreaterThan(0);
   });
 });
 
 describe("plan executor: the kite goes on while the thinking layer is still answering (soak-052-final)", () => {
-  test("a zombie that stays on the character's heels gets one kite after another until the new plan arrives", async () => {
+  test("a zombie that stays on the character's heels gets one retreat after another until the new plan arrives", async () => {
     const { bridge, exec, wakes } = rig();
+    bridge.cerebellum.peelLeavesZombies = false; // it keeps up with the character wherever the retreat goes
     exec.load(
       plan({
         default_while_thinking: "kite_away",
@@ -445,22 +450,22 @@ describe("plan executor: the kite goes on while the thinking layer is still answ
       }),
     );
     await sleep(20);
-    // a zombie that really keeps up: it stands 1.5 tiles behind the character wherever the kite has taken it
+    // a zombie that really keeps up: it stands 1.5 tiles behind the character wherever the retreat has taken it
     const chase = setInterval(() => bridge.setZombies([{ id: 1, distance: 1.5, x: bridge.player.x + 1.5, y: bridge.player.y, targetsPlayer: true, meleeReachable: true }]), 30);
     await until(() => wakes.length > 0, 1_500, "the wake");
-    await until(() => bridge.called("walkTo").length >= 3, 2_500, "back-to-back kites");
-    // no round limit any more (a 4-round cap used to leave the character standing, bitten, when the model was slow): it keeps backing off while hunted
-    await until(() => bridge.called("walkTo").length >= 7, 6_000, "kites past the old four-round stop");
+    await until(() => adopted(bridge, "peel_retreat").length >= 3, 2_500, "back-to-back retreats");
+    // no round limit (a 4-round cap used to leave the character standing, bitten, when the model was slow): it keeps backing off while hunted
+    await until(() => adopted(bridge, "peel_retreat").length >= 7, 6_000, "retreats past the old four-round stop");
     clearInterval(chase);
     bridge.setZombies([]);
     await sleep(500);
-    const settled = bridge.called("walkTo").length;
+    const settledAt = adopted(bridge, "peel_retreat").length;
     await sleep(600);
-    expect(bridge.called("walkTo")).toHaveLength(settled); // nothing after it any more: the kite ends by itself
+    expect(adopted(bridge, "peel_retreat")).toHaveLength(settledAt); // nothing after it any more: the kite ends by itself
   }, 20_000);
-
   test("the new plan ends a kite that has no limit: the body goes with the new plan, not on running", async () => {
     const { bridge, exec, wakes } = rig();
+    bridge.cerebellum.peelLeavesZombies = false;
     exec.load(
       plan({
         default_while_thinking: "kite_away",
@@ -470,17 +475,18 @@ describe("plan executor: the kite goes on while the thinking layer is still answ
     await sleep(20);
     const chase = setInterval(() => bridge.setZombies([{ id: 1, distance: 1.5, x: bridge.player.x + 1.5, y: bridge.player.y, targetsPlayer: true, meleeReachable: true }]), 30);
     await until(() => wakes.length > 0, 1_500, "the wake");
-    await until(() => bridge.called("walkTo").length >= 5, 5_000, "five kites");
+    await until(() => adopted(bridge, "peel_retreat").length >= 5, 5_000, "five retreats");
     clearInterval(chase);
     bridge.setZombies([{ id: 1, distance: 1.5, x: bridge.player.x + 1.5, y: bridge.player.y, targetsPlayer: true, meleeReachable: true }]); // still on its heels when the plan arrives
     exec.load(plan({ title: "新图", nodes: [{ id: "m1", label: "站着", action: { type: "wait", seconds: 5 } }] }));
     await sleep(100);
-    const atLoad = bridge.called("walkTo").length;
+    const atLoad = adopted(bridge, "peel_retreat").length;
     await sleep(900);
-    expect(bridge.called("walkTo").length).toBeLessThanOrEqual(atLoad + 1);
+    expect(adopted(bridge, "peel_retreat").length).toBeLessThanOrEqual(atLoad + 1);
+    // and the timed step that replaced it does not run with the hand held
+    expect(bridge.cerebellum.intent).toBeNull();
   }, 20_000);
-
-  test("nothing is after the character any more: one kite and then it waits", async () => {
+  test("nothing is after the character any more: one retreat and then it waits", async () => {
     const { bridge, exec, wakes } = rig();
     exec.load(
       plan({
@@ -491,10 +497,10 @@ describe("plan executor: the kite goes on while the thinking layer is still answ
     await sleep(20);
     bridge.setZombies([{ id: 1, distance: 1.5, x: HOME.x + 1.5, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
     await until(() => wakes.length > 0, 1_500, "the wake");
-    await until(() => bridge.called("walkTo").length >= 1, 1_500, "the first kite");
+    await until(() => adopted(bridge, "peel_retreat").length >= 1, 1_500, "the first retreat");
     bridge.setZombies([]);
     await sleep(300);
-    expect(bridge.called("walkTo")).toHaveLength(1);
+    expect(adopted(bridge, "peel_retreat")).toHaveLength(1);
   });
 });
 

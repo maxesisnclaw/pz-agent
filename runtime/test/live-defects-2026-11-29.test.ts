@@ -7,7 +7,6 @@ import type { PlayerState } from "../src/bridge-types";
 import { ChatOutbox } from "../src/chat";
 import { createGameTools } from "../src/l2-tools";
 import { LivehimeIpc, type MutexPort } from "../src/livehime-ipc";
-import { assessCombat } from "../src/skills/combat";
 import { returnToSafehouse } from "../src/skills/context";
 import { door, FakeBridge, HOME } from "./fake-bridge";
 import { makeRig, sleep, until } from "./harness";
@@ -64,26 +63,6 @@ describe("single-player safety: L2 cannot log out of a persistent world", () => 
     expect(rig.engine.status().multiplayer).toBe(false);
     expect(await rig.engine.safeLogout("control: owner")).toMatchObject({ ok: true, finalState: "MainScreenState" });
     expect(rig.bridge.called("safeLogout")).toHaveLength(1);
-  });
-});
-
-describe("combat: a zombie behind a wall is not engaged", () => {
-  const base = { multiplayer: false, z: 0, endurance: 0.9, fatigue: 0.2, bodyHealth: 100 };
-
-  test("indoors with the zombie on the other side of a wall or shut door: no fight, whatever the distance", () => {
-    const walled = new FakeBridge({ ...base, isOutside: false }).player;
-    walled.nearestZombies = [{ id: 1, distance: 2, x: 1, y: 0, floor: 0, targetsPlayer: true, sameBuilding: false }];
-    expect(assessCombat(walled)).toMatchObject({ engage: false, reason: "no_threat", close: [], near: [] });
-
-    walled.nearestZombies = [{ id: 2, distance: 2, x: 1, y: 0, floor: 0, targetsPlayer: false, sameBuilding: false, visible: false }];
-    expect(assessCombat(walled).engage).toBe(false);
-
-    // ...while the same zombie inside the character's own building is fought, and outdoors everything is reachable
-    walled.nearestZombies = [{ id: 3, distance: 2, x: 1, y: 0, floor: 0, targetsPlayer: true, sameBuilding: true }];
-    expect(assessCombat(walled)).toMatchObject({ engage: true, reason: null });
-    const outside = new FakeBridge({ ...base, isOutside: true }).player;
-    outside.nearestZombies = [{ id: 4, distance: 2, x: 1, y: 0, floor: 0, targetsPlayer: true, sameBuilding: false }];
-    expect(assessCombat(outside).engage).toBe(true);
   });
 });
 

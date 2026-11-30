@@ -1,5 +1,6 @@
 import type { PlayerState } from "./bridge-types";
 import { isSystemChat } from "./chat-filter";
+import type { ChangelogView } from "./changelog";
 import type { ExploredBuildings } from "./explored";
 import type { FeedItem } from "./feed";
 import type { GenerationStatus } from "./generations";
@@ -141,6 +142,8 @@ export interface BroadcastView {
   generation: GenerationStatus | null;
   /** The danmaku the model answered most recently, null once it has been up for 30 s (or when there is none). */
   danmakuReply: DanmakuReplyView | null;
+  /** The version card of the overlay (what changed in this build, a recap of the last one and when the daemon started); null without a changelog file. */
+  changelog: ChangelogView | null;
 }
 
 /** A live-room danmaku the model answered: shown big above the AI card for 30 s, in the viewer's words. `at` is the real time it was written. */
@@ -206,6 +209,8 @@ export interface BroadcastInput {
   generation?: GenerationStatus | null;
   /** The newest danmaku the model answered (see `DanmakuInbox.currentReply`); dropped here too once it is older than 30 s. */
   danmakuReply?: DanmakuReplyView | null;
+  /** The release notes read once at daemon start (see `changelog.ts`). */
+  changelog?: ChangelogView | null;
   now?: number;
 }
 
@@ -284,6 +289,7 @@ export function buildBroadcast(input: BroadcastInput): BroadcastView {
     cost24h: input.cost24h ?? null,
     generation: input.generation ?? null,
     danmakuReply: shownReply(input.danmakuReply ?? null, now),
+    changelog: input.changelog ?? null,
   };
 }
 

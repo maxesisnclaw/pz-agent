@@ -11,6 +11,7 @@ import type { FeedLog } from "./feed";
 import type { L1Engine } from "./l1-engine";
 import type { BrainSurface } from "./l2-brain";
 import { buildBroadcast, type DanmakuReplyView } from "./broadcast";
+import type { ChangelogView } from "./changelog";
 import type { DanmakuStatus } from "./bilibili-danmaku";
 import type { MaintainerPingStatus } from "./maintainer-ping";
 import type { GenerationStatus } from "./generations";
@@ -50,6 +51,8 @@ export interface ControlDeps {
   danmaku?: { status: () => DanmakuStatus; reply: () => DanmakuReplyView | null };
   /** Maintainer doorbell state for `/control/status` → `maintainerPing` (no url, tag or token); absent = off. */
   maintainerPing?: () => MaintainerPingStatus;
+  /** The release notes of this build (`changelog.json`, read at daemon start): the overlay's version card. */
+  changelog?: ChangelogView | null;
   log?: LogFn;
   /** Called by POST /control/shutdown after the reply has been sent. */
   shutdown?: () => void;
@@ -161,7 +164,7 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
       radar: buildRadar(state, current, buildingsCache.list, explored),
       task: engineStatus.task ? { kind: engineStatus.task.kind, label: currentActionLabel(engineStatus.task), startedAt: engineStatus.task.startedAt } : null,
       alertsUnread: alerts.unread().length,
-      broadcast: buildBroadcast({ status: engineStatus, state, policy: current, feed: feed.recent(120), explored, shift: shift.summary(), cost24h, generation, danmakuReply: deps.danmaku?.reply() ?? null }),
+      broadcast: buildBroadcast({ status: engineStatus, state, policy: current, feed: feed.recent(120), explored, shift: shift.summary(), cost24h, generation, danmakuReply: deps.danmaku?.reply() ?? null, changelog: deps.changelog ?? null }),
       obs: obs ? obs.status() : { enabled: false, connected: false, currentScene: null, targetScene: null },
       /** Livehime link state; the stream key itself is never part of it. */
       livehime: livehime ? livehime.status() : livehimeOff,

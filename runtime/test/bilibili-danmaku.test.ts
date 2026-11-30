@@ -778,7 +778,10 @@ describe("overlay: the danmaku reply card of option B", () => {
     // the AI card is still drawn, in the same column, after the reply card
     expect(card.parentElement!.id).toBe("br-stack");
     expect(doc.getElementById("panel-ai")!.parentElement!.id).toBe("br-stack");
-    expect(card.nextElementSibling!.id).toBe("panel-ai");
+    // (the version card shares the reply card's slot and sits between them; it is never up while a reply is)
+    expect(card.nextElementSibling!.id).toBe("cl-card");
+    expect(card.nextElementSibling!.nextElementSibling!.id).toBe("panel-ai");
+    expect(doc.getElementById("cl-card")!.hasAttribute("hidden")).toBe(true);
 
     // exactly at 30 s it is still up; one millisecond later it is gone
     overlay.renderOverlay(doc, await rigBroadcast(reply, { danmakuReply: reply }), at + 30_000);

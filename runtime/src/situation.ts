@@ -9,10 +9,12 @@
  * returned as `knownKeys` for the plan validator.
  */
 
-import type { BridgeApi, DoorEntry, FixtureEntry, GameItem, PlayerState, ZombieSighting } from "./bridge-types";
+import type { BridgeApi, BuildingEntry, DoorEntry, FencesReply, FixtureEntry, GameItem, PlayerState, SectorsReply, TopologyReply, WorldContainer, ZombieSighting } from "./bridge-types";
 import { EVENT_LABELS, planView, type CompiledPlan, type InteractionRef, type PlanProgress, type WhileThinkingAction, WHILE_THINKING_LABELS } from "./plan-dag";
 import { prefetchNative, skippedPrefetch, type PrefetchedFixture, type PrefetchedItemGroup, type PrefetchOptions, type PrefetchResult, type PrefetchStats, type RefEntry } from "./prefetch";
-import { isUsableBandage } from "./items";
+import { isApplianceContainer, isFloorContainer, isUsableBandage, isVehicleContainer } from "./items";
+import { clueLabel, type MapLedger } from "./map-ledger";
+import { compassWordOf, fenceAnchors, fenceLine, reachableEntrances, sectorLines, topologyLines } from "./terrain";
 import type { Safehouse } from "./policy";
 import { bleedingParts, distance2d, gameDayOf, inSafehouse, isWalledOff, round, untreatedWounds, weightRatio } from "./world";
 
@@ -28,13 +30,30 @@ export interface SituationOptions {
    * (default on; only ever done while the character is safe). `false` = look only (the cheap re-read a plan is checked against).
    */
   prefetch?: boolean | PrefetchOptions;
+  /** The map ledger: read for the 已搜空 / 全锁 marks, and taught what this look sees (visits, boxes, clues, what the safehouse holds). */
+  ledger?: MapLedger | null;
 }
 
 export interface Situation {
   /** The compact text handed to the thinking layer. */
   text: string;
   /** Everything a plan may legitimately reference. */
-  knownKeys: { doors: string[]; windows: string[]; containers: string[]; items: number[]; /** Every short `#number` this picture shows. */ interactionRefs: string[]; /** The floor the character stands on. */ floor?: number };
+  knownKeys: {
+    doors: string[];
+    windows: string[];
+    containers: string[];
+    items: number[];
+    /** Every short `#number` this picture shows. */
+    interactionRefs: string[];
+    /** Beds seen around. */
+    beds: string[];
+    /** `BuildingDef` ids of the buildings the picture names (nearby ones and the ledger's). */
+    buildings: string[];
+    /** Low fences and climbable windows within 16 tiles (`lure_to_fence`); undefined = the bridge could not say. */
+    fences?: Array<{ x: number; y: number }>;
+    /** The floor the character stands on. */
+    floor?: number;
+  };
   /** What each short `#number` of the text stands for (target, path, fn, the game's own label, class). */
   interactions: Map<string, InteractionRef>;
   /** What the menu prefetch cost and why it did not run (`combat`, `cursor`, `asleep`, `paused`, `off`). */
@@ -241,7 +260,7 @@ export function recipeLine(recipes: PrefetchResult["recipes"]): string | null {
  */
 export async function readSituation(bridge: BridgeApi, options: SituationOptions = {}): Promise<Situation> {
   const radius = Math.max(4, Math.min(24, options.radius ?? 10));
-  const [stateResult, inventoryResult, doorsResult, containersResult, bedsResult, buildingsResult, tvsResult, fixturesResult] = await Promise.all([
+  const [stateResult, inventoryResult, doorsResult, containersResult, bedsResult, buildingsResult, tvsResult, fixturesResult, topologyResult, sectorsResult, fencesResult] = await Promise.all([
     bridge.state().then((value) => value).catch(() => null),
     bridge.inventory().catch(() => null),
     bridge.doors(radius).catch(() => null),
@@ -251,6 +270,11 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     bridge.tvs(radius).catch(() => null),
     // an older bridge has no /nearby/fixtures: the line is simply left out
     bridge.nearbyFixtures(8).catch(() => null),
+    // bridge 0.7.0's semantic space: where the character stands, which way is open, what a fence is good for. An older bridge
+    // answers 404 and the picture falls back to the plain lists.
+    bridge.topology(20).catch((): TopologyReply | null => null),
+    bridge.sectors(20).catch((): SectorsReply | null => null),
+    bridge.fences(16).catch((): FencesReply | null => null),
   ]);
 
   const state = stateResult;
@@ -277,6 +301,11 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     : await prefetchNative(bridge, { items, fixtures, tvs, beds }, typeof options.prefetch === "object" ? options.prefetch : {});
   // what has a numbered line below is not named twice: only the things whose menu really was read
   const readIds = new Set<number>(pre.items.flatMap((group) => group.ids));
+
+  const ledger = options.ledger ?? null;
+  const topology = topologyResult;
+  const fenceList = fenceAnchors(fencesResult);
+  if (ledger) learnFromLook(ledger, { state, containers, fixtures, buildings, topology, safehouse: options.safehouse ?? null });
 
   const lines: string[] = [];
   if (state) {
@@ -400,10 +429,13 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     const recipes = recipeLine(pre.recipes);
     if (recipes) lines.push(recipes);
   }
-  if (buildings.length > 0) {
-    const nearest = buildings.slice(0, 3).map((building) => `${building.residential ? "民宅" : "建筑"} ${meters(building.distance)}${building.loaded ? "" : "（没加载）"}，里面 ${building.zombiesInside} 只，附近 ${building.zombiesAround6} 只，${building.entrances.doorsUnlocked} 门没锁、${building.entrances.windowsClimbable} 窗可翻`);
-    lines.push(`周边：${buildings.length} 栋；${nearest.join("；")}`);
-  }
+  // where the character stands and which way is open (bridge 0.7.0): the semantic picture a plan's navigation verbs are written against
+  lines.push(...topologyLines(topology));
+  lines.push(...sectorLines(sectorsResult));
+  const fenceText = fenceLine(fenceList);
+  if (fenceText) lines.push(fenceText);
+  lines.push(...buildingLines({ topology, buildings, ledger, safehouse: options.safehouse ?? null }));
+  lines.push(...ledgerLines(ledger, options.safehouse ?? null, state));
 
   const plan = options.plan ?? null;
   if (plan) {
@@ -422,6 +454,9 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     containers: containers.map((container) => container.containerKey),
     items: [...new Set([...otherItemIds, ...items.map((item) => item.id), ...containers.flatMap((container) => container.items.map((item) => item.id))])].slice(0, 60),
     interactionRefs: [...pre.interactions.keys()],
+    beds: beds.map((bed) => bed.objectKey),
+    buildings: [...new Set([...(topology?.buildings ?? []).map((building) => building.buildingDefId), ...buildings.map(buildingIdOf), ...(ledger?.list().map((record) => record.id) ?? [])])],
+    ...(fencesResult ? { fences: fenceList.map((fence) => ({ x: fence.x, y: fence.y })) } : {}),
     ...(state ? { floor: state.z } : {}),
   };
 
@@ -453,3 +488,122 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
 }
 
 export type { WhileThinkingAction };
+
+// ---- the map ledger and the buildings around ------------------------------------------------------------------------------
+
+const buildingIdOf = (building: Pick<BuildingEntry, "buildingDefId" | "defId" | "id">): string => building.buildingDefId ?? building.id ?? String(building.defId);
+
+/** A room type of a building that makes it worth remembering: a garage or tool shed, a pharmacy or clinic, a gun shop or armoury. */
+const CLUE_ROOMS: ReadonlyArray<{ kind: "tools" | "medical" | "weapons"; pattern: RegExp }> = [
+  { kind: "tools", pattern: /garage|shed|workshop|mechanic|toolstore|hardware|warehouse/i },
+  { kind: "medical", pattern: /pharmacy|clinic|hospital|medical|doctor|dentist/i },
+  { kind: "weapons", pattern: /gun|army|armou?ry|police|weapon|hunting|sheriff|survivalist/i },
+];
+
+const isWorthTaking = (item: GameItem): boolean => !item.food?.rotten;
+
+/**
+ * What this look teaches the ledger: the building the character stands in (a visit, and how much its boxes still hold), the
+ * buildings seen in passing, a car, water and the garages / clinics / armouries on the way, and — in the safehouse — what its
+ * boxes hold. Silent when the bridge did not answer (a missing state, no topology).
+ */
+function learnFromLook(
+  ledger: MapLedger,
+  look: {
+    state: PlayerState | null;
+    containers: WorldContainer[];
+    fixtures: FixtureEntry[];
+    buildings: BuildingEntry[];
+    topology: TopologyReply | null;
+    safehouse: Safehouse | null;
+  },
+): void {
+  const { state } = look;
+  for (const building of look.topology?.buildings ?? []) ledger.see(building.buildingDefId, { x: building.x + building.w / 2, y: building.y + building.h / 2 });
+  for (const building of look.buildings) {
+    const id = buildingIdOf(building);
+    const known = ledger.get(id);
+    if (!known) ledger.see(id, { x: building.centerX, y: building.centerY });
+    for (const room of Object.keys(building.roomTypes ?? {})) {
+      const clue = CLUE_ROOMS.find((entry) => entry.pattern.test(room));
+      if (clue && !ledger.tag(id)) ledger.noteClue({ kind: clue.kind, x: building.centerX, y: building.centerY, buildingDefId: id, note: `${clueLabel(clue.kind)}（编号 ${id}）` });
+    }
+  }
+  for (const container of look.containers) {
+    if (isVehicleContainer(container) && container.type !== "floor") ledger.noteClue({ kind: "vehicle", x: container.x, y: container.y, z: container.z, note: "一辆车（后备箱/手套箱能翻）" });
+  }
+  for (const fixture of look.fixtures) if (fixture.kind === "water") ledger.noteClue({ kind: "water", x: fixture.x, y: fixture.y, z: fixture.z, note: `水源「${fixture.name}」` });
+  if (!state || state.isOutside) return;
+  const id = state.buildingDefId;
+  if (!id) return;
+  ledger.visit(id, { x: state.x, y: state.y });
+  const boxes = look.containers.filter((container) => !isVehicleContainer(container) && !isFloorContainer(container) && container.z === state.z && !container.itemsPending);
+  if (inSafehouse(state, look.safehouse)) {
+    const all = boxes.flatMap((container) => container.items);
+    ledger.noteSafehouse({
+      food: all.filter((item) => item.food !== undefined && !item.food.rotten).length,
+      drink: all.filter((item) => item.fluid !== undefined && (item.fluid.amount ?? 1) > 0).length,
+      medical: all.filter((item) => item.medical !== undefined).length,
+      weapons: all.filter((item) => item.weapon !== undefined && !item.weapon.ranged).length,
+      clothing: all.filter((item) => item.clothing !== undefined).length,
+      other: all.length,
+      containers: boxes.length,
+    });
+    return;
+  }
+  ledger.observeContainers(
+    id,
+    boxes.filter((container) => !isApplianceContainer(container, [])).map((container) => ({ key: container.containerKey, count: container.items.filter(isWorthTaking).length })),
+  );
+}
+
+/** `周边建筑`: each building with the entrances that can really be reached, who is in and around it, and the ledger's mark on it. */
+function buildingLines(input: { topology: TopologyReply | null; buildings: BuildingEntry[]; ledger: MapLedger | null; safehouse: Safehouse | null }): string[] {
+  const { topology, buildings, ledger, safehouse } = input;
+  const byId = new Map(buildings.map((building) => [buildingIdOf(building), building]));
+  const marks = (id: string): string => {
+    const tag = ledger?.tag(id);
+    const record = ledger?.get(id);
+    const parts: string[] = [];
+    if (safehouse?.buildingDefId === id) parts.push("自家安全屋");
+    if (tag) parts.push(tag);
+    else if (record && record.visits > 0) parts.push(`进过 ${record.visits} 次${record.remaining !== null ? `，还剩约 ${record.remaining} 件` : ""}`);
+    return parts.length > 0 ? `｜〔${parts.join("、")}〕` : "";
+  };
+  const crowd = (id: string): string => {
+    const legacy = byId.get(id);
+    return legacy ? `｜屋内 ${legacy.zombiesInside} 只、周边 ${legacy.zombiesAround6} 只${legacy.loaded ? "" : "（没加载）"}` : "";
+  };
+  if (topology?.buildings && topology.buildings.length > 0) {
+    const lines = ["周边建筑（enter_building 抄“编号”；可进 = 真实走得到的未锁门，已搜空/全锁的别再钻）："];
+    for (const building of topology.buildings.slice(0, 6)) {
+      const entrances = reachableEntrances(building);
+      const door = entrances.doors > 0 ? `${entrances.doors} 扇未锁门可达` : entrances.beyondScan > 0 ? `${entrances.beyondScan} 扇门在扫描范围外没验证` : "没有走得到的未锁门";
+      const entry = `${door}${entrances.windows > 0 ? `、${entrances.windows} 扇窗可翻（要 allowWindow）` : ""}${entrances.locked > 0 ? `、${entrances.locked} 扇锁死` : ""}`;
+      lines.push(` - 编号 ${building.buildingDefId}｜${building.residential ? "民宅" : "建筑"}｜${compassWordOf(building.bearing)}边 ${Math.round(building.distance)} 米｜可进：${entry}${crowd(building.buildingDefId)}${marks(building.buildingDefId)}`);
+    }
+    return lines;
+  }
+  // an older bridge without /topology: the plain list of /nearby/buildings
+  if (buildings.length === 0) return [];
+  const nearest = buildings.slice(0, 3).map((building) => `${building.residential ? "民宅" : "建筑"}（编号 ${buildingIdOf(building)}）${meters(building.distance)}${building.loaded ? "" : "（没加载）"}，里面 ${building.zombiesInside} 只，附近 ${building.zombiesAround6} 只，${building.entrances.doorsUnlocked} 门没锁、${building.entrances.windowsClimbable} 窗可翻${marks(buildingIdOf(building)).replace(/^｜/, "，")}`);
+  return [`周边：${buildings.length} 栋；${nearest.join("；")}`];
+}
+
+/** `地图账本`: how much of the neighbourhood is done, the leads worth a trip, what the safehouse holds. */
+function ledgerLines(ledger: MapLedger | null, safehouse: Safehouse | null, state: PlayerState | null): string[] {
+  if (!ledger) return [];
+  const summary = ledger.summary();
+  const lines: string[] = [];
+  if (summary.buildings > 0 || summary.clues > 0) {
+    lines.push(`地图账本：进过 ${summary.visited} 栋、搜空 ${summary.searchedOut} 栋、全锁 ${summary.allLocked} 栋（别重复钻）`);
+    const clues = ledger.clues().slice(0, 5).map((clue) => `${clueLabel(clue.kind)}(${clue.x},${clue.y})`);
+    if (clues.length > 0) lines.push(`  路过记下的线索：${clues.join("、")}`);
+  }
+  const supplies = ledger.safehouseSupplies();
+  if (supplies && safehouse) {
+    const where = state && inSafehouse(state, safehouse) ? "" : "（上次在家时数的）";
+    lines.push(`  安全屋存货${where}：食物 ${supplies.food}、饮水 ${supplies.drink}、医疗 ${supplies.medical}、近战武器 ${supplies.weapons}、衣物 ${supplies.clothing}；共 ${supplies.containers} 个箱柜`);
+  }
+  return lines;
+}

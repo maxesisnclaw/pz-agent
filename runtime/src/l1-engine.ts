@@ -8,6 +8,7 @@ import { FeedLog } from "./feed";
 import type { TelemetrySample } from "./generations";
 import { evaluateIntent, type GuardVerdict, type Intent, type RejectReason } from "./guard";
 import { DagExecutor, type PlanWake } from "./dag-executor";
+import type { MapLedger } from "./map-ledger";
 import { AbortedError, CooldownLedger, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import { describeOpportunity, describeSpot, OpportunisticScanner } from "./opportunistic";
 import { compilePlan, DMN_LABELS, EVENT_LABELS, type CompiledPlan, type InteractionRef, type PlanView, type WhileThinkingAction } from "./plan-dag";
@@ -44,6 +45,8 @@ export interface EngineOptions {
   ambientScanMs: number;
   /** How often a running plan step re-reads the situation for live events (bleeding, a zombie on the character, …). */
   planPollMs: number;
+  /** Lease timing of the 60 Hz cerebellum orders (production: 12 s lease renewed every 4 s); tests shorten it. */
+  body?: Partial<import("./body").BodyTiming>;
 }
 
 export const DEFAULT_ENGINE_OPTIONS: EngineOptions = { tickMs: 350, skillPollMs: 200, chatPollMs: 1000, ambientScanMs: 4000, planPollMs: 250 };
@@ -61,6 +64,8 @@ export interface EngineDeps {
   feed?: FeedLog;
   /** Neighbourhood ledger; in-memory when none is given. */
   explored?: ExploredBuildings;
+  /** The map ledger of the current life (entered, searched out, locked, clues, what the safehouse holds); optional. */
+  ledger?: MapLedger;
   /** Shift statistics for the stream pages; the engine makes its own (reading `explored`) when none is given. */
   shift?: ShiftTracker;
   /** Called once per death with the generation's final numbers, the last minute of telemetry and the recent actions. */
@@ -206,6 +211,9 @@ export class L1Engine {
       onAskL2: (wake) => this.onPlanWake(wake),
       onKill: (kind) => this.shift.recordKill(kind),
       inSafehouse: (state) => inSafehouse(state, this.policyStore.get().safehouse),
+      safehouse: () => this.policyStore.get().safehouse,
+      ...(deps.ledger ? { ledger: deps.ledger } : {}),
+      ...(this.options.body ? { body: this.options.body } : {}),
       onNote: (text) => this.feed.push("assistant", text, { tag: "task" }),
     });
   }
@@ -323,6 +331,7 @@ export class L1Engine {
       plan: this.dag.currentPlan,
       progress: this.dag.progress(),
       prefetch: options.prefetch,
+      ledger: this.deps.ledger ?? null,
     });
   }
 

@@ -16,8 +16,6 @@ import type {
   WalkReply,
   WalkRequest,
   ActiveMove,
-  AttackReply,
-  AttackRequest,
   BedsReply,
   ClickToStartReply,
   DismissTarget,
@@ -38,6 +36,13 @@ import type {
   InteractInvokeRequest,
   InteractOptionsReply,
   InteractOptionsRequest,
+  CtlIntentReply,
+  CtlIntentRequest,
+  CtlState,
+  DebugPerfReply,
+  FencesReply,
+  SectorsReply,
+  TopologyReply,
 } from "./bridge-types";
 
 export type BridgeErrorKind = "timeout" | "network" | "http" | "protocol";
@@ -197,10 +202,6 @@ export class BridgeClient implements BridgeApi {
   equipWeapon(itemId: number) {
     return this.request<EquipWeaponReply>("POST", "/action/equip_weapon", { itemId });
   }
-  attack(request: AttackRequest) {
-    // the bridge waits for the swing to resolve (up to 2.5 s) before answering
-    return this.request<AttackReply>("POST", "/action/attack", request, this.timeoutMs + 3_000);
-  }
   newSingleplayer(request: NewSingleplayerRequest) {
     return this.request<NewSingleplayerReply>("POST", "/debug/new_singleplayer", request, 30_000);
   }
@@ -236,11 +237,33 @@ export class BridgeClient implements BridgeApi {
   }
   craftStart(recipe: string, keyItemId?: number) {
     return this.request<CraftStartReply>("POST", "/craft/start", { recipe, ...(keyItemId !== undefined ? { keyItemId } : {}) });
-  }  safeLogout() {
+  }
+  safeLogout() {
     return this.request<QueuedReply>("POST", "/action/safe_logout", {});
+  }
+  ctlIntent(intent: CtlIntentRequest) {
+    return this.request<CtlIntentReply>("POST", "/ctl/intent", intent);
+  }
+  ctlRelease(reason = "release_requested") {
+    return this.request<CtlState>("POST", "/ctl/release", { reason });
+  }
+  ctlState() {
+    return this.request<CtlState>("GET", "/ctl/state");
+  }
+  topology(radius = 20) {
+    return this.request<TopologyReply>("GET", `/topology?radius=${clampRadius(radius, 45, 4)}`);
+  }
+  sectors(range = 20) {
+    return this.request<SectorsReply>("GET", `/sectors?range=${clampRadius(range, 40, 2)}`);
+  }
+  fences(radius = 16) {
+    return this.request<FencesReply>("GET", `/fences?radius=${clampRadius(radius, 40, 2)}`);
+  }
+  debugPerf() {
+    return this.request<DebugPerfReply>("GET", "/debug/perf");
   }
 }
 
-function clampRadius(radius: number, max = 12): number {
-  return Math.min(max, Math.max(1, Math.round(radius)));
+function clampRadius(radius: number, max = 12, min = 1): number {
+  return Math.min(max, Math.max(min, Math.round(radius)));
 }

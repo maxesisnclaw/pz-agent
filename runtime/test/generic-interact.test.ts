@@ -266,8 +266,8 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
     bridge.setZombies([hunter(9, BANDAGE_SAFE_RADIUS - 1.2)]);
     await until(() => wakes.length > 0, 1_500, "the wake");
     expect(wakes[0]!.whileThinking).toBe("bandage_now");
-    await until(() => bridge.called("walkTo").length > 0, 1_500, "the sprint");
-    expect(bridge.called("walkTo")[0]!.args).toMatchObject({ run: true });
+    await until(() => bridge.cerebellum.adopted.some((order) => order.stance === "peel_retreat"), 1_500, "the sprint");
+    expect(bridge.cerebellum.adopted.find((order) => order.stance === "peel_retreat")!.params).toMatchObject({ distance: 25 });
     expect(bridge.called("bandage")).toHaveLength(0);
   });
 

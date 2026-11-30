@@ -183,9 +183,13 @@ describe("a bleeding character always has cloth to tear (bridge 0.5.3)", () => {
   });
 });
 
+/** More standing zombies within five tiles than a pocket may hold (maxEngaged 3): the cerebellum's crowd fuse blows. */
+const crowd = () => [hunter(1, 1.0), hunter(2, PAIR_RADIUS - 0.4), hunter(3, 3.0), hunter(4, 3.6)];
+
 describe("zombie_2plus never inherits a stand-and-fight the author did not write", () => {
   const fightPlan = (extra: Record<string, unknown> = {}, on: Record<string, string> = {}) =>
-    ({ title: "守门", default_while_thinking: "shove_or_fight", nodes: [{ id: "n1", label: "迎战", action: { type: "fight_nearest" }, ...(Object.keys(on).length ? { on } : {}) }], ...extra });
+    ({ title: "守门", default_while_thinking: "shove_or_fight", nodes: [{ id: "n1", label: "迎战", action: { type: "combat", stance: "clear_pocket" }, ...(Object.keys(on).length ? { on } : {}) }], ...extra });
+
 
   test("compile: an unwritten zombie_2plus exit under a shove_or_fight default is ask_l2:kite_sprint and an unwritten bleeding exit is ask_l2:bandage_now, with notes; zombie_1 still fights", () => {
     const compiled = compilePlan(fightPlan());
@@ -219,19 +223,18 @@ describe("zombie_2plus never inherits a stand-and-fight the author did not write
 
   test("soak r3 generation 3: three zombies at the door, shove_or_fight default, nothing written for zombie_2plus → a sprint, no duel", async () => {
     const { bridge, exec, wakes, logs } = rig();
-    bridge.setZombies([hunter(1, 1.0), hunter(2, PAIR_RADIUS - 0.4), hunter(3, 3.0)]);
+    bridge.setZombies(crowd());
     exec.load(plan(fightPlan()));
     await until(() => wakes.length > 0, 3_000, "the wake");
     expect(wakes[0]).toMatchObject({ event: "zombie_2plus", whileThinking: "kite_sprint" });
-    expect(bridge.attacks).toHaveLength(0);
     const wake = logs.find((entry) => entry.event === "plan_wake_l2");
     expect(wake?.data).toMatchObject({ whileThinking: "kite_sprint", headStart: true });
-    await until(() => bridge.called("walkTo").some((call) => (call.args as { run?: boolean }).run === true), 2_000, "the sprint");
+    await until(() => bridge.cerebellum.adopted.some((order) => order.stance === "peel_retreat" && (order.params as { distance?: number }).distance === 25), 2_000, "the sprint");
   });
 
   test("an author that wants the duel with more than one writes it and gets it", async () => {
     const { bridge, exec, wakes } = rig();
-    bridge.setZombies([hunter(1, 1.0), hunter(2, PAIR_RADIUS - 0.4)]);
+    bridge.setZombies(crowd());
     exec.load(plan(fightPlan({}, { zombie_2plus: "ask_l2:shove_or_fight" })));
     await until(() => wakes.length > 0, 3_000, "the wake");
     expect(wakes[0]).toMatchObject({ event: "zombie_2plus", whileThinking: "shove_or_fight" });
@@ -239,7 +242,7 @@ describe("zombie_2plus never inherits a stand-and-fight the author did not write
 
   test("a held answer on a step that already ended on two zombies is a sprint, not a stand-still between them", async () => {
     const { bridge, exec, wakes } = rig();
-    bridge.setZombies([hunter(1, 1.0), hunter(2, PAIR_RADIUS - 0.4)]);
+    bridge.setZombies(crowd());
     exec.load(plan(fightPlan({}, { zombie_2plus: "ask_l2:hold_and_finish" })));
     await until(() => wakes.length > 0, 3_000, "the wake");
     expect(wakes[0]).toMatchObject({ event: "zombie_2plus", whileThinking: "kite_sprint" });
@@ -253,7 +256,6 @@ describe("zombie_2plus never inherits a stand-and-fight the author did not write
     await until(() => wakes.length > 1, 3_000, "the second wake");
     expect(wakes[1]).toMatchObject({ event: "zombie_2plus", whileThinking: "kite_sprint" });
     await sleep(50);
-    expect(bridge.attacks).toHaveLength(0);
   });
 
   test("a single zombie still gets the fight under the same default (nothing else changed)", async () => {
@@ -281,8 +283,8 @@ describe("the log keeps its own event name", () => {
 
   test("the daemon's wake log of the executor carries the plan event under data_event with the real name on top", async () => {
     const { bridge, exec, wakes, logs } = rig();
-    bridge.setZombies([hunter(1, 1.0), hunter(2, PAIR_RADIUS - 0.4)]);
-    exec.load(plan({ title: "守门", default_while_thinking: "kite_away", nodes: [{ id: "n1", action: { type: "fight_nearest" } }] }));
+    bridge.setZombies(crowd());
+    exec.load(plan({ title: "守门", default_while_thinking: "kite_away", nodes: [{ id: "n1", action: { type: "combat", stance: "clear_pocket" } }] }));
     await until(() => wakes.length > 0, 3_000, "the wake");
     const entry = logs.find((candidate) => candidate.event === "plan_wake_l2")!;
     const line = JSON.parse(logLine(entry.event, entry.data)) as Record<string, unknown>;

@@ -464,6 +464,16 @@ describe("stream page files", () => {
     });
   }
 
+  test("changelog.json (the version card's words): no engine words, no middle dots, no latin words, no secrets", () => {
+    const text = readFileSync(join(RUNTIME_ROOT, "changelog.json"), "utf8");
+    for (const banned of BANNED) expect(text).not.toMatch(banned);
+    expect(text).not.toMatch(/[\u00b7\u2022\u30fb]/);
+    expect(text).not.toMatch(/PZ_CONTROL_TOKEN|Bearer [A-Za-z0-9_-]{16,}/);
+    // what the viewer reads is Chinese: the only latin letters are the version numbers
+    const lines = (JSON.parse(text) as { releases: Array<{ items: string[]; summary: string }> }).releases.flatMap((release) => [...release.items, release.summary]);
+    for (const line of lines) expect(line).not.toMatch(/[A-Za-z]/);
+  });
+
   test("the real token from runtime/.env (when there is one) is in no page file", () => {
     const envFile = join(RUNTIME_ROOT, ".env");
     if (!existsSync(envFile)) return;
@@ -505,9 +515,9 @@ describe("stream page files", () => {
     expect(read("live.css")).toMatch(/html\s*{\s*font-size:\s*min\(1\.25vw,\s*2\.2222vh\)/);
     const sizes = [...css.matchAll(/font-size:\s*([\d.]+)rem/g)].map((match) => Number(match[1]));
     expect(Math.min(...sizes)).toBeGreaterThanOrEqual(0.7); // only the preview-only HUD labels are this small
-    // the biggest type on the page is the danmaku reply (25 px at 1920, 1.6667rem); everything else stays at or under 1.25rem
+    // the biggest type on the page is the danmaku reply (25 px at 1920, 1.6667rem), then the version card's two lines (20 px, 1.3333rem); everything else stays at or under 1.25rem
     expect(Math.max(...sizes)).toBeLessThanOrEqual(1.6667);
-    expect(sizes.filter((size) => size > 1.25)).toEqual([1.6667]);
+    expect(sizes.filter((size) => size > 1.25).sort()).toEqual([1.3333, 1.6667]);
     // top right: 290 px wide at 15 px type, 8 px from the top, 200 px from the right edge (10.4167% of 1920): right of it
     // the game's own speed strip (x 1750..1910, y 6..40) keeps every pixel; never anchored on the left
     expect(css).toMatch(/\.topbar\s*{[^}]*top:\s*0\.5333rem[^}]*right:\s*10\.4167%[^}]*width:\s*19\.3333rem/);

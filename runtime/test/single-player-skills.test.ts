@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { assessCombat, bestMeleeWeapon, ENGAGE_RADIUS, MIN_ENDURANCE } from "../src/skills/combat";
+import { bestMeleeWeapon } from "../src/skills/combat";
 import { rankBeds, shouldSleep } from "../src/skills/sleep";
 import type { PlayerState } from "../src/bridge-types";
 import { FakeBridge, HOME, item } from "./fake-bridge";
@@ -52,20 +52,4 @@ describe("single-player melee helpers", () => {
     expect(bestMeleeWeapon([crowbar, axe])!.item.id).toBe(axe.id);
   });
 
-  test("the engage boundaries: 1–2 zombies close, endurance, fatigue, health and a third one near", () => {
-    const base = { multiplayer: false, z: 0, endurance: 0.9, fatigue: 0.2, bodyHealth: 100 };
-    const one = player({ ...base, nearestZombies: [{ id: 1, distance: 2, x: 1, y: 0, floor: 0, targetsPlayer: true }] });
-    expect(assessCombat(one)).toMatchObject({ engage: true, reason: null });
-    const two = player({ ...base, nearestZombies: [...one.nearestZombies, { id: 2, distance: 2.5, x: 1, y: 1, floor: 0, targetsPlayer: true }] });
-    expect(assessCombat(two).engage).toBe(true);
-    const three = player({ ...base, nearestZombies: [...two.nearestZombies, { id: 3, distance: 2.8, x: 2, y: 1, floor: 0, targetsPlayer: true }] });
-    expect(assessCombat(three)).toMatchObject({ engage: false, reason: "too_many" });
-    const thirdNear = player({ ...base, nearestZombies: [...two.nearestZombies, { id: 4, distance: 8, x: 8, y: 0, floor: 0, targetsPlayer: false }] });
-    expect(assessCombat(thirdNear)).toMatchObject({ engage: false, reason: "third_zombie_near" });
-    expect(assessCombat(player({ ...base, endurance: MIN_ENDURANCE - 0.01, nearestZombies: one.nearestZombies })).reason).toBe("endurance");
-    expect(assessCombat(player({ ...base, fatigue: 0.9, nearestZombies: one.nearestZombies })).reason).toBe("fatigue");
-    expect(assessCombat(player({ ...base, bodyHealth: 30, nearestZombies: one.nearestZombies })).reason).toBe("hurt");
-    expect(assessCombat(player({ ...base, multiplayer: true, nearestZombies: one.nearestZombies })).reason).toBe("multiplayer");
-    expect(ENGAGE_RADIUS).toBe(3);
-  });
 });

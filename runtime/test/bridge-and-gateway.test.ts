@@ -48,15 +48,12 @@ describe("BridgeClient", () => {
     });
     await client.wearItem(4321);
     await client.walkTo({ x: 3, y: 4, minZombieClearance: 0, arrivalRadius: 0.4 });
-    await client.attack({ targetId: 9, mode: "stomp" });
     expect(seen.map((entry) => `${entry.method} ${entry.url}`)).toEqual([
       "POST http://bridge/action/wear_item",
       "POST http://bridge/action/walk_to",
-      "POST http://bridge/action/attack",
     ]);
     expect(JSON.parse(seen[0]!.body!)).toEqual({ itemId: 4321 });
     expect(JSON.parse(seen[1]!.body!)).toEqual({ x: 3, y: 4, minZombieClearance: 0, arrivalRadius: 0.4 });
-    expect(JSON.parse(seen[2]!.body!)).toEqual({ targetId: 9, mode: "stomp" });
   });
 
   test("bridge error replies become structured BridgeErrors carrying code, status and detail", async () => {

@@ -30,11 +30,18 @@
       </div>
     </header>
 
-    <!-- bottom right: one column, anchored in the corner; the danmaku reply card always floats 18 px above the AI card, whatever height that card has -->
+    <!-- bottom right: one column, anchored in the corner; the danmaku reply card always floats 18 px above the AI card, whatever height that card has.
+         The version card (approved v3) takes the same slot: it is only ever up when there is no danmaku reply to show. -->
     <div class="br-stack" id="br-stack">
       <section class="dm-card" id="dm-card" aria-label="弹幕回复" hidden>
         <p class="dm-q"><b class="dm-user" id="dm-user"></b><span class="dm-text" id="dm-text"></span></p>
         <p class="dm-a" id="dm-reply"></p>
+      </section>
+
+      <section class="cl-card" id="cl-card" aria-label="版本更新" hidden>
+        <p class="cl-head" id="cl-head"></p>
+        <div class="cl-items" id="cl-items"></div>
+        <p class="cl-prev" id="cl-prev"></p>
       </section>
 
     <section class="panel ai" id="panel-ai" aria-label="AI 操作面板">

@@ -1,4 +1,4 @@
-﻿// /overlay: the transparent layer over the game picture. Plain module, no build step.
+// /overlay: the transparent layer over the game picture. Plain module, no build step.
 import { TOKEN_KEY, connectLive, el, gameClockText, millionsText, moneyText, percentText, tokenFromLocation } from "./live.js";
 
 const STALE_MS = 9000;
@@ -206,8 +206,51 @@ export function renderDanmakuCard(doc, broadcast, now = Date.now()) {
   doc.getElementById("dm-reply").textContent = card.reply;
 }
 
+/** The version card is up for the first 25 s after the daemon started, then for 20 s of every 15 minutes. */
+export const CHANGELOG_FIRST_MS = 25000;
+export const CHANGELOG_EVERY_MS = 15 * 60 * 1000;
+export const CHANGELOG_SHOWN_MS = 20000;
+
+/** Whether the schedule has the version card up at `now` (`startedAt` is when the daemon started). */
+export function changelogScheduled(startedAt, now = Date.now()) {
+  if (!Number.isFinite(startedAt)) return false;
+  const elapsed = now - startedAt;
+  if (elapsed < 0) return false;
+  if (elapsed < CHANGELOG_FIRST_MS) return true;
+  return elapsed >= CHANGELOG_EVERY_MS && elapsed % CHANGELOG_EVERY_MS < CHANGELOG_SHOWN_MS;
+}
+
+/**
+ * The version card's content, or null when it must not be up: no release notes, not its time (unless `force`, the
+ * `?preview=1&changelog=1` screenshot mode), or a danmaku reply is showing — the two share one slot and are never stacked.
+ */
+export function changelogCard(broadcast, now = Date.now(), force = false) {
+  const log = broadcast?.changelog;
+  if (!log || !Array.isArray(log.items) || log.items.length === 0 || typeof log.version !== "string") return null;
+  if (danmakuCard(broadcast, now)) return null;
+  if (!force && !changelogScheduled(log.startedAt, now)) return null;
+  const prev = log.prev && typeof log.prev.version === "string" && typeof log.prev.summary === "string" ? `上一版 ${log.prev.version}　${log.prev.summary}` : null;
+  return { head: `${log.version}　${log.date ?? ""}`.trimEnd(), items: log.items.filter((item) => typeof item === "string" && item.trim() !== "").map((item) => item.trim()), prev };
+}
+
+/** Fills the version card, or hides it (`hidden`: out of the layout). Text only, never parsed as HTML. */
+export function renderChangelogCard(doc, broadcast, now = Date.now(), force = false) {
+  const box = doc.getElementById("cl-card");
+  if (!box) return;
+  const card = changelogCard(broadcast, now, force);
+  box.hidden = card === null;
+  if (!card) return;
+  doc.getElementById("cl-head").textContent = card.head;
+  const items = doc.getElementById("cl-items");
+  items.textContent = "";
+  for (const item of card.items) items.append(el(doc, "p", "cl-item", item));
+  const prev = doc.getElementById("cl-prev");
+  prev.textContent = card.prev ?? "";
+  prev.hidden = card.prev === null;
+}
+
 /** Paints one broadcast picture. `root` is the document; everything is plain text, nothing from the server is parsed as HTML. */
-export function renderOverlay(doc, broadcast, now = Date.now()) {
+export function renderOverlay(doc, broadcast, now = Date.now(), options = {}) {
   const body = doc.body;
   const hidden = broadcast.mode === "standby"; // the standby screen is up: nothing of the game may linger here
   body.dataset.mode = hidden ? "hidden" : broadcast.header.paused ? "human" : "ai";
@@ -219,10 +262,12 @@ export function renderOverlay(doc, broadcast, now = Date.now()) {
   $("ov-region").textContent = broadcast.header.region || "未知";
   if (hidden) {
     renderDanmakuCard(doc, { danmakuReply: null }, now);
+    renderChangelogCard(doc, { changelog: null }, now);
     return;
   }
 
   renderDanmakuCard(doc, broadcast, now);
+  renderChangelogCard(doc, broadcast, now, options.forceChangelog === true);
   renderVitals(doc, $("ov-vitals"), broadcast.vitals);
   renderVitals(doc, $("hm-vitals"), broadcast.vitals);
   renderCost(doc, broadcast.cost24h);
@@ -238,7 +283,10 @@ export function renderOverlay(doc, broadcast, now = Date.now()) {
 function start() {
   const doc = document;
   const note = doc.getElementById("ov-note");
-  if (new URLSearchParams(location.search).get("preview") === "1") doc.body.classList.add("preview");
+  const query = new URLSearchParams(location.search);
+  if (query.get("preview") === "1") doc.body.classList.add("preview");
+  // ?preview=1&changelog=1 keeps the version card up for a screenshot (a danmaku reply still has the slot first)
+  const forceChangelog = query.get("preview") === "1" && query.get("changelog") === "1";
   const token = tokenFromLocation(location.search, localStorage.getItem(TOKEN_KEY) || "");
   let lastAt = 0;
   let lastBroadcast = null;
@@ -253,7 +301,7 @@ function start() {
       lastAt = Date.now();
       note.hidden = true;
       lastBroadcast = data.broadcast;
-      renderOverlay(doc, data.broadcast);
+      renderOverlay(doc, data.broadcast, Date.now(), { forceChangelog });
     },
     onProblem: problem,
   });
@@ -261,9 +309,11 @@ function start() {
   setInterval(() => {
     if (lastAt && Date.now() - lastAt > STALE_MS) doc.body.dataset.mode = "hidden";
   }, 2000);
-  // the danmaku reply goes away 30 s after it was written even when no new picture arrives to say so
+  // the danmaku reply goes away 30 s after it was written, and the version card comes and goes on its schedule, even when no new picture arrives to say so
   setInterval(() => {
-    if (lastBroadcast) renderDanmakuCard(doc, lastBroadcast);
+    if (!lastBroadcast) return;
+    renderDanmakuCard(doc, lastBroadcast);
+    if (doc.body.dataset.mode === "ai") renderChangelogCard(doc, lastBroadcast, Date.now(), forceChangelog);
   }, 1000);
   // the little line under the active step follows the real box: a window resize moves it
   globalThis.addEventListener?.("resize", () => alignAnchor(doc));

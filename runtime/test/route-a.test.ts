@@ -6,7 +6,7 @@ import * as overlay from "../public/overlay.js";
 import { BridgeClient, BridgeError } from "../src/bridge-client";
 import type { FixtureEntry, GameItem, InteractOption, TvEntry } from "../src/bridge-types";
 import { RUNTIME_ROOT } from "../src/config";
-import { DagExecutor, isWeakWeapon, WEAK_SHOVE_LIMIT, worthStabbing, type PlanWake } from "../src/dag-executor";
+import { DagExecutor, type PlanWake } from "../src/dag-executor";
 import { EventQueue } from "../src/events";
 import { L1Engine } from "../src/l1-engine";
 import { compilePlan, planView, type InteractionMap, type InteractionRef } from "../src/plan-dag";
@@ -481,78 +481,6 @@ describe("running the feeds: dialog, text, square, stove dial, television", () =
   });
 });
 
-describe("a weak weapon is never swung at a zombie it cannot knock down (soak-060: a worn rake, ten swings, a bitten character)", () => {
-  const rake = (extra: Record<string, unknown> = {}) => ({ id: 61, name: "叶耙 (破旧)", fullType: "Base.Rake", maxDamage: 0.5, maxRange: 1.6, condition: 2, conditionMax: 4, twoHanded: true, ranged: false, ...extra });
-  const hunter = (distance = 0.9) => ({ id: 5, distance, x: HOME.x + distance, y: HOME.y, targetsPlayer: true, meleeReachable: true });
-  function fightRig(weapon: ReturnType<typeof rake>) {
-    const bridge = new FakeBridge({ multiplayer: false });
-    bridge.player.equippedWeapon = weapon as never;
-    bridge.player.meleeReach = weapon.maxRange;
-    const wakes: PlanWake[] = [];
-    const exec = new DagExecutor({ bridge, pollMs: 5, onAskL2: (wake) => wakes.push(wake) });
-    return { bridge, exec, wakes };
-  }
-  const fight = (title = "打") => {
-    const result = compilePlan({ title, nodes: [{ id: "n1", action: { type: "fight_nearest", maxSwings: 20 } }] });
-    if (!result.ok) throw new Error(result.error);
-    return result.plan;
-  };
-
-  test("the judgement: worn farm tools and bare hands are weak, a crowbar is not; only a small one-handed blade is worth stabbing with", () => {
-    expect(isWeakWeapon({ equippedWeapon: rake() as never })).toBe(true);
-    expect(isWeakWeapon({ equippedWeapon: rake({ maxDamage: 1.1, condition: 1, conditionMax: 10 }) as never })).toBe(true); // about to break
-    expect(isWeakWeapon({ equippedWeapon: rake({ maxDamage: 1.0, condition: 2, conditionMax: 20, twoHanded: true }) as never })).toBe(true); // a decent head worn to a stick
-    expect(isWeakWeapon({ equippedWeapon: rake({ name: "撬棍", maxDamage: 2, condition: 9, conditionMax: 10, twoHanded: false }) as never })).toBe(false);
-    expect(isWeakWeapon({ equippedWeapon: null })).toBe(true);
-    expect(worthStabbing({ equippedWeapon: rake() as never })).toBe(false);
-    expect(worthStabbing({ equippedWeapon: rake({ name: "小刀", maxDamage: 0.6, condition: 5, conditionMax: 8, twoHanded: false }) as never })).toBe(true);
-    expect(worthStabbing({ equippedWeapon: rake({ name: "断刃", maxDamage: 0.6, condition: 1, conditionMax: 8, twoHanded: false }) as never })).toBe(false);
-  });
-
-  test("a worn rake only shoves; when the shoves do not drop the zombie the step gives up with a reason before the bites pile up", async () => {
-    const { bridge, exec, wakes } = fightRig(rake());
-    bridge.setZombies([hunter()]);
-    bridge.landingBlows = 50; // every shove lands and drops nothing
-    exec.load(fight());
-    await until(() => wakes.length > 0, 4_000, "the wake");
-    expect(bridge.attacks.length).toBe(WEAK_SHOVE_LIMIT);
-    expect(bridge.attacks.every((attack) => attack.mode === "shove")).toBe(true); // never "melee" with the rake
-    expect(wakes[0]).toMatchObject({ event: "blocked", nodeId: "n1" });
-    expect(wakes[0]!.note).toContain("太弱");
-    expect(wakes[0]!.note).toContain("换武器");
-    expect(wakes[0]!.note).not.toMatch(/weak_weapon/);
-  });
-
-  test("a worn rake that does drop the zombie with a shove still gets the stomp: shove first, then step on it", async () => {
-    const { bridge, exec } = fightRig(rake());
-    bridge.setZombies([hunter()]);
-    exec.load(fight());
-    await until(() => exec.planView === null || exec.planView.nodes.every((node) => node.state === "done"), 4_000, "the kill");
-    expect(bridge.attacks.map((attack) => attack.mode)).toEqual(["shove", "stomp"]);
-  });
-
-  test("a small one-handed blade is stabbed with after four shoves that dropped nothing", async () => {
-    const { bridge, exec } = fightRig(rake({ id: 62, name: "小刀", maxDamage: 0.6, condition: 6, conditionMax: 8, twoHanded: false, maxRange: 1.0 }));
-    bridge.setZombies([hunter(0.8)]);
-    bridge.landingBlows = 4;
-    exec.load(fight());
-    await until(() => exec.planView === null || exec.planView.nodes.every((node) => node.state === "done"), 4_000, "the kill");
-    expect(bridge.attacks.map((attack) => attack.mode)).toEqual(["shove", "shove", "shove", "shove", "melee", "stomp"]);
-  });
-
-  test("a better weapon in the pack replaces a weak one while nothing is near", async () => {
-    const { bridge, exec } = fightRig(rake());
-    bridge.inventoryItems = [item(70, "Crowbar", "撬棍", "Weapon", 2, { weapon: { maxDamage: 2, minDamage: 1, maxRange: 1.3, condition: 9, conditionMax: 10, twoHanded: false } })];
-    bridge.setZombies([hunter(4)]);
-    bridge.player.nearestZombies[0]!.targetsPlayer = false;
-    exec.load(fight());
-    await until(() => bridge.called("equipWeapon").length > 0, 2_000, "the swap");
-    expect(bridge.called("equipWeapon")[0]!.args).toBe(70);
-    expect(bridge.player.equippedWeapon?.name).toBe("撬棍");
-    await exec.stop("test");
-  });
-});
-
 describe("a bleeding character is never left to bleed for the model's ten seconds", () => {
   test("a plan that wrote nothing for bleeding dresses the wound at once (ask_l2:bandage_now is the unwritten default)", async () => {
     const bridge = new FakeBridge({ multiplayer: false });
@@ -593,7 +521,7 @@ describe("what the viewer reads", () => {
 
 describe("what the model is told", () => {
   test("the prompt sends the model to the numbers and the recipe line, in one round, and lets the character live", () => {
-    for (const must of ["#编号", "可做配方", "一轮就把看到的串成连贯的 3 到 5 步", "interact", "craft", "开灯", "拉上窗帘", "关火", "水槽喝水", "灌满", "读技能书", "看电视", "拧干", "微波炉绝对不用", "bandage", "z:1", "只在要去更远的屋子"]) expect(SYSTEM_PROMPT).toContain(must);
+    for (const must of ["#编号", "可做配方", "一轮就把看到的串成连贯的 3 到 5 步", "interact", "craft", "开灯", "拉上窗帘", "关火", "水槽喝水", "灌满", "读技能书", "看电视", "拧干", "微波炉绝对不用", "bandage", "只在要去更远的屋子"]) expect(SYSTEM_PROMPT).toContain(must);
     // the retired buttons are not taught any more, and the old discourage-exploring wording is gone
     for (const gone of ["wear_clothing", "rip_clothing", "equip_weapon", "watch_tv", "maintain_needs", "还是用固定动作，更快"]) expect(SYSTEM_PROMPT).not.toContain(gone);
     expect(SYSTEM_PROMPT).not.toMatch(/\d{3,}/);

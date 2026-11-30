@@ -5,7 +5,7 @@ import { SUBMIT_PLAN_PARAMETERS } from "../src/l2-tools";
 import { compilePlan, DMN_ACTIONS, DMN_LABELS, resolveDmn, type DmnAction } from "../src/plan-dag";
 import { SYSTEM_PROMPT } from "../src/prompt";
 import * as overlay from "../public/overlay.js";
-import type { BuildingEntry, ZombieSighting } from "../src/bridge-types";
+import type { SectorEntry, ZombieSighting } from "../src/bridge-types";
 import { container, door, FakeBridge, HOME, item } from "./fake-bridge";
 import { sleep, until } from "./harness";
 
@@ -23,9 +23,11 @@ function rig(extra: Partial<DagExecutorDeps> = {}) {
   const exec = new DagExecutor({
     bridge,
     pollMs: 5,
+    body: { renewMs: 40, ttlMs: 400, pendingMs: 600 },
     onAskL2: (wake) => {
       wakes.push(wake);
-      wakeWalks.push(bridge.called("walkTo").length);
+      // how many orders had gone to the cerebellum when the thinking layer was asked
+      wakeWalks.push(bridge.called("ctlIntent").length);
     },
     log: (event, data) => logs.push({ event, data }),
     ...extra,
@@ -37,6 +39,11 @@ function rig(extra: Partial<DagExecutorDeps> = {}) {
 const quick = (dmn?: string, extra: Record<string, unknown> = {}) =>
   plan({ title: "走两步", ...(dmn ? { dmn } : {}), ...extra, nodes: [{ id: "n1", label: "走两步", action: { type: "move_to", x: HOME.x, y: HOME.y + 1 } }] });
 const inDmn = (exec: DagExecutor, label?: string): boolean => !!exec.planView?.dmnLabel && (label === undefined || exec.planView.dmnLabel === label);
+/** The orders the cerebellum really adopted (a renewal is not a new order), optionally of one stance. */
+const adopted = (bridge: FakeBridge, stance?: string) => bridge.cerebellum.adopted.filter((intent) => stance === undefined || intent.stance === stance);
+/** The eight sectors of `/sectors` with the given clear distances (N..NW), everything else open. */
+const sectorsOf = (clear: number[], zombies: Record<number, { count: number; nearest: number }> = {}): SectorEntry[] =>
+  (["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const).map((dir, index) => ({ dir, clearDist: clear[index]!, blockedBy: clear[index]! < 15 ? "wall" : "none", firstWallDist: null, lowFenceDist: null, doorDist: null, doorState: null, windowDist: null, indoorOutdoorToggleDist: null, zombies: zombies[index]?.count ?? 0, nearestZombie: zombies[index]?.nearest ?? null }));
 const hunter = (id: number, distance: number, extra: Partial<ZombieSighting> = {}) => ({ id, distance, x: HOME.x + distance, y: HOME.y, targetsPlayer: true, meleeReachable: true, ...extra });
 
 describe("dmn: the plan compiles it", () => {
@@ -135,65 +142,62 @@ describe("dmn: what the body does when the plan ends well", () => {
     expect(pickWearable({ backBag: null }, [big], new Set())?.id).toBe(31);
   });
 
-  test("cautious_drift outdoors: a slow walk away from the nearest zombie, never a run, never standing in the street", async () => {
+  test("cautious_drift outdoors: a slow smooth walk along the safest open heading, never a run, never standing in the street", async () => {
     const { bridge, exec } = rig();
     bridge.player.isOutside = true;
+    // east is where the zombie is, south and south-west are the most open wedges: the drift goes south
+    bridge.cerebellum.sectorData = sectorsOf([10, 3, 12, 2, 14, 13, 6, 4], { 2: { count: 1, nearest: 5 } });
     exec.load(quick("cautious_drift"));
     await until(() => inDmn(exec, "戒备移动"), 2_000, "the drift to start");
     bridge.setZombies([hunter(1, 12, { targetsPlayer: false })]); // past sight range: no event, only the drift
-    await until(() => bridge.called("walkTo").length > 1, 3_000, "the drift walk");
-    const walk = bridge.called("walkTo").at(-1)!.args as { x: number; run: boolean };
-    expect(walk.x).toBeLessThan(HOME.x);
-    expect(walk.run).toBe(false);
+    await until(() => adopted(bridge, "head").length > 0, 3_000, "the drift order");
+    const order = adopted(bridge, "head").at(-1)!;
+    expect(order.kind).toBe("navigate");
+    expect(order.anchor).toMatchObject({ dir: "S" });
+    expect(order.params).toMatchObject({ run: false });
+    expect(bridge.called("walkTo")).toHaveLength(0); // never the blind walk
   });
-
-  test("cautious_drift outdoors with nothing in sight: in towards the nearest wall", async () => {
+  test("cautious_drift outdoors with nothing in sight: it still moves, on the best open heading, a few tiles at a time", async () => {
     const { bridge, exec } = rig();
     bridge.player.isOutside = true;
-    bridge.buildingList = [{ buildingId: 1, defId: 1, residential: true, loaded: true, playerInside: false, roomTypes: {}, minX: HOME.x + 18, maxX: HOME.x + 28, minY: HOME.y - 4, maxY: HOME.y + 4, centerX: HOME.x + 23, centerY: HOME.y, distance: 0, distanceToCenter: 0, zombiesInside: 0, zombiesAround6: 0 } as unknown as BuildingEntry];
+    bridge.cerebellum.sectorData = sectorsOf([5, 12, 6, 6, 6, 6, 6, 6]);
     exec.load(quick("cautious_drift"));
-    await until(() => bridge.called("walkTo").length > 1, 3_000, "the walk to the wall");
-    const walk = bridge.called("walkTo").at(-1)!.args as { x: number };
-    expect(walk.x).toBeGreaterThan(HOME.x + 2);
+    await until(() => adopted(bridge, "head").length > 0, 3_000, "the drift order");
+    const order = adopted(bridge, "head")[0]!;
+    expect(order.anchor).toMatchObject({ dir: "NE", dist: 4 });
   });
-
-  test("cautious_drift outdoors already at a wall: no standing on the grass — slow watch-walk rounds that turn to a new heading each time and come back to where the idle began", async () => {
+  test("cautious_drift outdoors with every heading shut: no standing on the grass — slow watch-walk rounds that turn to a new heading each time", async () => {
     const { bridge, exec } = rig();
     bridge.player.isOutside = true;
-    const house = (centerX: number) => ({ buildingId: 1, defId: 1, residential: true, loaded: true, playerInside: false, roomTypes: {}, minX: centerX - 4, maxX: centerX + 4, minY: HOME.y - 4, maxY: HOME.y + 4, centerX, centerY: HOME.y, distance: 0, distanceToCenter: 0, zombiesInside: 0, zombiesAround6: 0 }) as unknown as BuildingEntry;
-    bridge.buildingList = [house(HOME.x + 6), house(HOME.x - 30)];
+    bridge.cerebellum.sectorData = sectorsOf([1, 1, 1, 1, 1, 1, 1, 1]);
     exec.load(quick("cautious_drift"));
     await until(() => inDmn(exec, "戒备移动"), 2_000, "the drift to start");
-    const before = bridge.called("walkTo").length;
-    await until(() => bridge.called("walkTo").length >= before + 4, 8_000, "the watch walk rounds");
-    const walks = bridge.called("walkTo").slice(before).map((call) => call.args as { x: number; y: number; run: boolean });
-    expect(walks.every((walk) => walk.run === false)).toBe(true); // never a run
-    const headings = new Set(walks.map((walk) => `${Math.sign(Math.round((walk.x - HOME.x) * 10))}${Math.sign(Math.round((walk.y - HOME.y) * 10))}`));
-    expect(headings.size).toBeGreaterThan(1); // the facing changes round to round
-    for (const walk of walks) expect(Math.hypot(walk.x - HOME.x, walk.y - HOME.y)).toBeLessThan(10); // on a leash around where it began
+    await until(() => adopted(bridge).filter((order) => order.stance === "head" || order.stance === "goto").length >= 5, 8_000, "the watch walk rounds");
+    const heads = adopted(bridge, "head");
+    expect(heads.every((order) => (order.params as { run?: boolean }).run === false)).toBe(true); // never a run
+    const dirs = new Set(heads.map((order) => (order.anchor as { dir: string }).dir));
+    expect(dirs.size).toBeGreaterThan(1); // the facing changes round to round
+    expect(heads.every((order) => (order.anchor as { dist: number }).dist <= 4.5)).toBe(true);
   });
-
   test("the idle watch-walk is on a leash: it turns back to where the idle began instead of wandering off", async () => {
     const { bridge, exec } = rig();
     bridge.player.isOutside = true;
+    bridge.cerebellum.sectorData = sectorsOf([1, 1, 1, 1, 1, 1, 1, 1]);
     exec.load(quick("cautious_drift"));
     await until(() => inDmn(exec, "戒备移动"), 2_000, "the drift to start");
-    await until(() => bridge.called("walkTo").length >= 10, 15_000, "ten rounds");
-    for (const call of bridge.called("walkTo").slice(1)) {
-      const walk = call.args as { x: number; y: number };
-      expect(Math.hypot(walk.x - HOME.x, walk.y - HOME.y)).toBeLessThan(9);
-    }
+    await until(() => adopted(bridge, "goto").length >= 2, 15_000, "the walk back to where the idle began");
+    // the way back is a goto to the spot the idle spell began at, and the character never ends far from it
+    const back = adopted(bridge, "goto").at(-1)!.anchor as { x: number; y: number };
+    expect(Math.hypot(back.x - HOME.x, back.y - HOME.y)).toBeLessThan(2);
+    expect(Math.hypot(bridge.player.x - HOME.x, bridge.player.y - HOME.y)).toBeLessThan(9);
   }, 30_000);
-
   test("tidy_home with nothing left to tidy: the character paces the room a little instead of standing", async () => {
     const { bridge, exec } = rig();
     bridge.player.isOutside = false;
     exec.load(quick("tidy_home"));
     await until(() => inDmn(exec, "顺手整理"), 2_000, "the tidy to start");
-    const before = bridge.called("walkTo").length;
-    await until(() => bridge.called("walkTo").length >= before + 3, 8_000, "the pacing");
-    const walk = bridge.called("walkTo").at(-1)!.args as { run: boolean };
-    expect(walk.run).toBe(false);
+    await until(() => adopted(bridge, "head").length >= 3, 8_000, "the pacing");
+    expect((adopted(bridge, "head").at(-1)!.params as { run: boolean }).run).toBe(false);
   });
   test("sit_rest sits down; stand_still does nothing at all", async () => {
     const sit = rig();
@@ -226,10 +230,12 @@ describe("dmn: what the body does when the plan ends well", () => {
   test("the end of the plan is the one wake: nothing asks for the next plan while the last step is still running, and the wake carries the default-mode action", async () => {
     const { bridge, exec, wakes, logs } = rig();
     bridge.doorList = [door("door:front", "door", HOME.x + 1, HOME.y, { open: true })];
-    bridge.walkMs = 300;
+    bridge.cerebellum.navMs = 300;
     exec.load(plan({ dmn: "tidy_home", nodes: [{ id: "n1", action: { type: "move_to", x: HOME.x + 3, y: HOME.y } }] }));
     await sleep(120);
-    expect(wakes).toHaveLength(0); // the last step is still walking: no pre-wake, no queued plan
+    expect(wakes).toHaveLength(0); // the last step is still walking (the cerebellum's lease is renewed meanwhile): no pre-wake, no queued plan
+    expect(bridge.called("ctlIntent").length).toBeGreaterThan(1); // renewals, not new orders
+    expect(adopted(bridge, "goto")).toHaveLength(1);
     await until(() => wakes.length > 0, 2_000, "the end-of-plan wake");
     expect(wakes[0]).toMatchObject({ event: "ok", nodeId: "n1", dmn: "tidy_home" });
     await until(() => bridge.called("doorToggle").length > 0, 2_000, "the body busy while the model thinks");
@@ -261,19 +267,22 @@ describe("dmn: a new plan takes over at once", () => {
     expect(wakes).toHaveLength(1); // only the one end-of-plan wake
   });
 
-  test("a plan that arrives in the middle of a walk-away drift is not waited for: the drift's walk is cut", async () => {
+  test("a plan that arrives in the middle of a drift is not waited for: the drift's order gives the hand back and the new step starts", async () => {
     const { bridge, exec } = rig();
     bridge.player.isOutside = true;
-    bridge.walkMs = 2_000;
+    bridge.cerebellum.navMs = 2_000;
     exec.load(quick("cautious_drift"));
     await until(() => inDmn(exec), 3_000, "the drift");
     bridge.setZombies([hunter(1, 12, { targetsPlayer: false })]);
-    await until(() => bridge.called("walkTo").length > 1, 3_000, "the long drift walk");
+    await until(() => adopted(bridge, "head").length > 0, 3_000, "the long drift walk");
     const at = Date.now();
     bridge.doorList = [door("door:front", "door", HOME.x + 1, HOME.y, { open: true })];
     exec.load(plan({ nodes: [{ id: "m1", action: { type: "door", key: "door:front", op: "close" } }] }));
     await until(() => bridge.called("doorToggle").length > 0, 1_500, "the new plan");
     expect(Date.now() - at).toBeLessThan(700);
+    // the timed step does not run with the hand held: the drift's order was released first
+    expect(bridge.cerebellum.releases.length).toBeGreaterThan(0);
+    expect(bridge.cerebellum.intent).toBeNull();
   });
 });
 
@@ -286,7 +295,7 @@ describe("dmn: the emergency floor holds while it runs", () => {
     await until(() => wakes.length > 1, 2_000, "the second wake");
     expect(wakes[1]).toMatchObject({ event: "zombie_1", source: "live", whileThinking: "shove_or_fight" });
     expect(wakes[1]!.note).toContain("坐下歇口气");
-    await until(() => bridge.attacks.length > 0, 2_000, "the body to fight");
+    await until(() => adopted(bridge, "clear_pocket").length > 0, 2_000, "the body to fight");
     expect(exec.planView?.dmnLabel ?? null).toBeNull();
     expect(bridge.called("sitRest").some((call) => call.args === false)).toBe(true);
   });
@@ -314,7 +323,7 @@ describe("dmn: the emergency floor holds while it runs", () => {
     expect(inDmn(exec)).toBe(true);
   });
 
-  test("two zombies close in during it: a sprint away, and the model told once the sprint has started", async () => {
+  test("two zombies close in during it: a sprint away (the cerebellum retreats far), and the model told once the sprint has started", async () => {
     const { bridge, exec, wakes, wakeWalks } = rig();
     exec.load(quick("stand_still", { default_while_thinking: "kite_away" }));
     await until(() => inDmn(exec), 2_000, "the DMN");
@@ -322,8 +331,9 @@ describe("dmn: the emergency floor holds while it runs", () => {
     await until(() => wakes.length > 1, 3_000, "the second wake");
     expect(wakes[1]).toMatchObject({ event: "zombie_2plus", whileThinking: "kite_sprint" });
     expect(wakeWalks[1]).toBeGreaterThanOrEqual(1); // the sprint was already under way when the model was asked
-    const run = bridge.called("walkTo").find((call) => (call.args as { run?: boolean }).run === true);
-    expect(run).toBeDefined();
+    const sprint = adopted(bridge, "peel_retreat")[0];
+    expect(sprint).toBeDefined();
+    expect(sprint!.params).toMatchObject({ distance: 25 });
   });
 });
 
@@ -378,10 +388,9 @@ describe("a crowd is met earlier: the second zombie is answered while it is stil
     bridge.setZombies([hunter(1, 1.2), hunter(2, 3.6)]);
     await until(() => wakes.length > 0, 2_000, "the wake");
     expect(wakes[0]).toMatchObject({ event: "zombie_2plus", source: "live", whileThinking: "kite_sprint" });
-    await until(() => bridge.called("walkTo").length > 0, 1_000, "the sprint");
-    expect((bridge.called("walkTo")[0]!.args as { run: boolean }).run).toBe(true);
+    await until(() => adopted(bridge, "peel_retreat").length > 0, 1_000, "the sprint");
+    expect(adopted(bridge, "peel_retreat")[0]!.params).toMatchObject({ distance: 25 });
   });
-
   test("a second one at 4.3 tiles, or one already on the ground, is still the one-zombie case", async () => {
     for (const second of [hunter(2, 4.3), hunter(2, 3.0, { knockedDown: true })]) {
       const { bridge, exec, wakes } = rig();
@@ -393,13 +402,13 @@ describe("a crowd is met earlier: the second zombie is answered while it is stil
     }
   });
 
-  test("fight_nearest hands a crowd over at the longer radius, with no swing spent on the first one", async () => {
+  test("a combat step takes a pair itself (no early hand-over); a crowd past what the cerebellum will take blows its fuse and ends the step as zombie_2plus", async () => {
     const { bridge, exec, wakes } = rig();
-    bridge.setZombies([hunter(1, 1.0), hunter(2, PAIR_RADIUS - 0.2, { x: HOME.x, y: HOME.y + PAIR_RADIUS - 0.2 })]);
-    exec.load(plan({ default_while_thinking: "kite_away", nodes: [{ id: "n1", action: { type: "fight_nearest" }, on: { zombie_2plus: "ask_l2:kite_away" } }] }));
+    bridge.setZombies([hunter(1, 1.0), hunter(2, PAIR_RADIUS - 0.2, { x: HOME.x, y: HOME.y + PAIR_RADIUS - 0.2 }), hunter(3, 2.5), hunter(4, 3.0)]);
+    exec.load(plan({ default_while_thinking: "kite_away", nodes: [{ id: "n1", action: { type: "combat", stance: "clear_pocket" }, on: { zombie_2plus: "ask_l2:kite_away" } }] }));
     await until(() => wakes.length > 0, 3_000, "the wake");
-    expect(wakes[0]).toMatchObject({ event: "zombie_2plus", whileThinking: "kite_sprint" });
-    expect(bridge.attacks).toHaveLength(0);
+    expect(wakes[0]).toMatchObject({ event: "zombie_2plus", whileThinking: "kite_sprint", source: "result" });
+    expect(wakes[0]!.note).toContain("围上来的僵尸太多");
   });
 });
 
