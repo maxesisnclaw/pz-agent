@@ -10,7 +10,8 @@
  */
 
 import type { BridgeApi, DoorEntry, FixtureEntry, GameItem, PlayerState, ZombieSighting } from "./bridge-types";
-import { EVENT_LABELS, planView, type CompiledPlan, type PlanProgress, type WhileThinkingAction, WHILE_THINKING_LABELS } from "./plan-dag";
+import { EVENT_LABELS, planView, type CompiledPlan, type InteractionRef, type PlanProgress, type WhileThinkingAction, WHILE_THINKING_LABELS } from "./plan-dag";
+import { prefetchNative, skippedPrefetch, type PrefetchedFixture, type PrefetchedItemGroup, type PrefetchOptions, type PrefetchResult, type PrefetchStats, type RefEntry } from "./prefetch";
 import { isUsableBandage } from "./items";
 import type { Safehouse } from "./policy";
 import { bleedingParts, distance2d, gameDayOf, inSafehouse, isWalledOff, round, untreatedWounds, weightRatio } from "./world";
@@ -22,13 +23,22 @@ export interface SituationOptions {
   /** The plan being walked, so the picture can say where it stopped and why. */
   plan?: CompiledPlan | null;
   progress?: Partial<PlanProgress> | null;
+  /**
+   * Read the game's own menus of what the character carries and stands next to, and give every usable entry a short `#number`
+   * (default on; only ever done while the character is safe). `false` = look only (the cheap re-read a plan is checked against).
+   */
+  prefetch?: boolean | PrefetchOptions;
 }
 
 export interface Situation {
   /** The compact text handed to the thinking layer. */
   text: string;
   /** Everything a plan may legitimately reference. */
-  knownKeys: { doors: string[]; windows: string[]; containers: string[]; items: number[] };
+  knownKeys: { doors: string[]; windows: string[]; containers: string[]; items: number[]; /** Every short `#number` this picture shows. */ interactionRefs: string[]; /** The floor the character stands on. */ floor?: number };
+  /** What each short `#number` of the text stands for (target, path, fn, the game's own label, class). */
+  interactions: Map<string, InteractionRef>;
+  /** What the menu prefetch cost and why it did not run (`combat`, `cursor`, `asleep`, `paused`, `off`). */
+  prefetch: PrefetchStats;
   zombies: { reachable: number; hunting: number; walled: number; total: number };
   /** Raw replies, for tools that need the pieces (`inspect_surroundings`). */
   raw: {
@@ -120,6 +130,8 @@ const FIXTURE_LABELS: Record<string, string> = {
   washer: "洗衣机",
   dryer: "烘干机",
   generator: "发电机",
+  tv: "电视",
+  bed: "床",
 };
 
 /** The functional furniture around, each with the exact tile `discover_interactions` takes as x、y. */
@@ -143,7 +155,7 @@ export function clothingGaps(state: PlayerState, items: GameItem[], inventoryKno
 }
 
 /**
- * Dressings and tearable garments within two tiles of the character, corpses and boxes included: what `maintain_needs`
+ * Dressings and tearable garments within two tiles of the character, corpses and boxes included: what `bandage`
  * would take when the character bleeds with nothing to dress with. Costs one extra look, only asked while it matters.
  */
 async function nearbyDressingSupplies(bridge: BridgeApi): Promise<string[]> {
@@ -159,6 +171,68 @@ async function nearbyDressingSupplies(bridge: BridgeApi): Promise<string[]> {
     }
   }
   return names;
+}
+
+/** How close a zombie that can reach the character, or is after it, makes the picture a fight and not a look around. */
+export const PREFETCH_DANGER_RADIUS = 6;
+
+/**
+ * Whether the game's own menus may be read now: only while the character is safe. A zombie within six tiles that a swing could
+ * reach, or that is hunting the character, an active placement cursor (building a menu cancels it), a sleeping character and a
+ * missing state all skip it, at no cost at all.
+ */
+export function prefetchVerdict(state: PlayerState | null, zombies: ZombieSighting[], option: boolean | PrefetchOptions | undefined): string | null {
+  if (option === false) return "off";
+  if (!state) return "no_state";
+  if (zombies.some((zombie) => zombie.distance <= PREFETCH_DANGER_RADIUS && (meleeReachableFor(state, zombie) || zombie.targetsPlayer === true))) return "combat";
+  if (state.placementCursor) return "cursor";
+  if (state.isAsleep) return "asleep";
+  return null;
+}
+
+const refText = (refs: RefEntry[]): string => refs.map((entry) => `${entry.ref} ${entry.label}${entry.needs === "oven" ? "（可带 oven）" : ""}`).join(" / ");
+
+/** What a carried or worn thing is, in the few words that decide what to do with it. */
+function groupHints(group: PrefetchedItemGroup): string[] {
+  const item = group.first;
+  const hints: string[] = [];
+  const wearable = item.clothing?.bodyLocation !== undefined || item.bag?.canBeEquipped !== undefined;
+  if (wearable) hints.push(group.worn ? "已穿" : "未穿");
+  else if (group.worn) hints.push("手持");
+  if (group.sealed) hints.push("未开封");
+  if (group.empty) hints.push("空容器");
+  if (group.wet) hints.push("潮湿");
+  if (item.book || item.category === "Literature") hints.push("书");
+  return hints;
+}
+
+/** `辣椒罐头（编号 88）：#1 开罐`, one line per kind of thing that has something to do. */
+export function itemRefLines(groups: PrefetchedItemGroup[]): string[] {
+  const lines: string[] = [];
+  for (const group of groups) {
+    if (group.refs.length === 0) continue;
+    const hints = groupHints(group);
+    const ids = group.ids.slice(0, MAX_IDS_SHOWN).join("／") + (group.ids.length > MAX_IDS_SHOWN ? "…" : "");
+    lines.push(` - ${itemName(group.first)}${group.ids.length > 1 ? ` ×${group.ids.length}` : ""}${hints.length > 0 ? `〔${hints.join("、")}〕` : ""}（编号 ${ids}）：${refText(group.refs)}`);
+  }
+  return lines;
+}
+
+/** `水槽（2156,6089，有水）：#8 饮用 / #9 灌满水瓶`, the furniture around with what the game offers on it. */
+export function fixtureRefLines(fixtures: PrefetchedFixture[]): string[] {
+  const lines: string[] = [];
+  for (const fixture of fixtures) {
+    if (fixture.refs.length === 0) continue;
+    const name = /[\u4e00-\u9fff]/.test(fixture.name) ? fixture.name : FIXTURE_LABELS[fixture.kind] ?? fixture.name;
+    lines.push(` - ${name}（${fixture.x},${fixture.y}${fixture.state ? `，${fixture.state}` : ""}，${meters(fixture.distance)}）：${refText(fixture.refs)}`);
+  }
+  return lines;
+}
+
+/** `可做配方：RipSheets（撕碎布条）、MakeNewspaperHat（制作报纸帽）…`: the name goes into `craft.recipe`. */
+export function recipeLine(recipes: PrefetchResult["recipes"]): string | null {
+  if (recipes.length === 0) return null;
+  return `可做配方（写进 craft 的 recipe 的是前面的名字）：${recipes.map((recipe) => `${recipe.name}（${recipe.displayName}）`).join("、")}`;
 }
 
 /**
@@ -196,6 +270,14 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
   const walled = zombies.filter((zombie) => isWalledOff(zombie));
   const nearby = zombies.filter((zombie) => zombie.distance <= 20 && !walled.includes(zombie));
 
+  // the game's own menus, read only while the character is safe: a fight pays nothing for them, not even a word in the picture
+  const verdict = prefetchVerdict(state, zombies, options.prefetch);
+  const pre: PrefetchResult = verdict
+    ? skippedPrefetch(verdict)
+    : await prefetchNative(bridge, { items, fixtures, tvs, beds }, typeof options.prefetch === "object" ? options.prefetch : {});
+  // what has a numbered line below is not named twice: only the things whose menu really was read
+  const readIds = new Set<number>(pre.items.flatMap((group) => group.ids));
+
   const lines: string[] = [];
   if (state) {
     const where = state.isOutside ? "室外" : state.roomName ? `室内（${state.roomName}）` : "室内";
@@ -222,9 +304,10 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     const gaps = clothingGaps(state, items, inventoryResult !== null);
     const worn = items.filter((item) => item.equipped).map(itemName);
     lines.push(`衣着：${worn.length > 0 ? `已穿 ${worn.slice(0, 5).join("、")}` : "身上没穿什么"}${gaps.length > 0 ? `；${gaps.join("、")}` : ""}`);
-    const carriedWeapons = items.filter((item) => item.weapon && !item.weapon.ranged && !item.equipped).slice(0, 3);
+    // without the menus (a fight, a look-only read) the plain lists of what could be swapped or put on stay as they were
+    const carriedWeapons = items.filter((item) => item.weapon && !item.weapon.ranged && !item.equipped && !readIds.has(item.id)).slice(0, 3);
     if (carriedWeapons.length > 0) lines.push(`能换的武器：${carriedWeapons.map((item) => `${item.name}（编号 ${item.id}）`).join("、")}`);
-    const wearable = items.filter((item) => (item.clothing?.bodyLocation || item.bag) && !item.equipped).slice(0, 4);
+    const wearable = items.filter((item) => (item.clothing?.bodyLocation || item.bag?.canBeEquipped) && !item.equipped && !readIds.has(item.id)).slice(0, 4);
     if (wearable.length > 0) lines.push(`能穿的衣物：${wearable.map((item) => `${item.name}（编号 ${item.id}）`).join("、")}`);
     // A wound cannot be bandaged with a curtain: the game decides from the item's own medical flag, so the picture has
     // to say which carried things can actually be applied (found live 2026-11-29: seven bandage plans in a row, each
@@ -236,7 +319,7 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     if (bandages.length > 0) lines.push(`敷料：随身 ${bandages.map((item) => `${item.name}（编号 ${item.id}）`).join("、")}`);
     else if (bleeding.length > 0 || wounds.length > 0) {
       // Found live 2026-11-29 (soak r3): two characters bled to death wearing cotton shirts with a corpse in clothes at their
-      // feet, because this line said a worn garment could not be torn. maintain_needs now strips and tears it (or takes a
+      // feet, because this line said a worn garment could not be torn. the bandage step now strips and tears it (or takes a
       // dressing / garment from a corpse or box within two tiles), so the picture says so instead of sending the model away.
       const wornRippable = items.filter((item) => item.rippableWorn !== undefined && item.equipped && !item.favorite);
       const nearbySupplies = await nearbyDressingSupplies(bridge);
@@ -246,7 +329,7 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
       if (wornRippable.length > 0) ways.push(`身上穿着能脱下来撕的棉布衣服（${wornRippable.slice(0, 3).map((item) => `${item.name}，编号 ${item.id}`).join("、")}）`);
       lines.push(
         ways.length > 0
-          ? `敷料：随身没有绷带；${ways.join("；")}。危急时直接 maintain_needs{bandage:true}：它会自己先撕备用布、再扒脚边尸体/箱子里的敷料和衣服、最后脱下身上最不要紧的衣服（袜子/内衣/T恤/衬衫，不脱鞋）撕成碎布条再包扎，不用干等，也可以先交一步 rip_clothing`
+          ? `敷料：随身没有绷带；${ways.join("；")}。危急时直接交 bandage 这一步（或在分支上挂 bleeding: ask_l2:bandage_now）：它会自己先撕备用布、再扒脚边尸体/箱子里的敷料和衣服、最后脱下身上最不要紧的衣服（袜子/内衣/T恤/衬衫，不脱鞋）撕成碎布条再包扎，不用干等`
           : "敷料：随身没有绷带，身上也没有能脱能撕的棉布衣服，脚边也没有现成的；去柜子里翻绷带、布条、床单或备用衣物",
       );
     }
@@ -255,9 +338,19 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     // invisible here, so the thinking layer never saw an itemId to hand to discover_interactions (soak 2026-11-30).
     // A damp garment is also named here (with 〔潮湿〕) even when it is in the wearable / tearable list: wringing it out is a native interaction.
     const shownElsewhere = new Set<number>([...carriedWeapons, ...wearable, ...bandages, ...rippable.slice(0, 4)].filter((item) => itemHint(item) !== "潮湿").map((item) => item.id));
+    // everything whose menu was read is told in the numbered list below (even when it had nothing to offer)
+    for (const id of readIds) shownElsewhere.add(id);
     const other = otherCarriedItems(items, shownElsewhere);
-    otherItemIds = other.ids;
-    if (other.text) lines.push(`随身其他物品（想知道能做什么：discover_interactions 传 itemId）：${other.text}`);
+    otherItemIds = [...other.ids, ...pre.items.flatMap((group) => group.ids)];
+    const itemLines = itemRefLines(pre.items);
+    if (itemLines.length > 0) {
+      lines.push("随身物品（括号里是物品编号；#号是这一轮现成能做的事，要做就写 {\"type\":\"interact\",\"ref\":\"#n\"}，下一轮的编号会重排，别抄旧的）：");
+      lines.push(...itemLines);
+    }
+    // read, but the game offers nothing to do with them: they are still named, so the character knows it carries them
+    const idle = pre.items.filter((group) => group.refs.length === 0 && !group.worn);
+    if (idle.length > 0) lines.push(`随身还有（没有现成操作）：${idle.slice(0, 8).map((group) => `${itemName(group.first)}${group.ids.length > 1 ? ` ×${group.ids.length}` : ""}`).join("、")}`);
+    if (other.text) lines.push(`随身其他物品（没预读菜单，想知道能做什么：discover_interactions 传 itemId）：${other.text}`);
     const bitten = (state.injuries ?? []).filter((injury) => injury.bitten);
     if (bitten.length > 0) {
       lines.push(`致命：${bitten.map((injury) => injury.part).join("、")} 被咬了（这个难度下被咬必死）。别坐在屋里干等：拿武器出门，打怪、探图、搜刮，拼到最后一口气，把地图和打法经验留给下一代`);
@@ -293,8 +386,20 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
 
   if (beds.length > 0) lines.push(`床：${beds.slice(0, 3).map((bed) => `${bed.objectKey}（${bed.bedType}，${meters(bed.distance)}${bed.inside ? "，室内" : "，室外"}）`).join("、")}`);
   if (tvs.length > 0) lines.push(`电视：${tvs.slice(0, 2).map((tv) => `${tv.objectKey}（${meters(tv.distance)}${tv.powered ? "，通电" : "，没电"}）`).join("、")}`);
-  const fixturesText = fixtureLine(fixtures);
-  if (fixturesText) lines.push(fixturesText);
+  {
+    const fixtureLines = fixtureRefLines(pre.fixtures);
+    if (fixtureLines.length > 0) {
+      lines.push("附近设施（#号同样直接写 interact 的 ref；开着的灶、灯用完记得关）：");
+      lines.push(...fixtureLines);
+    }
+    // plain fixtures that did not get a menu read keep the older way of being named
+    const readTiles = new Set(pre.fixtures.map((fixture) => `${fixture.x},${fixture.y}`));
+    const unread = fixtures.filter((fixture) => !readTiles.has(`${Math.floor(fixture.x)},${Math.floor(fixture.y)}`));
+    const unreadText = fixtureLine(unread);
+    if (unreadText) lines.push(unreadText);
+    const recipes = recipeLine(pre.recipes);
+    if (recipes) lines.push(recipes);
+  }
   if (buildings.length > 0) {
     const nearest = buildings.slice(0, 3).map((building) => `${building.residential ? "民宅" : "建筑"} ${meters(building.distance)}${building.loaded ? "" : "（没加载）"}，里面 ${building.zombiesInside} 只，附近 ${building.zombiesAround6} 只，${building.entrances.doorsUnlocked} 门没锁、${building.entrances.windowsClimbable} 窗可翻`);
     lines.push(`周边：${buildings.length} 栋；${nearest.join("；")}`);
@@ -316,11 +421,15 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     windows: doors.filter((door) => door.type === "window").map((door) => door.objectKey),
     containers: containers.map((container) => container.containerKey),
     items: [...new Set([...otherItemIds, ...items.map((item) => item.id), ...containers.flatMap((container) => container.items.map((item) => item.id))])].slice(0, 60),
+    interactionRefs: [...pre.interactions.keys()],
+    ...(state ? { floor: state.z } : {}),
   };
 
   return {
     text: lines.join("\n"),
     knownKeys,
+    interactions: pre.interactions,
+    prefetch: pre.stats,
     zombies: { reachable: reachable.length, hunting: hunting.length, walled: walled.length, total: zombies.length },
     raw: {
       state,

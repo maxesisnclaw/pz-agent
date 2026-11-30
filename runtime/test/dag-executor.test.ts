@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { DagExecutor, type PlanWake } from "../src/dag-executor";
 import { EventQueue } from "../src/events";
 import { L1Engine } from "../src/l1-engine";
-import { compilePlan } from "../src/plan-dag";
+import type { InteractOption } from "../src/bridge-types";
+import { compilePlan, type InteractionMap } from "../src/plan-dag";
 import { PolicyStore } from "../src/policy";
 import { door, FakeBridge, HOME, item } from "./fake-bridge";
 import { sleep, until } from "./harness";
@@ -20,6 +21,13 @@ function rig(bridge = new FakeBridge({ multiplayer: false })) {
   const exec = new DagExecutor({ bridge, pollMs: 5, onAskL2: (wake) => wakes.push(wake), onNote: (text) => notes.push(text), onKill: (kind) => kills.push(kind) });
   return { bridge, exec, wakes, notes, kills };
 }
+
+/** The game's own "wear it" entry for item `id`, as the fake menus list it (number `#1` of the picture L2 was shown). */
+const wearMenu = (id: number): { fn: string; entry: InteractOption; refs: InteractionMap } => {
+  const fn = "ISInventoryPaneContextMenu.onWearItems";
+  const entry: InteractOption = { path: [1], label: "穿上", fn, class: "direct", available: true, reason: null, children: [] };
+  return { fn, entry, refs: new Map([["#1", { target: { kind: "item" as const, itemId: id }, path: [1], fn, label: "穿上", class: "direct" }]]) };
+};
 
 const frontDoor = (extra: Partial<ReturnType<typeof door>> = {}) => door("door:front", "door", HOME.x + 1, HOME.y, extra);
 
@@ -220,16 +228,22 @@ describe("plan executor: the player-level actions", () => {
     expect(kills).toEqual(["solo"]);
   });
 
-  test("clothing: the first wearable item on the character is worn", async () => {
+  test("clothing: wearing something is the game's own menu entry, written as the #number the thinking layer saw", async () => {
     const { bridge, exec } = rig();
     const shirt = item(2, "Shirt", "Shirt", "Clothing", 0.2, { clothing: { bodyLocation: "Torso" } });
     bridge.inventoryItems = [shirt];
-    exec.load(plan({ nodes: [{ action: { type: "wear_clothing" }, label: "穿上衣" }] }));
+    const wear = wearMenu(shirt.id);
+    bridge.interactMenus.set("item:2", [wear.entry]);
+    bridge.interactEffects.set(wear.fn, () => {
+      bridge.inventoryItems[0]!.equipped = true;
+    });
+    bridge.interactQueues.set(wear.fn, { type: "ISWearClothing", ms: 40 });
+    exec.load(plan({ nodes: [{ action: { type: "interact", ref: "#1" } }] }, { interactions: wear.refs }));
     await until(() => settled(exec), 3_000, "the plan");
-    expect(bridge.called("wearItem")[0]!.args).toBe(shirt.id);
+    expect(bridge.called("interactInvoke")[0]!.args).toMatchObject({ target: { kind: "item", itemId: 2 }, path: [1], expectFn: wear.fn });
+    expect(bridge.called("wearItem")).toHaveLength(0); // not the old button
     expect(bridge.inventoryItems[0]!.equipped).toBe(true);
   });
-
   test("a door is locked from the inside, never from the street", async () => {
     const { bridge, exec } = rig();
     bridge.doorList = [frontDoor({ insideSquare: { x: HOME.x + 1, y: HOME.y, z: 0 } })];
@@ -307,7 +321,7 @@ describe("plan executor: why a step was refused", () => {
     exec.load(
       plan({
         title: "包一下",
-        nodes: [{ id: "n1", label: "用布包扎右臂", action: { type: "maintain_needs", bandage: true, eat: false, drink: false } }],
+        nodes: [{ id: "n1", label: "用布包扎右臂", action: { type: "bandage" } }],
       }),
     );
     await until(() => wakes.length > 0, 2_000, "the thinking layer to be woken");
@@ -324,7 +338,7 @@ describe("plan executor: why a step was refused", () => {
     exec.load(
       plan({
         title: "拿布止血",
-        nodes: [{ id: "n1", label: "包扎右臂", action: { type: "maintain_needs", bandage: true, eat: false, drink: false } }],
+        nodes: [{ id: "n1", label: "包扎右臂", action: { type: "bandage" } }],
       }),
     );
     await until(() => wakes.length > 0, 2_000, "the wake");
@@ -473,9 +487,12 @@ describe("plan executor: hold_and_finish never holds a minutes-long step against
   test("a step that is nearly done is still held: a short step keeps hold_and_finish", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [item(2, "Shirt", "Shirt", "Clothing", 0.2, { clothing: { bodyLocation: "Torso" } })];
+    const wear = wearMenu(2);
+    bridge.interactMenus.set("item:2", [wear.entry]);
+    bridge.interactQueues.set(wear.fn, { type: "ISWearClothing", ms: 200 });
     bridge.setZombies([{ id: 1, distance: 1.2, x: HOME.x + 1.2, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
-    exec.load(plan({ nodes: [{ id: "n1", label: "穿上衣", action: { type: "wear_clothing" }, on: { zombie_1: "ask_l2:hold_and_finish" } }] }));
-    await until(() => bridge.called("wearItem").length > 0, 1_500, "the shirt");
+    exec.load(plan({ nodes: [{ id: "n1", label: "穿上衣", action: { type: "interact", ref: "#1" }, on: { zombie_1: "ask_l2:hold_and_finish" } }] }, { interactions: wear.refs }));
+    await until(() => bridge.called("interactInvoke").length > 0, 1_500, "the shirt");
     await until(() => wakes.length > 0, 1_500, "the wake");
     expect(wakes[0]).toMatchObject({ event: "zombie_1", whileThinking: "hold_and_finish" });
   });

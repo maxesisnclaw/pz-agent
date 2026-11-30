@@ -59,22 +59,19 @@ const ACTION_GRAMMAR = [
   "fight_nearest{maxSwings?,targetId?} 打最近的僵尸，默认最多 16 下（正在踩倒地的那只时不会被次数打断）；",
   "loot_nearby{containerKey?,take?,maxItems?} 翻箱子或地上那堆，take 是物品编号数组；",
   "store_loot{containerKey?} 把身上不用的东西放进箱子；",
-  "equip_weapon{itemId?} 拿武器（不填=身上最好的近战）；",
-  "wear_clothing{itemId?} 穿衣物或背包（不填=身上第一件能穿的）；",
-  "rip_clothing{itemId?} 把棉质衣物/床单撕成碎布条（Ripped Sheets，能直接当绷带用；不填=自动挑最不要紧的那件；穿在身上的会先自己脱下来再撕，鞋和背包不撕）；",
-  "maintain_needs{eat?,drink?,bandage?} 吃喝包扎，不填=按体征判断；流血而身上没绷带时它会自己凑敷料再包：先撕背包里多余的布，没有就拿脚边两格内的现成敷料/尸体和箱子里的衣服，再没有就脱下身上最不要紧的棉布衣服（袜子/内衣/T恤/衬衫，不脱鞋）撕了包。",
-  "sleep{bedKey?} 上床睡觉；watch_tv{tvKey?} 开电视；wait{seconds?,sit?} 原地等，sit=坐下。",
-  "interact{target,path,fn,label?} 做游戏右键菜单里的某一项（先用 discover_interactions 查）：target 是 {itemId} 或 {x,y,z?}，path 和 fn 原样照抄查到的那条，label 写这一步的中文短句；",
-  "craft{recipe,keyItemId?,label?} 做一个 B42 制作配方（先用 list_craft_recipes 查）：recipe 照抄 name，label 写游戏里的中文名。",
+  "bandage{} 只管止血：身上流血时用，没有绷带它会自己凑敷料（先撕备用布，再拿脚边两格内的现成敷料/尸体和箱子里的衣服，再没有就脱下身上最不要紧的棉布衣服撕了包）；吃喝、穿脱、拿武器、开关灯拉窗帘、开罐、灌水、看电视这些都走 interact；",
+  "sleep{bedKey?} 上床睡觉；wait{seconds?,sit?} 原地等，sit=坐下。",
+  "interact{ref,label?,placeAt?,inputText?,oven?} 做游戏右键菜单里的某一项：ref 直接抄 [现场] 里那件东西/设施后面的短编号（例如 \"#3\"，编号只在这一轮有效），label 写这一步的中文短句；[现场] 没有的才用 discover_interactions 查，再写 {target:{itemId}|{x,y,z?}, path, fn} 原样照抄；要鼠标放置的写 placeAt:{x,y,z?}（物品放到那一格地上），要打字的写 inputText，烤箱面板 oven:{toggle?,want?:\"on\"|\"off\",temp?,timer?}（不写就是点一下开关）；",
+  "craft{recipe,keyItemId?,label?} 做一个 B42 制作配方：recipe 抄 [现场]“可做配方”里前面的名字（不够再用 list_craft_recipes 查），label 写游戏里的中文名。",
 ].join("\n");
 
 /** The description the model reads for `submit_plan`; the benchmark sends the same text. */
 export const SUBMIT_PLAN_DESCRIPTION = [
   "把你这一轮的决定整张交上去：1 到 6 步、按顺序执行的一张图。",
-  "每一步是一个玩家级动作（走路/开门/翻窗/打/翻箱/穿衣/吃喝/睡觉/看电视/等），可以给某一步挂分支：遇到什么情况就跳到后面的哪一步，或者 ask_l2:<空档动作> 交回给你、身体同时先做着应急动作。",
+  "每一步是一个玩家级动作（走路/开门/翻窗/打/翻箱/止血/睡觉/等），生活类的事（穿脱衣服、拿武器、吃喝、开罐、开灯、拉窗帘、灌水、做饭、看电视、读书、做手工）一律写 interact 抄 [现场] 里的 #编号，或 craft；可以给某一步挂分支：遇到什么情况就跳到后面的哪一步，或者 ask_l2:<空档动作> 交回给你、身体同时先做着应急动作。",
   "只能往后跳（不能指自己或更早的步骤）；不写的分支自动补：正常做完走下一步，突发默认交给 ask_l2。",
   "dmn 是图走完之后、你想下一张图的那几秒身体顺手做的事（loot_more / tidy_home / cautious_drift / sit_rest / stand_still），别让角色在原地干站着。",
-  "只能引用现场清单里给出的门窗 key、容器 key、物品编号；编出来的 key 会被当场拒绝并列出可用的。",
+  "只能引用现场清单里给出的门窗 key、容器 key、物品编号和 #编号；编出来的会被当场拒绝并列出可用的。",
   ACTION_GRAMMAR,
 ].join("\n");
 
@@ -101,7 +98,7 @@ export const SUBMIT_PLAN_PARAMETERS = Type.Object({
         {
           type: Type.String({
             description:
-              "动作类型：move_to / flee / door / climb_window / fight_nearest / loot_nearby / store_loot / equip_weapon / wear_clothing / rip_clothing / maintain_needs / sleep / watch_tv / wait / interact / craft",
+              "动作类型：move_to / flee / door / climb_window / fight_nearest / loot_nearby / store_loot / bandage / sleep / wait / interact / craft",
           }),
           x: Type.Optional(numberish),
           y: Type.Optional(numberish),
@@ -119,18 +116,19 @@ export const SUBMIT_PLAN_PARAMETERS = Type.Object({
           take: Type.Optional(Type.Array(Type.Union([Type.Number(), Type.String()]), { description: "要拿的物品编号" })),
           maxItems: Type.Optional(numberish),
           itemId: Type.Optional(numberish),
-          eat: Type.Optional(boolish),
-          drink: Type.Optional(boolish),
-          bandage: Type.Optional(boolish),
           bedKey: Type.Optional(Type.String()),
-          tvKey: Type.Optional(Type.String()),
           seconds: Type.Optional(numberish),
           sit: Type.Optional(boolish),
-          target: Type.Optional(Type.Object({ itemId: Type.Optional(numberish), x: Type.Optional(numberish), y: Type.Optional(numberish), z: Type.Optional(numberish) }, { description: "interact 的对象：一件物品 {itemId}，或一格地面 {x,y,z?}" })),
-          path: Type.Optional(Type.Array(numberish, { description: "interact 的菜单路径，照抄 discover_interactions 返回的 path" })),
+          ref: Type.Optional(Type.String({ description: "interact 的短编号，照抄 [现场] 里的，例如 #3；有它就不用写 target、path、fn" })),
+          placeAt: Type.Optional(Type.Object({ x: numberish, y: numberish, z: Type.Optional(numberish) }, { description: "interact 要把物品放到地上时：放在哪一格" })),
+          inputText: Type.Optional(Type.String({ description: "interact 遇到文字输入框时要填的字" })),
+          confirm: Type.Optional(boolish),
+          oven: Type.Optional(Type.Object({ toggle: Type.Optional(boolish), want: Type.Optional(Type.String({ description: "on 或 off：要开着还是要关掉" })), temp: Type.Optional(numberish), timer: Type.Optional(numberish) }, { description: "interact 打开烤箱/炉灶面板时：点开关（默认）、温度 0-300、定时分钟 0-120" })),
+          target: Type.Optional(Type.Object({ itemId: Type.Optional(numberish), x: Type.Optional(numberish), y: Type.Optional(numberish), z: Type.Optional(numberish) }, { description: "interact 的对象（[现场]没有 # 编号时）：一件物品 {itemId}，或一格地面 {x,y,z?}" })),
+          path: Type.Optional(Type.Array(numberish, { description: "interact 的菜单路径（没用 ref 时），照抄 discover_interactions 返回的 path" })),
           fn: Type.Optional(Type.String({ description: "interact 的 fn，照抄 discover_interactions 返回的那条" })),
-          label: Type.Optional(Type.String({ description: "interact / craft 这一步在干什么，纯中文短句（直播画面会显示），写游戏里的中文名，不要写函数名或配方 id" })),
-          recipe: Type.Optional(Type.String({ description: "craft 的配方 name，照抄 list_craft_recipes 返回的" })),
+          label: Type.Optional(Type.String({ description: "interact / craft 这一步在干什么，纯中文短句（直播画面会显示），写游戏里的中文名，不要写函数名、# 编号或配方 id" })),
+          recipe: Type.Optional(Type.String({ description: "craft 的配方 name，照抄 [现场]“可做配方”前面的名字或 list_craft_recipes 返回的" })),
           keyItemId: Type.Optional(numberish),
         },
         { description: ACTION_GRAMMAR },
@@ -185,7 +183,7 @@ export function createGameTools(deps: ToolDeps): ToolDefinition[] {
       name: "discover_interactions",
       label: "What can be done with this",
       description:
-        "点名一件东西或一格地面，看游戏自己的右键菜单现在能做什么：罐头/药品/书/手电/湿衣/水瓶/手表这类物品传 itemId（物品编号照现场和背包清单里的）；水槽、灶、电灯、窗帘、家具、车这类世界物体传它所在格的 x、y（z 不写就是脚下这一层）。只读，不动角色。返回精简后的可选项，每条有 path、label（游戏原文）、fn、available、reason（做不了的原因）；kind=panel 表示会弹出一个展示窗口，kind=destructive 表示会真的拆/砸/摘/倒掉。想用哪一条，就在计划里写一步 interact：target 照抄、path 和 fn 原样照抄、label 写中文短句。需要鼠标放置或键盘输入的选项不会列出。",
+        "[现场] 没给 # 编号的东西（箱子里的物品、远处的格子、战斗中没预读的）才用它。点名一件东西或一格地面，看游戏自己的右键菜单现在能做什么：罐头/药品/书/手电/湿衣/水瓶/手表这类物品传 itemId（物品编号照现场和背包清单里的）；水槽、灶、电灯、窗帘、家具、车这类世界物体传它所在格的 x、y（z 不写就是脚下这一层）。只读，不动角色。返回精简后的可选项，每条有 path、label（游戏原文）、fn、available、reason（做不了的原因）；kind=panel 表示会弹出一个展示窗口，kind=destructive 表示会真的拆/砸/摘/倒掉。想用哪一条，就在计划里写一步 interact：target 照抄、path 和 fn 原样照抄、label 写中文短句。needs=placeAt 的要加 placeAt:{x,y,z?}，needs=inputText 的要加 inputText，needs=confirm（睡觉）会自动确认，needs=oven（烤箱面板）可带 oven。",
       parameters: Type.Object({
         itemId: Type.Optional(numberish),
         x: Type.Optional(numberish),
@@ -208,12 +206,12 @@ export function createGameTools(deps: ToolDeps): ToolDefinition[] {
         else return text({ ok: false, error: "target_required", message: "要么给 itemId（一件物品），要么给 x 和 y（一格地面）" });
         try {
           const reply = await bridge.interactOptions({ target, maxDepth: 4, includeUnavailable: true });
-          const view = listOptions(reply.options);
+          const view = listOptions(reply.options, { includeFed: true });
           return text({
             ok: true,
             target,
             count: view.options.length,
-            options: view.options,
+            options: view.options.map(({ leaf: _leaf, ...entry }) => entry),
             ...(view.skippedInteractive > 0 ? { skippedNeedingMouseOrKeyboard: view.skippedInteractive } : {}),
             ...(view.truncated ? { truncated: true } : {}),
             ...(view.options.length === 0 ? { note: "游戏菜单里没有能直接做的事" } : {}),

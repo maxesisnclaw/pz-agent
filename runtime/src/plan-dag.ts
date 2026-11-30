@@ -101,6 +101,26 @@ export const EVENT_LABELS: Record<DagEvent, string> = {
 /** An item the character reaches (carried, in a box in reach, on the floor) or one square of the floor it stands on. */
 export type InteractTarget = { kind: "item"; itemId: number } | { kind: "world"; x: number; y: number; z?: number };
 
+/** The stove dial values an `interact` step may feed (bridge 0.6.1): `toggle` presses the on/off button (default), `want` presses it only when the state differs. */
+export interface OvenPlan {
+  toggle?: boolean;
+  want?: "on" | "off";
+  temp?: number;
+  timer?: number;
+}
+
+/** What the thinking layer was shown for one short number (`#3`) of the [现场]: everything an `interact` step needs to press that entry. */
+export interface InteractionRef {
+  target: InteractTarget;
+  path: number[];
+  fn: string;
+  label: string;
+  class: string;
+  /** What the entry waits for (a yes/no dialog, a stove dial); entries that need typed text or a placement square are not given a number. */
+  needs?: "confirm" | "inputText" | "placeAt" | "oven" | null;
+}
+export type InteractionMap = ReadonlyMap<string, InteractionRef>;
+
 export type DoorOperation = "open" | "close" | "lock" | "unlock" | "curtain_close" | "curtain_open";
 /** What the step asks the body to do. Every one of these is a single player-level action, nothing scripted. */
 export type DagAction =
@@ -111,15 +131,27 @@ export type DagAction =
   | { type: "fight_nearest"; maxSwings?: number; targetId?: number }
   | { type: "loot_nearby"; containerKey?: string; take?: number[]; maxItems?: number }
   | { type: "store_loot"; containerKey?: string }
-  | { type: "equip_weapon"; itemId?: number }
-  | { type: "wear_clothing"; itemId?: number }
-  | { type: "rip_clothing"; itemId?: number }
-  | { type: "maintain_needs"; eat?: boolean; drink?: boolean; bandage?: boolean }
+  /** First aid only: stop the bleeding with what the character has (eating, drinking, clothes and weapons go through `interact`). */
+  | { type: "bandage" }
   | { type: "sleep"; bedKey?: string }
-  | { type: "watch_tv"; tvKey?: string }
   | { type: "wait"; seconds?: number; sit?: boolean }
-  /** Any entry of the game's own right-click menu of one item or one square (found with `discover_interactions`). */
-  | { type: "interact"; target: InteractTarget; path: number[]; fn: string; label?: string }
+  /**
+   * Any entry of the game's own right-click menu of one item or one square: written as `ref` (the short `#3` of the [现场], resolved
+   * here to target / path / fn) or spelled out from `discover_interactions`. `placeAt` / `inputText` / `oven` / `confirm` answer an
+   * entry that waits for the mouse, the keyboard or a dialog (bridge 0.6.1).
+   */
+  | {
+      type: "interact";
+      target: InteractTarget;
+      path: number[];
+      fn: string;
+      label?: string;
+      ref?: string;
+      placeAt?: { x: number; y: number; z?: number };
+      inputText?: string;
+      oven?: OvenPlan;
+      confirm?: boolean;
+    }
   /** One B42 craft recipe (found with `list_craft_recipes`); `label` is the recipe's display name. */
   | { type: "craft"; recipe: string; keyItemId?: number; label?: string };
 
@@ -133,12 +165,8 @@ export const DAG_ACTION_TYPES: readonly DagActionType[] = [
   "fight_nearest",
   "loot_nearby",
   "store_loot",
-  "equip_weapon",
-  "wear_clothing",
-  "rip_clothing",
-  "maintain_needs",
+  "bandage",
   "sleep",
-  "watch_tv",
   "wait",
   "interact",
   "craft",
@@ -181,10 +209,16 @@ export interface KnownKeys {
   windows?: readonly string[];
   containers?: readonly string[];
   items?: readonly (string | number)[];
+  /** Every short `#number` the [现场] shows this turn. */
+  interactionRefs?: readonly string[];
+  /** The floor the character stands on: the picture lists only this floor, so a key of another floor is not in it and is not a made-up key either. */
+  floor?: number;
 }
 
 export interface CompileContext {
   knownKeys?: KnownKeys;
+  /** What each short `#number` of the [现场] stands for (the picture the thinking layer was last shown). */
+  interactions?: InteractionMap;
 }
 
 export type CompileResult =
@@ -277,9 +311,12 @@ const snakeCase = (value: string): string =>
     .replace(/[\s-]+/g, "_")
     .toLowerCase();
 
+/** A short `#3` of the [现场] is how the thinking layer talks to the engine, not something the screen shows. */
+const stripRefs = (value: string): string => value.replace(/#\s*\d+/g, " ");
+
 const trimLabel = (value: unknown): string | null => {
   if (typeof value !== "string") return null;
-  const text = value.replace(/\s+/g, " ").trim();
+  const text = stripRefs(value).replace(/\s+/g, " ").trim();
   if (!text) return null;
   return text.length > MAX_LABEL_CHARS ? `${text.slice(0, MAX_LABEL_CHARS - 1)}…` : text;
 };
@@ -309,18 +346,10 @@ export function actionLabel(action: DagAction): string {
       return "翻找物资";
     case "store_loot":
       return "把东西放回箱子";
-    case "equip_weapon":
-      return "拿武器";
-    case "wear_clothing":
-      return "穿上衣物";
-    case "rip_clothing":
-      return "撕布条";
-    case "maintain_needs":
-      return action.bandage && !action.eat && !action.drink ? "包扎伤口" : action.eat ? "吃点东西" : action.drink ? "喝点水" : "处理吃喝伤势";
+    case "bandage":
+      return "包扎伤口";
     case "sleep":
       return "睡觉";
-    case "watch_tv":
-      return "看电视";
     case "wait":
       return action.sit ? "坐下缓一缓" : "原地等一会";
     case "interact":
@@ -341,8 +370,57 @@ interface ActionParse {
   notes: string[];
 }
 
+/**
+ * The life-side buttons that were taken out of the plan (route A): wearing, tearing, weapons, eating and drinking, the television.
+ * They are the game's own right-click entries now, reached through `interact` with the short `#number` of the [现场]. A plan that
+ * still writes one is refused with the way to say it instead.
+ */
+export const REMOVED_ACTIONS: Readonly<Record<string, string>> = {
+  wear_clothing: "穿衣服、戴帽子、背包已经改走 interact：在 [现场] 里找那件东西后面的“#编号 穿上”，写 {\"type\":\"interact\",\"ref\":\"#编号\"}",
+  rip_clothing: "撕布条已经改走 interact（或 craft）：[现场] 里衣物后面的“#编号 撕成碎布条”，写 {\"type\":\"interact\",\"ref\":\"#编号\"}；也可以 craft 撕布条配方",
+  equip_weapon: "拿武器已经改走 interact：[现场] 里那件武器后面的“#编号 装备/双手持握”，写 {\"type\":\"interact\",\"ref\":\"#编号\"}（fight_nearest 开打时会自己拿身上最好的近战）",
+  watch_tv: "看电视已经改走 interact：[现场] 电视后面的“#编号 打开/看节目”，写 {\"type\":\"interact\",\"ref\":\"#编号\"}",
+  maintain_needs: "吃喝已经改走 interact：[现场] 里食物、水瓶、水槽后面的“#编号 吃/喝水/灌满水瓶”；只剩止血用 {\"type\":\"bandage\"}",
+};
+
+/** The short `#3` of the [现场] in whatever way a model writes it (`#3`, `3`, `"# 3"`, 3). */
+export function normalizeRef(value: unknown): string | null {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1) return `#${value}`;
+  if (typeof value !== "string") return null;
+  const match = /^\s*#?\s*0*(\d{1,3})\s*$/.exec(value);
+  return match ? `#${match[1]}` : null;
+}
+
+/** A stove is never a microwave: the owner's rule is no microwave at all. */
+const MICROWAVE = /microwave/i;
+
+function parseOven(raw: unknown, at: string): { oven?: OvenPlan; issue?: string } {
+  if (raw === undefined || raw === null) return {};
+  if (!isObject(raw)) return { issue: `${at}的 oven 要写成对象，例如 {"toggle":true,"temp":200,"timer":30}` };
+  const oven: OvenPlan = {};
+  const toggle = raw.toggle === undefined ? null : toBoolean(raw.toggle);
+  if (raw.toggle !== undefined && toggle === null) return { issue: `${at}的 oven.toggle 只能是 true 或 false` };
+  if (toggle !== null) oven.toggle = toggle;
+  if (raw.want !== undefined) {
+    const want = typeof raw.want === "string" ? raw.want.trim().toLowerCase() : "";
+    if (want !== "on" && want !== "off") return { issue: `${at}的 oven.want 只能是 "on"（要开着）或 "off"（要关掉）` };
+    oven.want = want;
+  }
+  if (raw.temp !== undefined) {
+    const temp = toNumber(raw.temp);
+    if (temp === null || temp < 0 || temp > 300) return { issue: `${at}的 oven.temp 要在 0 到 300 之间` };
+    oven.temp = temp;
+  }
+  if (raw.timer !== undefined) {
+    const timer = toNumber(raw.timer);
+    if (timer === null || timer < 0 || timer > 120) return { issue: `${at}的 oven.timer 是分钟，要在 0 到 120 之间` };
+    oven.timer = timer;
+  }
+  return { oven };
+}
+
 /** Reads one action object leniently: every required field is checked, every numeric/boolean string is converted. */
-export function parseAction(raw: unknown, step: number): ActionParse {
+export function parseAction(raw: unknown, step: number, context: CompileContext = {}): ActionParse {
   const issues: string[] = [];
   const notes: string[] = [];
   const at = `第 ${step} 步`;
@@ -355,6 +433,8 @@ export function parseAction(raw: unknown, step: number): ActionParse {
   const typeText = [body.type, body.kind, body.action].find((value) => typeof value === "string") as string | undefined;
   const type = typeText ? snakeCase(typeText) : "";
   if (!type) return { action: null, issues: [`${at}的 action 缺少 type；可用：${DAG_ACTION_TYPES.join("、")}`], notes };
+  const removed = REMOVED_ACTIONS[type];
+  if (removed) return { action: null, issues: [`${at}的动作“${typeText}”已经撤掉：${removed}`], notes };
   if (!(DAG_ACTION_TYPES as readonly string[]).includes(type)) {
     return { action: null, issues: [`${at}的动作“${typeText}”不认识；可用：${DAG_ACTION_TYPES.join("、")}`], notes };
   }
@@ -459,42 +539,13 @@ export function parseAction(raw: unknown, step: number): ActionParse {
       if (containerKey) action.containerKey = containerKey;
       return { action, issues, notes };
     }
-    case "equip_weapon": {
-      const action: DagAction = { type: "equip_weapon" };
-      const itemId = num("itemId");
-      if (itemId !== null) action.itemId = Math.round(itemId);
-      return { action, issues, notes };
-    }
-    case "wear_clothing": {
-      const action: DagAction = { type: "wear_clothing" };
-      const itemId = num("itemId");
-      if (itemId !== null) action.itemId = Math.round(itemId);
-      return { action, issues, notes };
-    }
-    case "rip_clothing": {
-      const action: DagAction = { type: "rip_clothing" };
-      const itemId = num("itemId");
-      if (itemId !== null) action.itemId = Math.round(itemId);
-      return { action, issues, notes };
-    }
-    case "maintain_needs": {
-      const action: DagAction = { type: "maintain_needs" };
-      for (const flag of ["eat", "drink", "bandage"] as const) {
-        const value = bool(flag);
-        if (value !== null) action[flag] = value;
-      }
-      return { action, issues, notes };
+    case "bandage": {
+      return { action: { type: "bandage" }, issues, notes };
     }
     case "sleep": {
       const action: DagAction = { type: "sleep" };
       const bedKey = str("bedKey") ?? str("key");
       if (bedKey) action.bedKey = bedKey;
-      return { action, issues, notes };
-    }
-    case "watch_tv": {
-      const action: DagAction = { type: "watch_tv" };
-      const tvKey = str("tvKey") ?? str("key");
-      if (tvKey) action.tvKey = tvKey;
       return { action, issues, notes };
     }
     case "wait": {
@@ -509,6 +560,48 @@ export function parseAction(raw: unknown, step: number): ActionParse {
       return { action, issues, notes };
     }
     case "interact": {
+      const label = str("label") ?? (typeof body.optionLabel === "string" ? body.optionLabel.trim() : null);
+      const feeds: Partial<Extract<DagAction, { type: "interact" }>> = {};
+      // what an entry that waits for the mouse, the keyboard or a dialog is handed (bridge 0.6.1)
+      const oven = parseOven(body.oven, at);
+      if (oven.issue) return { action: null, issues: [oven.issue], notes };
+      if (oven.oven) feeds.oven = oven.oven;
+      if (body.placeAt !== undefined && body.placeAt !== null) {
+        const place = isObject(body.placeAt) ? body.placeAt : null;
+        const px = place ? toNumber(place.x) : null;
+        const py = place ? toNumber(place.y) : null;
+        if (px === null || py === null) return { action: null, issues: [`${at}的 placeAt 要写成 {"x":格子x,"y":格子y,"z":楼层}`], notes };
+        const pz = place ? toNumber(place.z) : null;
+        feeds.placeAt = pz === null ? { x: Math.floor(px), y: Math.floor(py) } : { x: Math.floor(px), y: Math.floor(py), z: Math.round(pz) };
+      }
+      if (typeof body.inputText === "string" && body.inputText.trim() !== "") feeds.inputText = body.inputText.trim().slice(0, 60);
+      const confirm = bool("confirm");
+      if (confirm === true) feeds.confirm = true;
+
+      const refText = body.ref ?? body.interaction;
+      if (refText !== undefined && refText !== null) {
+        const ref = normalizeRef(refText);
+        const known = context.interactions;
+        if (!ref) return { action: null, issues: [`${at}的 ref 要照抄 [现场] 里的短编号，例如 "#3"；收到“${String(refText)}”`], notes };
+        const entry = known?.get(ref);
+        if (!entry) {
+          const sample = known && known.size > 0 ? `；这一轮 [现场] 里有：${[...known.keys()].slice(0, 12).join("、")}${known.size > 12 ? " 等" : ""}` : "；这一轮 [现场] 没有列出任何可用的 # 编号（可能在战斗中或没预取），要做的事用 discover_interactions 查，再写 target/path/fn";
+          return { action: null, issues: [`${at}的 ref“${ref}”不在 [现场] 里${sample}`], notes };
+        }
+        if (MICROWAVE.test(entry.fn)) return { action: null, issues: [`${at}的 ${ref} 是微波炉：主人的规则是绝不使用微波炉，换炉灶或烤箱`], notes };
+        const action: DagAction = { type: "interact", target: entry.target, path: entry.path, fn: entry.fn, ref };
+        const shown = label && !hasDevWords(label) ? label : entry.label;
+        action.label = shown;
+        if (feeds.oven) action.oven = feeds.oven;
+        if (entry.needs === "confirm") action.confirm = true;
+        else if (feeds.confirm) action.confirm = true;
+        if (entry.needs === "placeAt" && !feeds.placeAt) return { action: null, issues: [`${at}的 ${ref}“${entry.label}”要告诉我放在哪一格：加 placeAt:{"x":格子x,"y":格子y}`], notes };
+        if (entry.needs === "inputText" && !feeds.inputText) return { action: null, issues: [`${at}的 ${ref}“${entry.label}”要写一段文字：加 inputText:"…"`], notes };
+        if (feeds.placeAt) action.placeAt = feeds.placeAt;
+        if (feeds.inputText) action.inputText = feeds.inputText;
+        return { action, issues, notes };
+      }
+
       const rawTarget = isObject(body.target) ? body.target : body;
       const itemId = toNumber(rawTarget.itemId ?? rawTarget.item_id);
       const x = toNumber(rawTarget.x);
@@ -519,16 +612,16 @@ export function parseAction(raw: unknown, step: number): ActionParse {
         target = { kind: "world", x: Math.floor(x), y: Math.floor(y) };
         const z = toNumber(rawTarget.z);
         if (z !== null) target.z = Math.round(z);
-      } else return { action: null, issues: [`${at}的 interact 需要 target：{"itemId":物品编号} 或 {"x":格子x,"y":格子y,"z":楼层}（用 discover_interactions 查到的那个）`], notes };
+      } else return { action: null, issues: [`${at}的 interact 先看 [现场] 里有没有现成的短编号，写 {"type":"interact","ref":"#3"}；没有就写 target：{"itemId":物品编号} 或 {"x":格子x,"y":格子y,"z":楼层}（用 discover_interactions 查到的那个）`], notes };
       const rawPath = Array.isArray(body.path) ? body.path : typeof body.path === "string" ? body.path.split(/[\s,./>]+/).filter((part) => part !== "") : null;
       const path = rawPath ? rawPath.map((entry) => toNumber(entry)) : [];
       if (!rawPath || path.length === 0 || path.some((entry) => entry === null || !Number.isInteger(entry) || entry < 1)) {
-        return { action: null, issues: [`${at}的 interact.path 要写成正整数数组，照抄 discover_interactions 返回的 path，例如 [2,1]`], notes };
+        return { action: null, issues: [`${at}的 interact.path 要写成正整数数组，照抄 discover_interactions 返回的 path，例如 [2,1]；[现场] 里有 # 编号的直接写 ref`], notes };
       }
       const fn = str("fn") ?? str("expectFn");
       if (!fn) return { action: null, issues: [`${at}的 interact 需要 fn（discover_interactions 返回的那条选项的 fn）`], notes };
-      const action: DagAction = { type: "interact", target, path: path as number[], fn };
-      const label = str("label") ?? (typeof body.optionLabel === "string" ? body.optionLabel.trim() : null);
+      if (MICROWAVE.test(fn)) return { action: null, issues: [`${at}的 interact 是微波炉：主人的规则是绝不使用微波炉，换炉灶或烤箱`], notes };
+      const action: DagAction = { type: "interact", target, path: path as number[], fn, ...feeds };
       if (label) action.label = label;
       return { action, issues, notes };
     }
@@ -576,8 +669,17 @@ function normalizeTarget(raw: unknown, step: number, indexOf: (id: string) => nu
   return { target: text, issues, notes };
 }
 
-function keyIssue(kind: "门/窗" | "容器" | "物品", value: string, available: readonly (string | number)[]): string | null {
+/** The floor an engine key names (`obj:2155,6086,1:2:0` → 1); null for a key that is not shaped like one. */
+export function keyFloor(key: string): number | null {
+  const match = /^[a-z]+:\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*(-?\d+)/i.exec(key);
+  return match ? Number(match[1]) : null;
+}
+
+function keyIssue(kind: "门/窗" | "容器" | "物品", value: string, available: readonly (string | number)[], floor?: number): string | null {
   if (available.length === 0) return null;
+  // the picture lists the floor the character stands on: a box or a door of the floor above or below cannot be in it, and a plan that goes up the stairs and then opens it is fine (the step itself says if it is not there)
+  const keyOn = keyFloor(value);
+  if (floor !== undefined && keyOn !== null && keyOn !== floor) return null;
   const names = available.map((entry) => String(entry));
   if (names.includes(value)) return null;
   const sample = names.slice(0, 8).join("、");
@@ -599,11 +701,15 @@ function keyIssue(kind: "门/窗" | "容器" | "物品", value: string, availabl
  * really wants the fight writes `on.zombie_2plus: "ask_l2:shove_or_fight"` itself and gets it.
  */
 export function implicitWhileFor(event: DagEvent, defaultWhileThinking: WhileThinkingAction): WhileThinkingAction {
-  if ((event === "zombie_2plus" || event === "bleeding") && defaultWhileThinking === "shove_or_fight") return "kite_sprint";
+  // a bleeding character never stands and waits ten seconds for the model while it carries a rag (soak-060: dry-ran to death with cloth in the pocket)
+  if (event === "bleeding") return "bandage_now";
+  if (event === "zombie_2plus" && defaultWhileThinking === "shove_or_fight") return "kite_sprint";
   return defaultWhileThinking;
 }
 
 const EVENT_LABEL_FOR_NOTE: Partial<Record<DagEvent, string>> = { zombie_2plus: "两只以上僵尸贴脸", bleeding: "流血" };
+/** What the note says an unwritten exit turned into, in words. */
+const IMPLICIT_NOTE: Partial<Record<DagEvent, string>> = { bleeding: "有敷料或碎布就先原地止血，没有也不干等" };
 
 export function compilePlan(raw: unknown, context: CompileContext = {}): CompileResult {
   const fail = (error: string, issues: string[], hint: string): CompileResult => ({ ok: false, error, issues: issues.slice(0, MAX_ISSUES), hint });
@@ -639,7 +745,7 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
     }
     if (ids.includes(id)) issues.push(`步骤 id“${id}”重复了；每步的 id 必须唯一`);
     ids.push(id);
-    const parsed = parseAction(node, step);
+    const parsed = parseAction(node, step, context);
     issues.push(...parsed.issues);
     notes.push(...parsed.notes);
     actions.push(parsed.action);
@@ -704,7 +810,11 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
       branches[event] = on[event] ?? (event === "ok" ? next : `${ASK_PREFIX}${implicitWhileFor(event, defaultWhileThinking)}`);
       if (!on[event] && implicitWhileFor(event, defaultWhileThinking) !== defaultWhileThinking && !guardNoted.has(event)) {
         guardNoted.add(event);
-        notes.push(`没写 ${event} 的出口，而 default_while_thinking 是 ${defaultWhileThinking}：${EVENT_LABEL_FOR_NOTE[event] ?? event}时不会原地硬刚，自动按 ask_l2:${implicitWhileFor(event, defaultWhileThinking)} 处理（真想硬刚就显式写 on.${event}: "ask_l2:${defaultWhileThinking}"）`);
+        notes.push(
+          event === "bleeding"
+            ? `没写 bleeding 的出口：身上流血时自动按 ask_l2:bandage_now 处理（${IMPLICIT_NOTE.bleeding}；僵尸贴脸就先拉开再包）；想换做法就显式写 on.bleeding`
+            : `没写 ${event} 的出口，而 default_while_thinking 是 ${defaultWhileThinking}：${EVENT_LABEL_FOR_NOTE[event] ?? event}时不会原地硬刚，自动按 ask_l2:${implicitWhileFor(event, defaultWhileThinking)} 处理（真想硬刚就显式写 on.${event}: "ask_l2:${defaultWhileThinking}"）`,
+        );
       }
     }
     nodes.push({ id: ids[i]!, label: labels[i]!, action: actions[i]!, on, branches });
@@ -720,17 +830,17 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
     const step = i + 1;
     const action = node.action;
     if ((action.type === "door" || action.type === "climb_window") && KEY_PATTERN.test(action.key)) {
-      const problem = keyIssue("门/窗", action.key, openings);
+      const problem = keyIssue("门/窗", action.key, openings, known.floor);
       if (problem) issues.push(`第 ${step} 步：${problem}`);
       if (action.type === "climb_window" && (known.doors ?? []).includes(action.key) && !(known.windows ?? []).includes(action.key)) {
         issues.push(`第 ${step} 步：${action.key} 是门不是窗，翻不过去；用现场列出的窗 key`);
       }
     }
     if ((action.type === "loot_nearby" || action.type === "store_loot") && action.containerKey && KEY_PATTERN.test(action.containerKey)) {
-      const problem = keyIssue("容器", action.containerKey, known.containers ?? []);
+      const problem = keyIssue("容器", action.containerKey, known.containers ?? [], known.floor);
       if (problem) issues.push(`第 ${step} 步：${problem}`);
     }
-    const itemId = action.type === "equip_weapon" || action.type === "wear_clothing" || action.type === "rip_clothing" ? action.itemId : action.type === "loot_nearby" ? action.take?.[0] : undefined;
+    const itemId = action.type === "loot_nearby" ? action.take?.[0] : undefined;
     if (itemId !== undefined && known.items && known.items.length > 0) {
       const problem = keyIssue("物品", String(itemId), known.items);
       if (problem) issues.push(`第 ${step} 步：${problem}`);
@@ -741,7 +851,7 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
   }
 
   const title = trimLabel(body.title) ?? "下一步";
-  const reason = typeof body.reason === "string" ? body.reason.replace(/\s+/g, " ").trim().slice(0, 120) : "";
+  const reason = typeof body.reason === "string" ? stripRefs(body.reason).replace(/\s+/g, " ").trim().slice(0, 120) : "";
   return { ok: true, plan: { title, reason, defaultWhileThinking, dmn, nodes, notes }, notes };
 }
 

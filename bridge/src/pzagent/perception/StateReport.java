@@ -29,6 +29,13 @@ public final class StateReport {
 
     private StateReport() { }
 
+    /** The class of the placement / build cursor the local player is dragging (the game's `getDrag`), or null. */
+    private static Object placementCursor() {
+        zombie.iso.IsoCell cell = zombie.iso.IsoCell.getInstance();
+        se.krka.kahlua.vm.KahluaTable drag = cell == null ? null : cell.getDrag(0);
+        return drag == null ? null : String.valueOf(drag.rawget("Type"));
+    }
+
     public static Map<String, Object> build(IsoPlayer player, Map<String, Object> activeMove) {
         Map<String, Object> report = Json.obj(
                 "name", player.getFullName(),
@@ -37,6 +44,7 @@ public final class StateReport {
         report.put("multiplayer", GameClient.client);
         report.put("playerDead", player.isDead());
         report.put("isAsleep", player.isAsleep());
+        report.put("placementCursor", placementCursor());
         report.put("zombieKills", player.getZombieKills());
         report.put("equippedWeapon", equippedWeapon(player));
         report.put("meleeReach", Round.two(Zombies.meleeReach(player)));

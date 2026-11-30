@@ -51,7 +51,7 @@ import java.util.concurrent.Callable;
 
 /** Wires the tick pump, walk supervisor and chat log to the HTTP routes. */
 final class Bridge {
-    static final String VERSION = "0.6.0";
+    static final String VERSION = "0.6.1";
     private static final int CONTAINERS_MAX_RADIUS = 24;
     private static final int BEDS_MAX_RADIUS = 24;
     private static final int BUILDINGS_MAX_RADIUS = 120;
@@ -129,6 +129,7 @@ final class Bridge {
         server.post("/interact/options", request -> onPlayer(player -> GenericInteract.options(player, request)));
         server.post("/interact/invoke", request -> onPlayer(player -> GenericInteract.invoke(player, request)));
         server.post("/interact/close_ui", request -> onMain(() -> GenericInteract.closeUi(request)));
+        server.post("/interact/ui_status", request -> onMain(() -> GenericInteract.uiStatus(request)));
         server.post("/craft/start", request -> onPlayer(player -> CraftActions.start(player, request)));
         server.post("/ui/dismiss", request -> onMain(() -> UiWindows.dismiss(request)));
         server.post("/debug/skip_tos", request -> onMain(DevControls::skipTermsOfService));
@@ -156,6 +157,7 @@ final class Bridge {
                 "stateSeq", pump.stateSeq(),
                 "msSinceLastTick", sinceTick,
                 "mainThreadResponsive", sinceTick >= 0 && sinceTick < 3000,
+                "fps", Math.round(zombie.GameWindow.averageFPS * 10.0) / 10.0,
                 "connection", health.connectionJson());
     }
 

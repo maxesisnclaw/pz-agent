@@ -33,6 +33,7 @@ import type {
   CraftScope,
   CraftStartReply,
   InteractCloseUiReply,
+  InteractUiStatusReply,
   InteractInvokeReply,
   InteractInvokeRequest,
   InteractOptionsReply,
@@ -226,6 +227,9 @@ export class BridgeClient implements BridgeApi {
   }
   interactCloseUi(token: string) {
     return this.request<InteractCloseUiReply>("POST", "/interact/close_ui", { token });
+  }
+  interactUiStatus(token: string) {
+    return this.request<InteractUiStatusReply>("POST", "/interact/ui_status", { token });
   }
   craftRecipes(scope: CraftScope = "available", limit = 40) {
     return this.request<CraftRecipesReply>("GET", `/craft/recipes?scope=${scope}&limit=${Math.min(200, Math.max(1, Math.round(limit)))}`);

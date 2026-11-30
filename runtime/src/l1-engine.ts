@@ -10,7 +10,7 @@ import { evaluateIntent, type GuardVerdict, type Intent, type RejectReason } fro
 import { DagExecutor, type PlanTail, type PlanWake } from "./dag-executor";
 import { AbortedError, CooldownLedger, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import { describeOpportunity, describeSpot, OpportunisticScanner } from "./opportunistic";
-import { compilePlan, DMN_LABELS, EVENT_LABELS, planView, type CompiledPlan, type PlanView, type WhileThinkingAction } from "./plan-dag";
+import { compilePlan, DMN_LABELS, EVENT_LABELS, planView, type CompiledPlan, type InteractionRef, type PlanView, type WhileThinkingAction } from "./plan-dag";
 import { plainWords } from "./plain";
 import { activeCurfew, type CurfewWindow, type Policy, type PolicyStore } from "./policy";
 import { safehouseFromState, scanStorage } from "./safehouse";
@@ -314,18 +314,32 @@ export class L1Engine {
    * The compact picture handed to L2 with every wake-up: vitals, wounds, weapon reach, clothing gaps, zombies split by
    * reachability, the exact keys of the openings/boxes/beds around, and where the last plan stopped.
    */
-  async situation(radius = 10): Promise<Situation> {
+  async situation(radius = 10, options: { prefetch?: boolean } = {}): Promise<Situation> {
     return readSituation(this.bridge, {
       safehouse: this.policyStore.get().safehouse,
       radius,
       plan: this.dag.currentPlan,
       progress: this.dag.progress(),
+      prefetch: options.prefetch,
     });
   }
 
-  /** The same picture as text, for the event batch L2 is woken with. */
+  /**
+   * What each short `#number` of the picture L2 was last shown stands for. A plan is compiled against THIS table, not against a
+   * fresh read: the numbers it writes are the numbers it saw.
+   */
+  private shownInteractions: Map<string, InteractionRef> = new Map();
+
+  /**
+   * The same picture as text, for the event batch L2 is woken with. This is the one read that also reads the game's own menus
+   * (safe state only) and hands out the short numbers; what it cost goes to the log.
+   */
   async situationText(): Promise<string> {
-    return (await this.situation()).text;
+    const situation = await this.situation(10);
+    this.shownInteractions = situation.interactions;
+    const stats = situation.prefetch;
+    this.log("situation_prefetch", { skipped: stats.skipped, ms: stats.ms, calls: stats.calls, failures: stats.failures, menuMsTotal: Math.round(stats.menuMsTotal * 100) / 100, menuMsMax: stats.menuMsMax, itemClasses: stats.itemClasses, fixtures: stats.fixtures, recipes: stats.recipes, refs: stats.refs, truncated: stats.truncated });
+    return situation.text;
   }
 
   /** `inspect_surroundings`: a read-only, wider look around (buildings, containers, openings, beds) for a plan in doubt. */
@@ -355,11 +369,12 @@ export class L1Engine {
     if (this.multiplayer) return { ok: false, error: "singleplayer_only", issues: ["这张计划只在单人持久生存里执行；联机服由本地规则（回屋、吃喝、看电视）和聊天工具处理"], hint: "联机模式不用交图" };
     let situation: Situation;
     try {
-      situation = await this.situation();
+      // a look only: the numbers a plan writes are the ones in the picture L2 saw, not a new set
+      situation = await this.situation(10, { prefetch: false });
     } catch (error) {
       return { ok: false, error: "no_situation", issues: [(error as Error).message], hint: "现场读不到，稍后再试" };
     }
-    const compiled = compilePlan(raw, { knownKeys: situation.knownKeys });
+    const compiled = compilePlan(raw, { knownKeys: { ...situation.knownKeys, interactionRefs: [...this.shownInteractions.keys()] }, interactions: this.shownInteractions });
     if (!compiled.ok) {
       this.log("plan_rejected", { error: compiled.error, issues: compiled.issues });
       return compiled;

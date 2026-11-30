@@ -89,6 +89,8 @@ export interface PlayerState {
   playerDead?: boolean;
   /** Asleep in a bed (`IsoGameCharacter.isAsleep`, bridge 0.5.0). */
   isAsleep?: boolean;
+  /** Class of the placement / build cursor the character is dragging right now (bridge 0.6.1); null / absent when there is none. */
+  placementCursor?: string | null;
   /** Lifetime kills of this character (`IsoGameCharacter.getZombieKills`, bridge 0.5.0). */
   zombieKills?: number;
   /** What is in the hands (bridge 0.5.0); null when bare-handed. */
@@ -154,6 +156,8 @@ export interface BridgeHealth {
   stateSeq: number;
   msSinceLastTick: number;
   mainThreadResponsive: boolean;
+  /** The game's average frames per second (`GameWindow.averageFPS`, bridge 0.6.1). */
+  fps?: number;
   connection: {
     multiplayer: boolean;
     connected: boolean;
@@ -637,6 +641,9 @@ export type InteractTarget = { kind: "item"; itemId: number } | { kind: "world";
 /** What a menu entry does: `direct` queues an action, `panel` opens a display / work window, `destructive` breaks something for real, `needs_cursor` / `needs_input` wait for the mouse or the keyboard (not clicked), `group` is a submenu header. */
 export type InteractClass = "direct" | "panel" | "destructive" | "needs_cursor" | "needs_input" | "group";
 
+/** What an entry that waits for the mouse or the keyboard can be fed (bridge 0.6.1): a yes/no dialog, a text, a square to place on, the stove dial. */
+export type InteractNeeds = "confirm" | "inputText" | "placeAt" | "oven";
+
 export interface InteractOption {
   /** 1-based index of the entry at each menu level, from the root down. */
   path: number[];
@@ -644,6 +651,8 @@ export interface InteractOption {
   /** The game function the entry runs (null for a submenu header). */
   fn: string | null;
   class: InteractClass;
+  /** Set when the entry can be fed what it waits for (bridge 0.6.1; `oven` is optional, the others are required to click it). */
+  needs?: InteractNeeds | null;
   available: boolean;
   /** Why an unavailable entry is greyed out (the game's own tooltip). */
   reason: string | null;
@@ -666,11 +675,30 @@ export interface InteractOptionsRequest {
   includeUnavailable?: boolean;
 }
 
+export interface OvenFeed {
+  /** Press the dial's on/off button (default true); false only shows the dial. */
+  toggle?: boolean;
+  /** Press it only when the stove is not already in that state. */
+  want?: "on" | "off";
+  /** Temperature knob value, 0..300. */
+  temp?: number;
+  /** Timer knob in minutes, 0..120. */
+  timer?: number;
+}
+
 export interface InteractInvokeRequest {
   target: InteractTarget;
   path: number[];
   expectFn: string;
   digest?: string;
+  /** Answer a yes/no dialog (`onSleep`) with yes (bridge 0.6.1). */
+  confirm?: boolean;
+  /** Type into a text box and press OK (bridge 0.6.1). */
+  inputText?: string;
+  /** Square a placement cursor drops the item on (bridge 0.6.1); validated with the cursor's own `isValid` first. */
+  placeAt?: { x: number; y: number; z?: number };
+  /** Values for the stove dial (bridge 0.6.1). */
+  oven?: OvenFeed;
 }
 
 export interface OpenedUi {
@@ -691,7 +719,23 @@ export interface InteractInvokeReply {
   /** Names the windows THIS click opened (and the actions it queued, which may open one later); null when there is nothing to close. */
   uiToken: string | null;
   openedUi: OpenedUi[];
+  /** What was fed to the entry (`confirm`, `inputText`, `placeAt`), bridge 0.6.1. */
+  fed?: string[];
+  /** The stove dial opens later (after the walk); its values are applied the moment it exists: look at `interactUiStatus`. */
+  ovenFeedPending?: boolean;
   ms?: number;
+}
+
+/** `POST /interact/ui_status` (bridge 0.6.1): how the operation behind a token stands. */
+export interface InteractUiStatusReply {
+  ok: true;
+  token: string;
+  found: boolean;
+  /** Actions of that operation still in the queue. */
+  pending?: number;
+  windows?: OpenedUi[];
+  /** What the stove dial did when it opened: `{ pressed, activatedBefore, activatedAfter, temp, timer, powered }`. */
+  feed?: Record<string, unknown> | null;
 }
 
 export interface InteractCloseUiReply {
@@ -791,6 +835,8 @@ export interface BridgeApi {
   interactInvoke(request: InteractInvokeRequest): Promise<InteractInvokeReply>;
   /** Closes only the windows the operation behind `token` opened (`/interact/close_ui`); an unknown token closes nothing. */
   interactCloseUi(token: string): Promise<InteractCloseUiReply>;
+  /** How the operation behind a token stands: queued actions left, windows it owns, what the stove dial did (`/interact/ui_status`, bridge 0.6.1). */
+  interactUiStatus(token: string): Promise<InteractUiStatusReply>;
   /** B42 craft recipes the character has learned and can make (or nearly) right now (`/craft/recipes`). */
   craftRecipes(scope?: CraftScope, limit?: number): Promise<CraftRecipesReply>;
   /** Queues one craft recipe by name, the way the handcraft window does (`/craft/start`). */

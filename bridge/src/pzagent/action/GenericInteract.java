@@ -70,8 +70,10 @@ public final class GenericInteract {
             pathText.append(pathText.length() == 0 ? "" : ",").append(index);
         }
         InteractLua.ensureLoaded();
+        Feed feed = Feed.parse(player, request);
         Object raw = call("invoke", LOCAL_PLAYER, target.kind(), target.first(), target.second(), target.third(),
-                pathText.toString(), expectFn);
+                pathText.toString(), expectFn, feed.confirm(), feed.inputText(), feed.placeX(), feed.placeY(),
+                feed.placeZ(), feed.ovenToggle(), feed.ovenWant(), feed.ovenTemp(), feed.ovenTimer());
         if (!(raw instanceof KahluaTable table)) {
             throw new ApiException(500, "lua_error", "PZA.invoke returned nothing");
         }
@@ -87,7 +89,92 @@ public final class GenericInteract {
         result.put("instant", Boolean.TRUE.equals(table.rawget("instant")));
         result.put("uiToken", table.rawget("uiToken"));
         result.put("openedUi", plainList(table.rawget("openedUi")));
+        result.put("fed", plainList(table.rawget("fed")));
+        result.put("ovenFeedPending", Boolean.TRUE.equals(table.rawget("ovenFeedPending")));
         result.put("ms", Math.round((System.nanoTime() - started) / 10_000.0) / 100.0);
+        return result;
+    }
+
+    /**
+     * What the caller hands the click when the entry stops at the mouse or the keyboard (0.6.1). Nothing here is applied
+     * unless the clicked entry really asks for it: a feed for a plain entry is ignored.
+     */
+    private record Feed(boolean confirm, String inputText, Double placeX, Double placeY, Double placeZ,
+                        Boolean ovenToggle, String ovenWant, Double ovenTemp, Double ovenTimer) {
+        private static final int MAX_INPUT_CHARS = 120;
+
+        static Feed parse(IsoPlayer player, Request request) {
+            boolean confirm = request.flag("confirm", false);
+            String inputText = null;
+            if (request.has("inputText")) {
+                inputText = request.string("inputText", "");
+                if (inputText.length() > MAX_INPUT_CHARS) {
+                    throw ApiException.badRequest("'inputText' is at most " + MAX_INPUT_CHARS + " characters");
+                }
+            }
+            Double placeX = null;
+            Double placeY = null;
+            Double placeZ = null;
+            if (request.has("placeAt")) {
+                Map<String, Object> at = request.requireObject("placeAt");
+                if (!(at.get("x") instanceof Number x) || !(at.get("y") instanceof Number y)) {
+                    throw ApiException.badRequest("placeAt.x and placeAt.y must be numbers");
+                }
+                int z = at.get("z") instanceof Number number ? number.intValue() : floorZ(player);
+                placeX = Math.floor(x.doubleValue());
+                placeY = Math.floor(y.doubleValue());
+                placeZ = (double) z;
+            }
+            Boolean ovenToggle = null;
+            String ovenWant = null;
+            Double ovenTemp = null;
+            Double ovenTimer = null;
+            if (request.has("oven")) {
+                Map<String, Object> oven = request.requireObject("oven");
+                if (oven.get("toggle") instanceof Boolean toggle) {
+                    ovenToggle = toggle;
+                } else if (oven.get("toggle") != null) {
+                    throw ApiException.badRequest("oven.toggle must be true or false");
+                }
+                if (oven.get("want") != null) {
+                    ovenWant = String.valueOf(oven.get("want")).toLowerCase();
+                    if (!"on".equals(ovenWant) && !"off".equals(ovenWant)) {
+                        throw ApiException.badRequest("oven.want must be \"on\" or \"off\"");
+                    }
+                }
+                if (oven.get("temp") instanceof Number temp) {
+                    if (temp.doubleValue() < 0 || temp.doubleValue() > 300) {
+                        throw ApiException.badRequest("oven.temp must be between 0 and 300");
+                    }
+                    ovenTemp = temp.doubleValue();
+                }
+                if (oven.get("timer") instanceof Number timer) {
+                    if (timer.doubleValue() < 0 || timer.doubleValue() > 120) {
+                        throw ApiException.badRequest("oven.timer is minutes, 0 to 120");
+                    }
+                    ovenTimer = timer.doubleValue();
+                }
+            }
+            return new Feed(confirm, inputText, placeX, placeY, placeZ, ovenToggle, ovenWant, ovenTemp, ovenTimer);
+        }
+    }
+
+    /** Main thread. Body: {@code {token}}. How the operation behind a token stands: queued actions left, windows, what the feed did. */
+    public static Map<String, Object> uiStatus(Request request) {
+        String token = request.requireString("token");
+        InteractLua.ensureLoaded();
+        Object raw = call("status", token);
+        if (!(raw instanceof KahluaTable table)) {
+            throw new ApiException(500, "lua_error", "PZA.status returned nothing");
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("token", token);
+        result.put("found", Boolean.TRUE.equals(table.rawget("found")));
+        if (Boolean.TRUE.equals(table.rawget("found"))) {
+            result.put("pending", table.rawget("pending"));
+            result.put("windows", plainList(table.rawget("windows")));
+            result.put("feed", plain(table.rawget("feed")));
+        }
         return result;
     }
 
@@ -181,7 +268,7 @@ public final class GenericInteract {
             default -> 409;
         };
         if ("unsupported_interactive_input".equals(code)) {
-            message = "this entry waits for the mouse or the keyboard (a placement cursor or a text box); it is not clicked blindly";
+            message = "this entry waits for the mouse or the keyboard (a placement cursor, a text box or a confirm dialog) and nothing was fed to it: pass placeAt / inputText / confirm";
         }
         return new ApiException(status, code, message, detail);
     }
@@ -219,6 +306,7 @@ public final class GenericInteract {
             json.put("label", node.rawget("label"));
             json.put("fn", node.rawget("fn"));
             json.put("class", node.rawget("class"));
+            json.put("needs", node.rawget("needs"));
             json.put("available", Boolean.TRUE.equals(node.rawget("available")));
             json.put("reason", node.rawget("reason"));
             if (Boolean.TRUE.equals(node.rawget("truncated"))) {

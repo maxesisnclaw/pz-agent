@@ -21,7 +21,7 @@ A standalone TypeScript daemon (Bun) that drives the local Project Zomboid clien
 * **L1 skills** (no LLM): `shelter_and_lock`, `scavenge_nearby`, `scavenge_neighborhood`, `unload_to_base`,
   `maintain_needs`, `read_book`, `watch_tv`, plus the zero-cost side scan for the wishlist and treasure table.
 * **L2 brain** (LLM): an `@earendil-works/pi-coding-agent` session with a byte-constant system prompt and only the
-  thirteen game tools. It is woken only by merged events and never touches the game except through L1.
+  game tools (`submit_plan` first). It is woken only by merged events and never touches the game except through L1.
 
 ## Layout
 
@@ -188,9 +188,10 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
   character first, notify after"), safety red lines (never smash glass), player-voice few-shot (silent in the public
   chat by default). No clock, coordinates or policy values: pi's effective prompt is byte-identical across sessions and
   days (tested; the daemon logs its sha256 at start).
-* Tools (coding tools disabled, `tools` allow-list = these): `get_world_snapshot`, `start_scavenge`,
-  `start_neighborhood_scavenge`, `start_unload`, `go_shelter`, `maintain_needs`, `read_book`, `say_chat` (human typing
-  delay), `play_emote`, `update_wishlist`, `update_strategy`, `safe_logout`, `push_alert`.
+* Tools (coding tools disabled, `tools` allow-list = these; see `GAME_TOOL_NAMES` in `l2-tools.ts`): `submit_plan`,
+  `discover_interactions`, `list_craft_recipes`, `inspect_surroundings`, `get_world_snapshot`, `say_chat` (human typing
+  delay), `play_emote`, `update_wishlist`, `update_strategy`, `safe_logout`, `push_alert`. The whole-task macros of the first
+  design (`start_scavenge`, `go_shelter`, …) are gone; their place is the plan.
 * `update_strategy {reason, focus?, scavengeRadius?, wishlistAdd?, wishlistRemoveIds?, tvEnabled?, curfew?,
   noSmashGlass?}`: edits the unlocked strategy items; any locked target refuses the whole call with
   `{ok:false,error:"field_locked",fields:[…]}`, a bad value answers `invalid` with the issues, success stamps
@@ -259,6 +260,59 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
   first when there is no dressing; nothing worn or lying around is touched). With a zombie inside 2.5 tiles it turns into a short sprint (`kite_sprint`) instead and does not bandage. The prompt tells the model to
   keep 2 rags in the pocket from early on and to hang `bleeding: ask_l2:bandage_now` on any step that can get the character bitten or scratched.
 
+* **Route A (bridge 0.6.1): the life-side buttons are gone, the game's own menus are the way to live.** Where the paragraphs above name the plan
+  steps `maintain_needs`, `rip_clothing`, `wear_clothing`, `equip_weapon` or `watch_tv`, read: retired.
+  * **A hard cut of the plan's action surface** (`DAG_ACTION_TYPES`, `compilePlan`, the `submit_plan` schema): the physical, real-time primitives stay
+    (`move_to`, `flee`, `fight_nearest`, `door`, `climb_window`, `loot_nearby`, `store_loot`, `wait`), `maintain_needs` is now the pure first-aid step
+    `bandage` (no eating or drinking in it), and `sleep` stays (below). Eating, drinking, wearing, tearing, holding a weapon, the television — and
+    everything else — are `interact` (the game's right-click entry) or `craft`. A plan that still writes one of the five retired types is refused with
+    `REMOVED_ACTIONS[type]`: the way to say it now. Internal callers keep using the old bridge endpoints (`/action/wear_item`, `/action/rip_clothing`,
+    `/action/equip_weapon`): the default-mode `loot_more` puts on missing clothes, `bandage` tears cloth when it has no dressing, `fight_nearest` takes the best weapon.
+  * **Safe-state prefetch, zero extra model round trips** (`prefetch.ts`, called by `readSituation`). While the character is *safe* — no zombie within 6 tiles that
+    a swing could reach (`meleeReachable`) or that is hunting it (`targetsPlayer`), no placement cursor (`/state.placementCursor`), not asleep — the picture reads, locally:
+    1. the menu of one representative of every kind of carried / worn thing, grouped by `(fullType, worn, wet, sealed/open, empty)`, at most 12 groups (food, drink, medicine, wearables and wet clothes first; worn things last);
+    2. the world menu of the furniture around, merged by square from `/nearby/fixtures`, `/nearby/tvs` and `/nearby/beds`, at most 6 squares, one of each kind first (water, stove, light, television, bed, washer, …), a microwave and a toilet never;
+    3. the recipes the character can make right now (`GET /craft/recipes?scope=canPerform&limit=15`), without the one that smashes glass.
+    Menu requests go one at a time (`/interact/options`), one per frame at most (16 ms apart, only after a menu the game really built), and the whole prefetch stops after 2.5 s. Interface noise is filtered
+    (`interact-view.ts`: favourite / unwanted / no-recipes, walk-to, sit-on-ground, put-in-box, the crafting-window shortcut, throwing away, the second hand, the fluid windows, "inspect", anything unavailable or destructive,
+    placement and text entries, the microwave). Every entry that is left gets a short number `#1`, `#2`, … for this one picture, stored in `Situation.interactions` (`"#1" → {target, path, fn, label, class, needs?}`) and listed in `knownKeys.interactionRefs`.
+    In a fight (the character not safe) none of this runs: 0 ms, 0 menu requests, 0 extra tokens, the older plain lists (`能换的武器`, `能穿的衣物`, `附近设施` with coordinates) are what is shown.
+    The picture renders them compactly, in the game's own words (the object's name in front of a submenu entry is dropped, `吃 > 全部` reads `吃·全部`):
+    ```
+    随身物品（括号里是物品编号；#号是这一轮现成能做的事，要做就写 {"type":"interact","ref":"#n"} …）：
+     - 泡菜（编号 1606661683）：#1 吃·全部 / #2 吃·1/2 / #3 吃·1/4
+     - 汗衫〔未穿〕（编号 437802425）：#11 穿上 / #12 撕开衣服
+     - 平装书: <轻率>Karen Taylor 著〔书〕（编号 1218056896）：#16 阅读
+    随身还有（没有现成操作）：塑料杯(空)、身份证: …
+    附近设施（#号同样直接写 interact 的 ref；开着的灶、灯用完记得关）：
+     - 白色立式水槽（2157,6088，有水，2.1 米）：#8 饮用 / #9 灌满全部 / #10 灌满·塑料杯(空)
+     - 绿色烤箱（2160,6090，开着，3 米）：#12 关闭 / #13 调烤箱旋钮（可带 oven）
+     - 廉科牌电视机（2153,6086，开着，5.7 米）：#16 看电视
+    可做配方（写进 craft 的 recipe 的是前面的名字）：OpenHotdogPack（打开热狗包装）
+    ```
+    Measured on the real B42.22.2 client (`logs/verify-061/prefetch-bench.json`, 25 runs, 18 menu requests each): the prefetch takes ~0.4 s of wall time and 74 ms of game-thread time in total (a menu is 2.5–5 ms, 0 of 176 steady-state
+    builds over 10 ms, the cold ones up to 17 ms), FPS stayed at 57–63 against 60 idle. The engine logs one `situation_prefetch` line per wake (`skipped`, `ms`, `calls`, `menuMsTotal`, `menuMsMax`, `itemClasses`, `fixtures`, `refs`, …).
+  * **`interact{ref}`.** The thinking layer writes `{"type":"interact","ref":"#3"}`; `compilePlan` resolves it against the numbers of the picture L2 *was last shown* (`L1Engine.situationText()` keeps the table; `submit_plan` does not re-read menus, it compiles
+    against that table, so the numbers a plan writes are the numbers it saw) into the real `target / path / fn / label`. A number that was never shown is refused with the numbers that were. The explicit `{target, path, fn}` spelling stays for what the picture does not show
+    (a box's item, a far square; `discover_interactions` finds it). The step label on the screen is the game's own word (`开罐`); `#3` and engine names never reach `/overlay` (a `#n` the author wrote inside a label or reason is dropped).
+    A microwave is refused whatever way it is written (the owner's rule).
+  * **Feeds** (bridge 0.6.1, `docs/bridge-api.md`): `interact` also takes `placeAt:{x,y,z?}` (a placement entry), `inputText` (a rename box), `oven:{toggle?, want?:"on"|"off", temp?, timer?}` (the stove dial, optional) and `confirm` (set by itself for an entry that waits for a yes/no).
+    The executor reads the stove dial's report back (`/interact/ui_status`), says `没通电` as a blocked step when the stove has no electricity, keeps the dial up for `PANEL_DWELL_MS` and closes it by its own `uiToken` — the HUD is never touched.
+    The television's device panel is only a dial, so after it opens the set is switched on at volume 0.15 (`/action/tv`) — `看电视` is a numbered entry like any other.
+  * **Sleep stays a primitive.** The bridge can answer the vanilla sleep dialog (`confirm`), but the world menu of this client lists no sleep entry on any bed (checked on two floors), so there is no `#number` to press; `sleep{bedKey?}` keeps using `/action/sleep`.
+  * **Fight and first-aid fixes from soak-060.** (1) A worn `叶耙` (`MaxDamage 0.5`, `KnockdownMod 0`, two-handed, condition 2/4) was swung ten times after four useless shoves and the character was bitten. Now `isWeakWeapon` also catches a good head worn down to a stick
+    (`effectiveDamage = best blow × (0.3 + 0.7 × condition/max) < 0.6`); a weak weapon is never swung unless it is a small one-handed blade (`worthStabbing`: not two-handed, effective blow ≥ 0.3), after four shoves; anything else keeps shoving and after `WEAK_SHOVE_LIMIT` (8)
+    shoves that dropped nothing the step ends `blocked / weak_weapon` ("换武器、拉开或关门") instead of fighting on; and while nothing is within 2.5 tiles a better carried weapon replaces a weak one. (2) An unwritten `bleeding` exit is now `ask_l2:bandage_now` under every
+    `default_while_thinking` (it used to inherit it, so a character with a rag in the pocket bled for the ten seconds a model call takes); an explicit exit still wins.
+  * **A key of another floor is not made up.** The picture lists only the floor the character stands on, so a plan that goes up the stairs (`move_to` with `z:1`) and then opens a wardrobe up there named a box that was
+    "not in the picture" and was refused, over and over (found in the real run of 2026-11-30: a character spent eight minutes unable to take the jeans in its own bedroom). `knownKeys.floor` is the current floor; an engine key (`obj:x,y,z:…`,
+    `door:x,y,z:…`) that names another floor is accepted and the step itself says if it is not there; a key of this floor that is not in the picture is still refused.
+  * **The menu would let the character eat anything.** The bridge's own `/action/eat` never ate raw meat, rotten, tainted, burnt, frozen or poisonous food; the numbered entries come from the game's menu, so the prefetch applies the same rule (`isSafeFood`) and gives no
+    number to eat such food (its other entries — cooking, dropping — keep theirs); "all / half / a quarter" is one number; "hold in the right hand" is offered for weapons and tools only.
+  * **Real unattended runs** (`logs/verify-061`, `deepseek-v4.1-flash`, no directive, three 10-minute stretches on fresh naked characters): 22 / 30 / 38 model runs of which 50 % / 73 % / 74 % made exactly one model call (the others looked further with `inspect_surroundings`,
+    `get_world_snapshot`, `list_craft_recipes`, or re-sent a plan the key check refused). The last run did 17 `interact` steps (9× wear, hold a weapon, tear a shirt into rags, drink at the sink, wash clothes, apply a bandage, open the television's device panel — closed again by its own token) and one `craft` (a satchel from curtain cloth),
+    none of its plans was refused for naming a retired button, and the prefetch cost 0.3 s of wall time per wake (15 menu requests) with the game at 60 FPS in every 5-second sample of all three runs.  * **The prompt** (`prompt.ts`) no longer discourages the native menus ("the fixed actions are faster") and says it the other way round: read the `#numbers` and `可做配方` of the picture and hand in one connected plan of 3–5 steps; a "live like a real player" section
+    (lights and curtains when home, a can or a cooked meal with the stove turned off after, the sink for water and dirty dressings, wearing what fits, wringing wet clothes, books / television / hand crafts when idle or at night).
 ## Control surface (`0.0.0.0:18899`, `Authorization: Bearer <PZ_CONTROL_TOKEN>`)
 
 | route | effect |

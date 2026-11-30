@@ -615,7 +615,7 @@ Media check (`media/lua/client/SurvivalGuide/SurvivalGuide.lua`):
   `UIElementInterface.isVisible() : Boolean / getX() / getY() / getWidth() / getHeight() : Double`; `UIElement.getTable() : KahluaTable`;
   `KahluaThread.tableget(Object, Object)` (metatable-aware), `pcall(Object, Object[])`.
 
-## Generic native interaction and crafting (since bridge 0.6.0)
+## Generic native interaction and crafting (since bridge 0.6.0; feeds, `ui_status`, `fps` and `placementCursor` since 0.6.1)
 
 The fixed `/action/*` routes cover the high-frequency things a survival loop does. Everything else the game lets a player do
 with an item or a piece of the world is reached through the game's OWN right-click menus: the bridge builds the same menu
@@ -652,6 +652,7 @@ An item may be carried, in a box in reach, or on the floor. Reply:
 * `class`: `direct` (queues an action or flips something), `panel` (opens a display / work window: clothing, TV, fluids, stove dial, crafting window),
   `destructive` (really breaks / removes / dumps something: smash window, remove curtain, disassemble), `needs_cursor` (waits for a placement
   cursor: `ISPlace3DItemCursor`, `TrapBO`, build cursors), `needs_input` (waits for typing or a choice: rename box, alarm clock, sleep-length dialog), `group`.
+* `needs` (0.6.1): set on an entry the bridge can feed what it waits for: `confirm` (the sleep yes/no dialog `onSleep`), `inputText` (a rename box), `placeAt` (`onPlaceItemOnGround`, `ISTrapMenu.onPlaceTrap`), `oven` (the stove dial `onStoveSetting`, feeding it is optional). `null` otherwise.
 * `reason`: for an unavailable entry, the game's own tooltip (missing tools, skills…).
 * Only pure interface housekeeping is left out: favourite, “unwanted”, “no recipes” (the “forbid crafting” switch).
 * Errors: `404 target_not_found`, `409 game_paused | menu_busy | other_floor`, `400` for a malformed target.
@@ -662,7 +663,7 @@ menus 2–19 ms, 2–9 entries per square.
 ### `POST /interact/invoke`
 Body `{ "target": {…same…}, "path": [1,3], "expectFn": "ISWorldObjectContextMenu.onOpenCloseCurtain", "digest": "…"? }`.
 Checks, in this order: the path exists (else `409 option_changed`), the entry runs `expectFn` (outer or inner function; else `409 option_changed`
-with the `fn` it runs now), `class` is not `needs_cursor` / `needs_input` (`409 unsupported_interactive_input`, nothing is clicked), the entry
+with the `fn` it runs now), `class` is not `needs_cursor` / `needs_input` **unless what it waits for is fed** (0.6.1, below; else `409 unsupported_interactive_input`, nothing is clicked), the entry
 is available (`409 not_available` with `reason`), and — only if `digest` is sent — the menu is the listed one (`409 option_changed`). Then the menu
 is reset and the entry's own `onSelect` is called. Reply:
 
@@ -708,6 +709,32 @@ Body `{ "recipe": "RipSheets", "keyItemId": 219938864? }`. The recipe may be giv
 (the automatic mode makes `ISHandcraftAction.FromLogic` throw “expected KahluaTable, got Boolean”, which is why the key item is needed: without `keyItemId` the first
 valid non-tool item of the recipe is taken). Inputs outside the main inventory are moved in first. Reply `{ "ok": true, "recipe": "RipSheets", "accepted": true, "queue": ["ISHandcraftAction"], "keyItem": "Base.Sheet" }`.
 Errors: `404 recipe_not_found`, `409 recipe_unavailable` (not learned), `409 cannot_perform` (materials / tools missing), `409 craft_refused`.
+
+### 0.6.1: feeding what the mouse or the keyboard would give
+
+`POST /interact/invoke` takes four optional extras. Each one is applied only when the entry clicked really waits for it (a feed for a plain entry is ignored), and each one
+ends in the same call the game's own click ends in — nothing is bypassed. Not fed, the entry still answers `409 unsupported_interactive_input` (`needs` says what is missing).
+
+| body field | for | what the bridge does |
+|---|---|---|
+| `placeAt: {x, y, z?}` | `onPlaceItemOnGround`, `ISTrapMenu.onPlaceTrap` (the 3D placement cursor `ISPlace3DItemCursor` / `TrapBO`) | the square must be loaded (`404 target_not_found`); the fields the mouse writes every frame are set by hand (`selectedSqDrop`, `render3DItem{X,Y,Z}Offset` .5/.5/`getSurface`, `Rot` 0), the cursor's own `isValid(sq, false)` is asked (`409 invalid_placement` when the square cannot take it: out of reach, blocked, in a wall, too heavy; the cursor is cleared and nothing is queued), then `tryBuild(x, y, z)`. Reply `fed:["placeAt"]`; the transfer, the walk and the drop are queued under the click's `uiToken`. |
+| `inputText: "…"` (≤ 120 chars) | `onRenameBag` / `onRenameMap` (`ISTextBox`) | `entry:setText(text)` then the box's own `yes` button handler; the box's hidden `ISColorPicker` goes with it. Reply `fed:["inputText"]`, no window is left. |
+| `confirm: true` | `onSleep` (`ISModalDialog` "sleep?") | the dialog's own `onClick(yes)`: its callback (`onConfirmSleep`) queues the walk to the bed under the click's token. |
+| `oven: {toggle?, want?, temp?, timer?}` | `onStoveSetting` (`ISOvenUI`) | the dial is built late (`ISOvenUITimedAction` after the walk), so the values are applied **the moment the window exists** (the `addToUIManager` wrapper of the tag): `temp` (0‒300) and `timer` (minutes, 0‒120) go into the knobs and are written to the stove (`ui:ChangeKnob()`: the dial resets unwritten knobs from the stove every frame), then `ui:onClick(ui.ok)` — the dial's own on/off button — unless `toggle:false`, or `want:"on"|"off"` says the stove is already as wanted. Without an `oven` object the dial is pressed once (the default confirm). The window **stays up** (a viewer can read it) until `close_ui` of the token. |
+
+The reply gains `fed: []` (what was fed) and `ovenFeedPending: true` for a stove dial. Defaults and limits found on the real B42.22.2 client:
+
+* A press of the dial's OK button reaches the stove one tick later (it travels as `sendClientCommand('stove','setOvenParamsAndToggle')`): `activatedAfter` in the report right after the click can still be the old state; the fixture's `state` a moment later is the truth.
+* The sleep dialog is only reachable through an entry that the world menu of this client does **not** list for beds (checked on bed squares on two floors: the world menu offers rest-on-chair, sit and walk entries, no `onSleep`; `onSleep` is only called by the joypad prompt in the vanilla Lua). The `confirm` feed is implemented against the vanilla `ISWorldObjectContextMenu.onSleep` → `onConfirmSleep` path and could not be run end to end here: sleeping keeps its own `POST /action/sleep`.
+
+### `POST /interact/ui_status`
+Body `{ "token": "ui-6" }`. How the operation behind a token stands, read only: `{ "ok": true, "token": "ui-6", "found": true, "pending": 0, "windows": [ {"className":"ISOvenUI","title":""} ], "feed": { "ok": true, "ui": "ISOvenUI", "activatedBefore": false, "temp": 150, "timer": 5, "powered": true, "pressed": true, "activatedAfter": false } }`.
+`pending` is how many queued actions of that operation are left; `feed` is what the stove dial did when it opened (`null` until it has; `err:"no_power"` when the stove has no electricity and the button was not pressed). `found:false` for an unknown or closed token.
+
+### Other 0.6.1 additions
+* `GET /health` carries `fps` (`GameWindow.averageFPS`, one decimal) so a caller can see that its menu reads did not cost frames.
+* `GET /state` carries `placementCursor`: the class of the placement / build cursor the player is dragging (`getCell():getDrag(0)`), or `null`. Building a menu cancels a cursor, so a caller reads no menus while it is not `null`.
+* `GET /nearby/fixtures`, `/nearby/tvs` and `/nearby/beds` are what the runtime's safe-state prefetch merges (one request per square, not per object).
 
 ## Updating to a new game build
 

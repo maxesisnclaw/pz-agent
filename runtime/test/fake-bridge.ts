@@ -24,6 +24,7 @@ import type {
   EquipWeaponReply,
   GameItem,
   InteractCloseUiReply,
+  InteractUiStatusReply,
   InteractInvokeReply,
   InteractInvokeRequest,
   InteractOption,
@@ -835,7 +836,11 @@ export class FakeBridge implements BridgeApi {
       if (depth < request.path.length - 1) level = entry.children;
     }
     if (!entry || entry.fn !== request.expectFn) this.http("/interact/invoke", "option_changed");
-    if (entry.class === "needs_cursor" || entry.class === "needs_input") this.http("/interact/invoke", "unsupported_interactive_input");
+    if (entry.class === "needs_cursor" || entry.class === "needs_input") {
+      // bridge 0.6.1: an entry that waits for the mouse, the keyboard or a dialog is clicked only when what it waits for is handed over
+      const fed = (entry.needs === "confirm" && request.confirm === true) || (entry.needs === "inputText" && request.inputText !== undefined) || (entry.needs === "placeAt" && request.placeAt !== undefined);
+      if (!fed) this.http("/interact/invoke", "unsupported_interactive_input");
+    }
     if (!entry.available) throw new BridgeError("http", "/interact/invoke", "not_available", 409, "not_available", { reason: entry.reason ?? undefined });
     const fn = entry.fn!;
     const queued = this.interactQueues.get(fn);
@@ -846,7 +851,17 @@ export class FakeBridge implements BridgeApi {
     if (queued) this.queue(queued.type, () => effect?.(), queued.ms);
     else effect?.();
     this.bump();
-    return { ok: true, accepted: true, fn, label: entry.label, class: entry.class, queue: queued ? [queued.type] : [], instant: !queued, uiToken: token, openedUi: windowSpec ? [windowSpec] : [] };
+    const fed = [request.confirm === true && entry.needs === "confirm" ? "confirm" : null, request.inputText !== undefined && entry.needs === "inputText" ? "inputText" : null, request.placeAt !== undefined && entry.needs === "placeAt" ? "placeAt" : null].filter((value): value is string => value !== null);
+    return { ok: true, accepted: true, fn, label: entry.label, class: entry.class, queue: queued ? [queued.type] : [], instant: !queued, uiToken: token, openedUi: windowSpec ? [windowSpec] : [], fed, ovenFeedPending: entry.needs === "oven" };
+  }
+
+  /** What the stove dial reports for a token (set by a test); until then the report is not there yet. */
+  uiStatusFeeds = new Map<string, Record<string, unknown>>();
+
+  async interactUiStatus(token: string): Promise<InteractUiStatusReply> {
+    this.record("interactUiStatus", token);
+    const windows = this.openWindows.filter((window) => window.token === token).map(({ className, title }) => ({ className, title }));
+    return { ok: true, token, found: windows.length > 0 || this.uiStatusFeeds.has(token), pending: 0, windows, feed: this.uiStatusFeeds.get(token) ?? null };
   }
 
   async interactCloseUi(token: string): Promise<InteractCloseUiReply> {

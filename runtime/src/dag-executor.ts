@@ -10,7 +10,7 @@
  */
 
 import { BridgeError } from "./bridge-client";
-import type { ActiveMove, BridgeApi, DoorEntry, GameItem, InteractInvokeReply, InteractOption, PlayerState, RipClothingReply, WorldContainer, ZombieSighting } from "./bridge-types";
+import type { ActiveMove, BridgeApi, DoorEntry, EquippedWeapon, GameItem, InteractInvokeReply, InteractOption, PlayerState, RipClothingReply, WorldContainer, ZombieSighting } from "./bridge-types";
 import { AbortedError, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import {
   askTargetAction,
@@ -34,8 +34,9 @@ import {
   type WhileThinkingAction,
 } from "./plan-dag";
 import { bestMeleeWeapon, STOMP_RANGE, swingRange, usableWeapon } from "./skills/combat";
+import { shortFn } from "./interact-view";
 import { containerFreeWeight, isFluidContainer, isFloorContainer, isUsableBandage, isVehicleContainer } from "./items";
-import { bleedingParts, isWalledOff, zombiesWithin } from "./world";
+import { bleedingParts, isWalledOff, untreatedWounds, zombiesWithin } from "./world";
 
 export const DEFAULT_PLAN_POLL_MS = 250;
 /** Close enough to touch: a swing lands, a shove lands, a bite lands. */
@@ -137,7 +138,7 @@ const ZOMBIE_LIVE_EVENTS: ReadonlySet<DagEvent> = new Set<DagEvent>(["zombie_1",
 /** After a zombie event sent the plan to a later step, another zombie event may not do it again inside this time. */
 const LIVE_JUMP_DWELL_MS = 1_500;
 /** Steps that can run for minutes and are cut at any moment: `hold_and_finish` does not apply to them once a zombie is on the character. */
-const OPEN_ENDED_STEPS: ReadonlySet<string> = new Set(["wait", "sleep", "watch_tv"]);
+const OPEN_ENDED_STEPS: ReadonlySet<string> = new Set(["wait", "sleep"]);
 /** A swing at a zombie closer than this is a shove first: no room for a weapon arc, and a shove is what interrupts a lunge. */
 const SHOVE_FIRST_RANGE = 0.8;
 /** Equipping takes about a second: only done while the nearest zombie is farther than this. */
@@ -153,15 +154,35 @@ const FINISH_GRACE_SWINGS = 6;
 const FIGHT_DEADLINE_MS = 40_000;
 /** A weapon whose best blow is under this does not knock a zombie down (butter knife, pocket knife, kitchen knife). */
 export const WEAK_WEAPON_DAMAGE = 0.8;
-/** Shoves in a row that did not drop the zombie before a weak weapon is swung at it. */
+/** A weapon whose blow worn down to less than this (of the damage it has when new) is a stick, not a weapon. */
+export const WEAK_EFFECTIVE_DAMAGE = 0.6;
+/** Shoves in a row that did not drop the zombie before a weak small blade is swung at it. */
 const SHOVES_BEFORE_WEAPON = 4;
 /** How far a shove reaches: bare hands (1.1) less the body offset the swing range already takes off. */
 const SHOVE_REACH = 0.9;
-/** Bare hands, a nearly broken weapon, or a blade too short to knock a zombie back. */
+/** Shoves in a row that did not drop the zombie before a weak weapon that is not worth stabbing with is given up on. */
+export const WEAK_SHOVE_LIMIT = 8;
+/** A weak one-handed blade is stabbed with once the shoves failed, but only while wear has left it at least this much of its blow. */
+export const STAB_MIN_EFFECTIVE_DAMAGE = 0.3;
+/** What a weapon's blow is worth right now: its best damage, less what wear has taken (the same weighting `bestMeleeWeapon` scores with). */
+export function effectiveDamage(weapon: { maxDamage?: number; minDamage?: number; condition?: number; conditionMax?: number }): number {
+  const damage = Math.max(weapon.maxDamage ?? 0, weapon.minDamage ?? 0);
+  const max = weapon.conditionMax ?? 0;
+  const durability = max > 0 ? Math.max(0, Math.min(1, (weapon.condition ?? 0) / max)) : 1;
+  return damage * (0.3 + 0.7 * durability);
+}
+/** Bare hands, a nearly broken weapon, a blade too short to knock a zombie back, or a worn farm tool whose blow wear has all but taken. */
 export function isWeakWeapon(state: Pick<PlayerState, "equippedWeapon">): boolean {
   const weapon = state.equippedWeapon;
   if (!weapon || weapon.ranged || (weapon.condition ?? 0) <= 1) return true;
-  return (weapon.maxDamage ?? 0) < WEAK_WEAPON_DAMAGE;
+  if ((weapon.maxDamage ?? 0) < WEAK_WEAPON_DAMAGE) return true;
+  return effectiveDamage(weapon) < WEAK_EFFECTIVE_DAMAGE;
+}
+/** A weapon that is weak by `isWeakWeapon` and still worth swinging once the shoves failed: a small one-handed blade. Never a two-handed tool (a rake, a hoe): its blows do not even push back. */
+export function worthStabbing(state: Pick<PlayerState, "equippedWeapon">): boolean {
+  const weapon = state.equippedWeapon;
+  if (!weapon || weapon.ranged || (weapon.condition ?? 0) <= 1 || weapon.twoHanded === true) return false;
+  return effectiveDamage(weapon) >= STAB_MIN_EFFECTIVE_DAMAGE;
 }
 /** Walks in toward a zombie that is out of reach (or a prone one too far to stomp) before a fight step gives up; a landed blow resets it. */
 const MAX_APPROACHES = 6;
@@ -171,6 +192,11 @@ export const BANDAGE_SAFE_RADIUS = 2.5;
 export const PANEL_DWELL_MS = 2_000;
 /** What one step may wait for a queued menu action or a craft to run out. */
 const INTERACT_WAIT_MS = 30_000;
+/** How long the stove dial's report is waited for after the queue ran out, and how long a character is given to fall asleep after answering the bed's dialog. */
+const OVEN_FEED_WAIT_MS = 4_000;
+/** A television switched on by a step is kept low (the same level the old viewing skill used). */
+const TV_VOLUME = 0.15;
+const SLEEP_WAIT_MS = 45_000;
 const CRAFT_WAIT_MS = 120_000;
 /** The windows one step opened (by the bridge's `uiToken`): they are closed when the step ends, is cut, or the plan is replaced. */
 interface NodeScope {
@@ -199,6 +225,7 @@ const CODE_WORDS: Record<string, string> = {
   no_bed: "没有床",
   no_power: "电视没电",
   no_curtain: "这扇门窗没有窗帘",
+  invalid_placement: "那一格放不下（够不着、被挡住、有墙或太重）",
   not_safe: "这里不安全，睡不着",
   no_room: "那个箱子装不下了",
   not_a_bag: "那不是背包",
@@ -206,6 +233,7 @@ const CODE_WORDS: Record<string, string> = {
   not_equippable: "那件东西穿不上",
   not_allowed: "游戏不让动这个箱子",
   no_target: "身边没有能下手的目标",
+  weak_weapon: "手上的家伙太弱，连推好几下都没把僵尸放倒：换武器、拉开或关门",
   target_out_of_reach: "差一点距离，打不到",
   too_far_to_stomp: "离得太远，踩不到",
   window_barricaded: "这扇窗钉了木板",
@@ -1181,18 +1209,10 @@ export class DagExecutor {
         return this.lootNearby(action, signal);
       case "store_loot":
         return this.storeLoot(action, signal);
-      case "equip_weapon":
-        return this.equipWeapon(action.itemId, signal);
-      case "wear_clothing":
-        return this.wearClothing(action.itemId, signal);
-      case "rip_clothing":
-        return this.ripClothing(action.itemId, signal);
-      case "maintain_needs":
-        return this.maintainNeeds(action, signal);
+      case "bandage":
+        return this.bandage(signal);
       case "sleep":
         return this.sleep(action.bedKey, signal);
-      case "watch_tv":
-        return this.watchTv(action.tvKey, signal);
       case "wait":
         return this.wait(action, signal);
       case "interact":
@@ -1226,7 +1246,16 @@ export class DagExecutor {
       let reply: InteractInvokeReply | null = null;
       for (let attempt = 0; attempt < 2 && !reply; attempt++) {
         try {
-          reply = await this.bridge.interactInvoke({ target: action.target, path, expectFn: action.fn });
+          reply = await this.bridge.interactInvoke({
+            target: action.target,
+            path,
+            expectFn: action.fn,
+            // what an entry that waits for a dialog, a text, a square or the stove dial is handed (bridge 0.6.1)
+            ...(action.confirm ? { confirm: true } : {}),
+            ...(action.inputText ? { inputText: action.inputText } : {}),
+            ...(action.placeAt ? { placeAt: action.placeAt } : {}),
+            ...(action.oven ? { oven: action.oven } : {}),
+          });
         } catch (error) {
           if (notInGame(error)) throw new AbortedError();
           const code = httpCode(error);
@@ -1249,17 +1278,78 @@ export class DagExecutor {
       }
       this.log("plan_interact_sent", { fn: reply.fn, class: reply.class, queue: reply.queue.length, windows: reply.openedUi.map((window) => window.className), uiToken: reply.uiToken });
       if (signal.aborted) throw new AbortedError();
-      const shownName = reply.label || action.label || "这一项";
+      const shownName = action.label || reply.label || "这一项";
       if (!reply.instant) {
         const idle = await this.waitIdle(signal, INTERACT_WAIT_MS);
         if (!idle) return { ok: false, note: `「${shownName}」一直没做完`, code: "interact_stalled" };
       }
+      // the stove dial is built after the walk to the stove and filled in the moment it exists: what it did is read back
+      let ovenNote = "";
+      if (reply.ovenFeedPending && reply.uiToken) {
+        const fed = await this.readOvenFeed(reply.uiToken, signal);
+        if (fed?.err === "no_power") return { ok: false, note: `「${shownName}」：没通电，开不了`, code: "no_power" };
+        if (fed) ovenNote = fed.pressed === true ? (fed.activatedAfter === true ? "，灶已经开着" : "，灶已经关掉") : "，只看了看面板";
+      }
+      // the television's device panel is only the dial: the set is switched on at a low volume so there is something to watch
+      let tvNote = "";
+      if (shortFn(action.fn) === "openTvPanel" && action.target.kind === "world") tvNote = await this.powerTvAt(action.target.x, action.target.y, signal);
       // a display / work panel is read for a moment even when it opened without any action behind it
       if (reply.class === "panel" || reply.openedUi.length > 0) await this.clock.sleep(PANEL_DWELL_MS, signal);
-      return { ok: true, note: `做了「${shownName}」` };
+      // answering the bed's dialog only starts the walk and the lie-down: the step is done when the character is asleep
+      if (reply.fed?.includes("confirm")) {
+        const asleep = await this.waitAsleep(signal, SLEEP_WAIT_MS);
+        if (!asleep) return { ok: false, note: `「${shownName}」之后一直没睡着`, code: "sleep_stalled" };
+        return { ok: true, note: `做了「${shownName}」，睡着了` };
+      }
+      return { ok: true, note: `做了「${shownName}」${ovenNote}${tvNote}` };
     } finally {
       // cut or replaced while the call was in flight: the windows it opened must not outlive the step
       if (signal.aborted) await this.closeTokens(scope.tokens);
+    }
+  }
+
+  /** Switches the television on that stands on this square (through the bridge's own TV action, volume low); the words say what happened. */
+  private async powerTvAt(x: number, y: number, signal: AbortSignal): Promise<string> {
+    const tvs = (await this.bridge.tvs(6).catch(() => null))?.tvs ?? [];
+    if (signal.aborted) throw new AbortedError();
+    const tv = tvs.find((entry) => Math.floor(entry.x) === x && Math.floor(entry.y) === y) ?? tvs.sort((a, b) => a.distance - b.distance)[0];
+    if (!tv) return "";
+    if (!tv.powered) return "，电视没通电";
+    if (tv.on) return "，电视已经开着";
+    try {
+      await this.bridge.tv({ objectKey: tv.objectKey, power: true, volume: TV_VOLUME });
+      await this.waitIdle(signal, 8_000);
+      return "，电视打开了";
+    } catch (error) {
+      if (notInGame(error)) throw new AbortedError();
+      return `，电视没打开（${httpCode(error) ? codeWord(httpCode(error)!) : (error as Error).message}）`;
+    }
+  }
+
+  /** What the stove dial did when it opened (bridge `ui_status`): polled for a few seconds, null when it never reported. */
+  private async readOvenFeed(token: string, signal: AbortSignal): Promise<{ pressed?: boolean; activatedAfter?: boolean; err?: string } | null> {
+    const deadline = this.clock.now() + OVEN_FEED_WAIT_MS;
+    for (;;) {
+      const status = await this.bridge.interactUiStatus(token).catch((error: unknown) => {
+        if (notInGame(error)) throw new AbortedError();
+        return null;
+      });
+      if (signal.aborted) throw new AbortedError();
+      if (status?.found && status.feed) return status.feed as { pressed?: boolean; activatedAfter?: boolean; err?: string };
+      if (this.clock.now() >= deadline) return null;
+      await this.clock.sleep(this.pollMs, signal);
+    }
+  }
+
+  /** Polls until the character is asleep (or the time runs out). */
+  private async waitAsleep(signal: AbortSignal, timeoutMs: number): Promise<boolean> {
+    const deadline = this.clock.now() + timeoutMs;
+    for (;;) {
+      if (signal.aborted) throw new AbortedError();
+      const state = await this.bridge.state();
+      if (state.isAsleep) return true;
+      if (this.clock.now() >= deadline) return false;
+      await this.clock.sleep(this.pollMs, signal);
     }
   }
 
@@ -1459,10 +1549,13 @@ export class DagExecutor {
       state = await this.state(signal);
     }
     const closest = (): number => Math.min(Number.POSITIVE_INFINITY, ...state.nearestZombies.filter((zombie) => zombie.floor === state.z && !isWalledOff(zombie)).map((zombie) => zombie.distance));
-    if (!usableWeapon(state) && closest() >= SAFE_EQUIP_DISTANCE) {
+    // nothing usable in the hands, or something so weak it is not a weapon (a worn rake): a better carried one is taken while nothing is near
+    if ((!usableWeapon(state) || isWeakWeapon(state)) && closest() >= SAFE_EQUIP_DISTANCE) {
       const inventory = await this.bridge.inventory().catch(() => null);
-      const best = inventory ? bestMeleeWeapon(inventory.items) : null;
-      for (let attempt = 0; best && attempt < 2 && !usableWeapon(state); attempt++) {
+      const found = inventory ? bestMeleeWeapon(inventory.items) : null;
+      const better = found && found.item.id !== state.equippedWeapon?.id && found.item.weapon && !isWeakWeapon({ equippedWeapon: { ...found.item.weapon, id: found.item.id, name: found.item.name } as EquippedWeapon }) ? found : null;
+      const best = !usableWeapon(state) ? found : better;
+      for (let attempt = 0; best && attempt < 2 && (!usableWeapon(state) || (best === better && state.equippedWeapon?.id !== best.item.id)); attempt++) {
         try {
           await this.bridge.equipWeapon(best.item.id);
           await this.waitIdle(signal, 15_000);
@@ -1473,7 +1566,7 @@ export class DagExecutor {
           break;
         }
       }
-      if (best && !usableWeapon(state)) this.log("plan_equip_unverified", { item: best.item.id, equipped: state.equippedWeapon?.name ?? null });
+      if (best && (!usableWeapon(state) || state.equippedWeapon?.id !== best.item.id)) this.log("plan_equip_unverified", { item: best.item.id, equipped: state.equippedWeapon?.name ?? null });
       else if (best) this.log("plan_equip_verified", { item: best.item.id, name: state.equippedWeapon?.name ?? null });
     }
     const maxSwings = action.maxSwings ?? DEFAULT_MAX_SWINGS;
@@ -1501,7 +1594,10 @@ export class DagExecutor {
       if (!target) return { ok: kills > 0, note: kills > 0 ? `打倒 ${kills} 只，附近没有别的僵尸了` : "附近没有能打的僵尸", code: kills > 0 ? undefined : "no_target" };
       const prone = target.knockedDown === true;
       // a weak weapon is not swung: the shove goes in instead, and the shove is as short as bare hands (reach 0.9)
-      const shoving = !prone && isWeakWeapon(state) && shoveRun < SHOVES_BEFORE_WEAPON;
+      const weakGear = isWeakWeapon(state);
+      const stabbable = worthStabbing(state);
+      // a weak weapon is not swung: the shove goes in instead (a small blade is tried only after several shoves did not drop it; a worn farm tool never)
+      const shoving = !prone && weakGear && (shoveRun < SHOVES_BEFORE_WEAPON || !stabbable);
       const reach = shoving ? Math.min(swingRange(state), SHOVE_REACH) : swingRange(state);
       const armed = usableWeapon(state) !== null;
       if (swings >= maxSwings && candidates.some((zombie) => zombie !== target && zombie.knockedDown !== true && zombie.distance < PAIR_RADIUS && (zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false)))) break;
@@ -1541,8 +1637,13 @@ export class DagExecutor {
       // A short blade (a butter knife, a pocket knife) or bare hands do not knock a zombie back: eight stabs later it is
       // still coming and bites. The shove is what puts it on the floor, and the stomp that follows is what kills it. Only
       // after several shoves that did not take it down is the weapon tried.
-      const weak = isWeakWeapon(state);
-      const mode = prone ? "stomp" : armed && (weak ? shoveRun >= SHOVES_BEFORE_WEAPON : target.distance >= SHOVE_FIRST_RANGE) ? "melee" : "shove";
+      const weak = weakGear;
+      // the weak weapon that is not worth stabbing with is given up on after a run of shoves that dropped nothing: the thinking layer decides (swap, kite, shut a door) instead of the fight going on until the bites land
+      if (!prone && weak && !stabbable && shoveRun >= WEAK_SHOVE_LIMIT) {
+        const name = state.equippedWeapon?.name ?? "空手";
+        return { ok: kills > 0, note: `${kills > 0 ? `打倒 ${kills} 只，` : ""}手上的${name}太弱，连推 ${shoveRun} 下都没把僵尸放倒，别再硬耗：换武器、拉开或关门`, code: kills > 0 ? undefined : "weak_weapon" };
+      }
+      const mode = prone ? "stomp" : armed && (weak ? shoveRun >= SHOVES_BEFORE_WEAPON && stabbable : target.distance >= SHOVE_FIRST_RANGE) ? "melee" : "shove";
       let reply = null;
       let refusals = 0;
       for (let attempt = 0; attempt < 3 && !reply; attempt++) {
@@ -1686,34 +1787,10 @@ export class DagExecutor {
     return { ok: stored > 0, note: stored > 0 ? `把 ${stored} 件东西放进了 ${target.containerKey}` : `一件也没放进去（${target.containerKey} 满了或打不开）`, code: stored > 0 ? undefined : "nothing_stored" };
   }
 
-  private async equipWeapon(itemId: number | undefined, signal: AbortSignal): Promise<ActionOutcome> {
-    const inventory = await this.bridge.inventory();
-    const chosen: GameItem | undefined = itemId !== undefined ? inventory.items.find((item) => item.id === itemId) : bestMeleeWeapon(inventory.items)?.item;
-    if (!chosen) return { ok: false, note: itemId !== undefined ? `身上没有编号 ${itemId} 的东西` : "身上没有能用的近战武器", code: "no_weapon" };
-    if (!chosen.weapon) return { ok: false, note: `${chosen.name} 不是武器`, code: "not_a_weapon" };
-    await this.bridge.equipWeapon(chosen.id);
-    const idle = await this.waitIdle(signal, 15_000);
-    if (!idle) return { ok: false, note: "武器一直没拿到手上" };
-    return { ok: true, note: `拿起了 ${chosen.name}` };
-  }
-
-  private async wearClothing(itemId: number | undefined, signal: AbortSignal): Promise<ActionOutcome> {
-    const inventory = await this.bridge.inventory();
-    const wearable = (item: GameItem): boolean => item.clothing?.bodyLocation !== undefined || item.bag !== undefined;
-    const chosen: GameItem | undefined = itemId !== undefined ? inventory.items.find((item) => item.id === itemId) : inventory.items.find((item) => wearable(item) && !item.equipped);
-    if (!chosen) return { ok: false, note: itemId !== undefined ? `身上没有编号 ${itemId} 的衣物` : "身上没有能穿的衣物", code: "no_clothing" };
-    if (!wearable(chosen)) return { ok: false, note: `${chosen.name} 穿不上`, code: "not_equippable" };
-    await this.bridge.wearItem(chosen.id);
-    const idle = await this.waitIdle(signal, 15_000);
-    if (!idle) return { ok: false, note: "穿衣动作一直没做完" };
-    return { ok: true, note: `穿上了 ${chosen.name}` };
-  }
-
-  private async maintainNeeds(action: Extract<DagAction, { type: "maintain_needs" }>, signal: AbortSignal): Promise<ActionOutcome> {
+  private async bandage(signal: AbortSignal): Promise<ActionOutcome> {
     const state = await this.state(signal);
-    const bandage = action.bandage ?? bleedingParts(state).length > 0;
-    const eat = action.eat ?? state.hunger > 0.25;
-    const drink = action.drink ?? state.thirst > 0.25;
+    // first aid only (eating, drinking and the rest are the game's own menu entries now): nothing to dress is not an error
+    const bandage = bleedingParts(state).length > 0 || untreatedWounds(state).length > 0;
     const notes: string[] = [];
     let done = 0;
     if (bandage) {
@@ -1754,28 +1831,8 @@ export class DagExecutor {
         } else notes.push(`包扎：${httpCode(error) ? codeWord(httpCode(error)!) : (error as Error).message}`);
       }
     }
-    if (eat) {
-      try {
-        await this.bridge.eat();
-        if (await this.waitIdle(signal)) done += 1;
-        else notes.push("吃东西超时");
-      } catch (error) {
-        if (notInGame(error)) throw new AbortedError();
-        notes.push(`吃：${httpCode(error) ? codeWord(httpCode(error)!) : (error as Error).message}`);
-      }
-    }
-    if (drink) {
-      try {
-        await this.bridge.drink();
-        if (await this.waitIdle(signal)) done += 1;
-        else notes.push("喝水超时");
-      } catch (error) {
-        if (notInGame(error)) throw new AbortedError();
-        notes.push(`喝：${httpCode(error) ? codeWord(httpCode(error)!) : (error as Error).message}`);
-      }
-    }
-    if (!bandage && !eat && !drink) return { ok: true, note: "暂时不用吃喝包扎" };
-    return { ok: done > 0, note: done > 0 ? `处理了 ${done} 件事${notes.length ? `（${notes.join("；")}）` : ""}` : `什么也没做成：${notes.join("；")}`, code: done > 0 ? undefined : "needs_failed" };
+    if (!bandage) return { ok: true, note: "身上没有要包的伤" };
+    return { ok: done > 0, note: done > 0 ? `包扎好了${notes.length ? `（${notes.join("；")}）` : ""}` : `什么也没做成：${notes.join("；")}`, code: done > 0 ? undefined : "needs_failed" };
   }
 
   /**
@@ -1877,15 +1934,6 @@ export class DagExecutor {
     return { ok: false, note: "躺下之后一直没睡着", code: "sleep_stalled" };
   }
 
-  private async watchTv(tvKey: string | undefined, signal: AbortSignal): Promise<ActionOutcome> {
-    const tvs = (await this.bridge.tvs(10).catch(() => null))?.tvs ?? [];
-    const tv = tvKey ? tvs.find((entry) => entry.objectKey === tvKey) : tvs.filter((entry) => entry.powered).sort((a, b) => a.distance - b.distance)[0];
-    if (!tv) return { ok: false, note: tvKey ? `现场没有 ${tvKey} 这台电视` : "附近没有通电的电视", code: "no_tv" };
-    await this.bridge.tv({ objectKey: tv.objectKey, power: true });
-    const idle = await this.waitIdle(signal, 10_000);
-    return { ok: idle, note: idle ? `打开了 ${tv.objectKey}` : "电视一直没打开" };
-  }
-
   private async wait(action: Extract<DagAction, { type: "wait" }>, signal: AbortSignal): Promise<ActionOutcome> {
     const seconds = action.seconds ?? 3;
     if (action.sit) await this.bridge.sitRest(true).catch(() => undefined);
@@ -1913,7 +1961,7 @@ export class DagExecutor {
     // a fight step is *supposed* to have a zombie on it (or walking at it): those are not news, they are the job.
     // A second zombie closing in is: the plan's own `zombie_2plus` branch decides whether to keep swinging.
     if (action.type === "fight_nearest") return event === "zombie_1" || event === "spotted" || event === "zombie_unaware";
-    if (action.type === "maintain_needs" && action.bandage !== false) return event === "bleeding";
+    if (action.type === "bandage") return event === "bleeding";
     return false;
   }
 

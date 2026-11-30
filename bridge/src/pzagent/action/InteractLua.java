@@ -16,7 +16,7 @@ import zombie.Lua.LuaManager;
  * source is pure ASCII on purpose: `loadstring` mangles anything else.
  */
 final class InteractLua {
-    static final int VERSION = 1;
+    static final int VERSION = 2;
 
     private InteractLua() { }
 
@@ -50,7 +50,7 @@ final class InteractLua {
     private static final String SOURCE = """
 PZA = PZA or {}
 local A = PZA
-A.version = 1
+A.version = 2
 A.tokens = A.tokens or {}
 A.seq = A.seq or 0
 
@@ -141,6 +141,18 @@ function A.classify(fn)
   return "direct"
 end
 
+-- what a click that stops at the mouse or the keyboard can be fed (0.6.1):
+-- confirm (a yes/no dialog), inputText (a text box), placeAt (a placement cursor), oven (the stove dial, optional)
+function A.needOf(fn)
+  if not fn then return nil end
+  local sn = shortName(fn)
+  if sn == "onSleep" then return "confirm" end
+  if has(sn, "Rename") then return "inputText" end
+  if sn == "onPlaceItemOnGround" or sn == "onPlaceTrap" then return "placeAt" end
+  if has(sn, "StoveSetting") then return "oven" end
+  return nil
+end
+
 -- ===== menu reset: the same effect as ISContextMenu.get's reset, but it ends invisible =====
 function A.cleanup(pnum)
   local ctx = getPlayerContextMenu(pnum)
@@ -214,7 +226,7 @@ end
 function A.nodeOf(o, path)
   local fn = A.effectiveFn(o)
   local node = { path = path, label = stripTags(o.name) or "", available = not (o.notAvailable or o.isDisabled) }
-  if fn then node.fn = fn; node.class = A.classify(fn) else node.class = "group" end
+  if fn then node.fn = fn; node.class = A.classify(fn); node.needs = A.needOf(fn) else node.class = "group" end
   if not node.available and o.toolTip then
     local d = stripTags(o.toolTip.description)
     if d and d ~= "" then node.reason = string.sub(d, 1, 200) end
@@ -316,7 +328,14 @@ function A.installHook()
       for _, e in ipairs(tag.els) do if e == self then record = false end end
     end
     local r = A.orig(self, ...)
-    if record then tag.els[#tag.els + 1] = self end
+    if record then
+      tag.els[#tag.els + 1] = self
+      -- the stove dial is built late (after the walk to the stove): the fed values are applied the moment it exists
+      if tag.feed and tostring(self.Type) == "ISOvenUI" then
+        local okf, res = pcall(A.applyOven, tag, self)
+        tag.feedResult = okf and res or { ok = false, err = "lua_error", message = tostring(res) }
+      end
+    end
     return r
   end
   ISUIElement.addToUIManager = A.hooked
@@ -403,8 +422,100 @@ function A.purgeTokens()
   return n
 end
 
+-- ===== feeding the mouse / keyboard (0.6.1): the same final calls a click makes, nothing bypassed =====
+-- stove dial: knobs set (and written into the stove, or the next frame's update would reset them), then the OK button is pressed
+function A.applyOven(tag, ui)
+  local f = tag.feed
+  local oven = ui.oven
+  local r = { ok = true, ui = "ISOvenUI" }
+  r.activatedBefore = oven:Activated() and true or false
+  if f.ovenTemp ~= nil then ui.tempKnob:setKnobPosition(f.ovenTemp) end
+  if f.ovenTimer ~= nil then ui.timerKnob:setKnobPosition(f.ovenTimer) end
+  if f.ovenTemp ~= nil or f.ovenTimer ~= nil then ui:ChangeKnob() end
+  r.temp = ui.tempKnob:getValue()
+  r.timer = ui.timerKnob:getValue()
+  local press = f.ovenToggle ~= false
+  if f.ovenWant == "on" then press = not r.activatedBefore end
+  if f.ovenWant == "off" then press = r.activatedBefore end
+  local powered = oven:getContainer() ~= nil and oven:getContainer():isPowered()
+  r.powered = powered and true or false
+  if press and powered then
+    ui:onClick(ui.ok)
+    r.pressed = true
+  else
+    r.pressed = false
+    if press and not powered then r.err = "no_power" end
+  end
+  r.activatedAfter = oven:Activated() and true or false
+  return r
+end
+
+-- placement cursor: the fields the mouse writes every frame are written by hand, validated, then tryBuild (what the click calls)
+function A.feedPlace(p, pnum, cursor, x, y, z)
+  local sq = getCell():getGridSquare(x, y, z)
+  if not sq then return { ok = false, err = "target_not_found", message = "no loaded square there" } end
+  cursor.selectedSqDrop = sq
+  cursor.render3DItemXOffset = 0.5
+  cursor.render3DItemYOffset = 0.5
+  cursor.render3DItemRot = 0
+  cursor.render3DItemZOffset = cursor:getSurface(sq)
+  local valid = cursor:isValid(sq, false)
+  if not valid then return { ok = false, err = "invalid_placement", message = "the game says that square cannot take it (out of reach, blocked, in a wall or too heavy)" } end
+  cursor:tryBuild(x, y, z)
+  return { ok = true, placedAt = { x = x, y = y, z = z } }
+end
+
+-- yes/no dialog and text box: filled in and confirmed through the dialog's own button handler
+function A.feedModals(tag, feed)
+  local kept = {}
+  local done = {}
+  local typed = false
+  for _, el in ipairs(tag.els) do
+    local t = tostring(el.Type)
+    if t == "ISModalDialog" and feed.confirm and el.yes then
+      el:onClick(el.yes)
+      done[#done + 1] = "confirm"
+    elseif t == "ISTextBox" and feed.inputText ~= nil and el.yes and el.entry then
+      el.entry:setText(feed.inputText)
+      el:onClick(el.yes)
+      typed = true
+      done[#done + 1] = "inputText"
+    else
+      kept[#kept + 1] = el
+    end
+  end
+  -- the text box leaves its hidden colour picker behind: it is part of the same answer
+  if typed then
+    local rest = {}
+    for _, el in ipairs(kept) do
+      if tostring(el.Type) == "ISColorPicker" then
+        pcall(function() el:setVisible(false) end)
+        pcall(function() el:removeFromUIManager() end)
+      else
+        rest[#rest + 1] = el
+      end
+    end
+    kept = rest
+  end
+  tag.els = kept
+  return done
+end
+
+-- how a token's operation stands: actions of it still queued, windows it owns, what the feed did
+function A.status(id)
+  local tag = A.tokens[id]
+  if not tag then return { found = false } end
+  local p = getSpecificPlayer(0)
+  local pending = 0
+  local q = ISTimedActionQueue.getTimedActionQueue(p)
+  if q and q.queue then
+    for _, a in ipairs(q.queue) do if a.__pzaTag == tag then pending = pending + 1 end end
+  end
+  return { found = true, pending = pending, windows = describeEls(tag), feed = tag.feedResult }
+end
+
 -- ===== invoke: rebuild the menu, walk the index path, click exactly like ISContextMenu:onMouseUp =====
-function A.invoke(pnum, kind, a1, a2, a3, pathStr, expectFn)
+function A.invoke(pnum, kind, a1, a2, a3, pathStr, expectFn, confirm, inputText, px, py, pz, ovenToggle, ovenWant, ovenTemp, ovenTimer)
   local p = getSpecificPlayer(pnum)
   local root = getPlayerContextMenu(pnum)
   if root and root:isVisible() then return { ok = false, err = "menu_busy" } end
@@ -432,34 +543,72 @@ function A.invoke(pnum, kind, a1, a2, a3, pathStr, expectFn)
     return { ok = false, err = "option_changed", message = "the option at that path now runs " .. tostring(fn), fn = fn, label = label }
   end
   local cls = A.classify(fn)
-  if cls == "needs_cursor" or cls == "needs_input" then
+  local need = A.needOf(fn)
+  local fed = (need == "confirm" and confirm == true) or (need == "inputText" and inputText ~= nil) or (need == "placeAt" and px ~= nil)
+  if (cls == "needs_cursor" or cls == "needs_input") and not fed then
     A.cleanup(pnum)
-    return { ok = false, err = "unsupported_interactive_input", class = cls, fn = fn, label = label }
+    return { ok = false, err = "unsupported_interactive_input", class = cls, fn = fn, label = label, needs = need }
   end
   if opt.notAvailable or opt.isDisabled then
     local reason = opt.toolTip and stripTags(opt.toolTip.description) or nil
     A.cleanup(pnum)
     return { ok = false, err = "not_available", fn = fn, label = label, reason = reason }
   end
+  -- a placement is checked before anything is clicked: the square has to be loaded
+  if need == "placeAt" and px ~= nil and not getCell():getGridSquare(px, py, pz) then
+    A.cleanup(pnum)
+    return { ok = false, err = "target_not_found", message = "the placement square is not loaded", fn = fn, label = label }
+  end
   A.installHook()
   A.purgeTokens()
   A.seq = A.seq + 1
   local tag = { id = "ui-" .. A.seq, els = {}, ms = getTimestampMs() }
+  tag.feed = { confirm = confirm == true, inputText = inputText, ovenToggle = ovenToggle, ovenWant = ovenWant, ovenTemp = ovenTemp, ovenTimer = ovenTimer }
   local before = A.queueTypes(p)
   A.activeTag = tag
   ISContextMenu.globalPlayerContext = pnum
   ctx:closeAll()
   local okc, e = pcall(opt.onSelect, opt.target, opt.param1, opt.param2, opt.param3, opt.param4, opt.param5, opt.param6, opt.param7, opt.param8, opt.param9, opt.param10)
-  A.activeTag = nil
   A.stampQueue(p, tag)
   A.cleanup(pnum)
   if not okc then
+    A.activeTag = nil
     A.tokens[tag.id] = tag
     A.closeUi(tag.id)
     return { ok = false, err = "interact_failed", message = tostring(e), fn = fn, label = label }
   end
-  -- a click that turned out to wait for the mouse or the keyboard (not caught by its name): undone on the spot
+  -- what the click stopped at is answered with what was fed (inside the tag, so what the answer queues belongs to this operation too)
+  local fedWhat = {}
   local drag = getCell():getDrag(pnum)
+  if need == "placeAt" and px ~= nil and drag then
+    local okp, res = pcall(A.feedPlace, p, pnum, drag, px, py, pz)
+    if not okp then res = { ok = false, err = "lua_error", message = tostring(res) } end
+    if not res.ok then
+      A.activeTag = nil
+      if getCell():getDrag(pnum) then getCell():setDrag(nil, pnum) end
+      A.tokens[tag.id] = tag
+      A.closeUi(tag.id)
+      ISTimedActionQueue.clear(p)
+      res.fn = fn
+      res.label = label
+      return res
+    end
+    fedWhat[#fedWhat + 1] = "placeAt"
+    if getCell():getDrag(pnum) == drag then getCell():setDrag(nil, pnum) end
+  elseif need == "confirm" or need == "inputText" then
+    local okm, done = pcall(A.feedModals, tag, tag.feed)
+    if not okm then
+      A.activeTag = nil
+      A.tokens[tag.id] = tag
+      A.closeUi(tag.id)
+      return { ok = false, err = "interact_failed", message = tostring(done), fn = fn, label = label }
+    end
+    for _, d in ipairs(done) do fedWhat[#fedWhat + 1] = d end
+  end
+  A.activeTag = nil
+  A.stampQueue(p, tag)
+  -- a click that turned out to wait for the mouse or the keyboard (not caught by its name, or nothing was fed): undone on the spot
+  drag = getCell():getDrag(pnum)
   local modal = false
   for _, el in ipairs(tag.els) do
     if A.MODAL_TYPES[tostring(el.Type)] then modal = true end
@@ -469,10 +618,10 @@ function A.invoke(pnum, kind, a1, a2, a3, pathStr, expectFn)
     A.tokens[tag.id] = tag
     A.closeUi(tag.id)
     ISTimedActionQueue.clear(p)
-    return { ok = false, err = "unsupported_interactive_input", class = drag and "needs_cursor" or "needs_input", fn = fn, label = label, posthoc = true }
+    return { ok = false, err = "unsupported_interactive_input", class = drag and "needs_cursor" or "needs_input", fn = fn, label = label, posthoc = true, needs = need }
   end
   local after = A.queueTypes(p)
-  local r = { ok = true, accepted = true, fn = fn, label = label, class = cls, queue = after, instant = (#after <= #before) }
+  local r = { ok = true, accepted = true, fn = fn, label = label, class = cls, queue = after, instant = (#after <= #before), fed = fedWhat, ovenFeedPending = (need == "oven") }
   if #tag.els > 0 or #after > #before then
     A.tokens[tag.id] = tag
     r.uiToken = tag.id

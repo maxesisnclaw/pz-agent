@@ -40,23 +40,10 @@ const hunter = (id: number, distance: number, extra: Partial<ZombieSighting> = {
 const wornShirt = (id = 51) => item(id, "Tshirt", "穿着的T恤", "Clothing", 0.3, { equipped: true, clothing: { bodyLocation: "Tshirt", dirtiness: 5, bloodLevel: 0 }, rippableWorn: "RipClothing" });
 const wornShoes = (id = 52) => item(id, "Shoes_Trainers", "运动鞋", "Clothing", 0.8, { equipped: true, clothing: { bodyLocation: "Shoes" } });
 const bleedRight = () => [{ part: "UpperArm_R", bleeding: true, scratched: true }];
-const bandageStep = () => plan({ title: "止血", nodes: [{ id: "n1", label: "包扎右臂", action: { type: "maintain_needs", bandage: true, eat: false, drink: false } }] });
+const bandageStep = () => plan({ title: "止血", nodes: [{ id: "n1", label: "包扎右臂", action: { type: "bandage" } }] });
 const names = (bridge: FakeBridge, wanted: string[]) => bridge.calls.map((call) => call.name).filter((name) => wanted.includes(name));
 
 describe("a bleeding character always has cloth to tear (bridge 0.5.3)", () => {
-  test("a rip_clothing step on a garment that is worn takes it off with the game's own take-off, then tears it into rags", async () => {
-    const { bridge, exec } = rig();
-    bridge.inventoryItems = [wornShirt(51)];
-    exec.load(plan({ title: "撕身上的T恤", nodes: [{ id: "n1", action: { type: "rip_clothing", itemId: 51 } }] }));
-    await until(() => settled(exec), 3_000, "the rip");
-    const calls = bridge.called("ripClothing");
-    expect(calls).toHaveLength(2); // take-off queued, then the craft
-    expect(calls[0]!.args).toEqual({ itemId: 51, allowEquipped: true });
-    expect(calls[1]!.args).toEqual({ itemId: 51, allowEquipped: true });
-    expect(bridge.inventoryItems.some((entry) => entry.id === 51)).toBe(false); // torn up
-    expect(bridge.inventoryItems.filter((entry) => entry.fullType === "Base.RippedSheets" && entry.medical?.canBandage).length).toBeGreaterThan(0);
-  });
-
   test("the bridge's unequip_item is a real call on the client: a worn item comes off, one that is already off says so", async () => {
     const bridge = new FakeBridge({ multiplayer: false });
     bridge.inventoryItems = [wornShirt(51), item(60, "Shirt", "备用衬衫", "Clothing", 0.3)];
@@ -66,7 +53,7 @@ describe("a bleeding character always has cloth to tear (bridge 0.5.3)", () => {
     expect(await bridge.unequipItem(60)).toMatchObject({ alreadyOff: true });
   });
 
-  test("maintain_needs{bandage} with nothing in the bags but a worn T-shirt: it strips the shirt, tears it, dresses the wound and the bleeding stops", async () => {
+  test("a bandage step with nothing in the bags but a worn T-shirt: it strips the shirt, tears it, dresses the wound and the bleeding stops", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.player.injuries = bleedRight();
     bridge.inventoryItems = [wornShirt(51), wornShoes(52)];
@@ -182,7 +169,7 @@ describe("a bleeding character always has cloth to tear (bridge 0.5.3)", () => {
     bridge.inventoryItems = [wornShirt(51), wornShoes(52)];
     let text = (await readSituation(bridge, { radius: 8 })).text;
     expect(text).toContain("身上穿着能脱下来撕的棉布衣服（穿着的T恤，编号 51）");
-    expect(text).toContain("maintain_needs{bandage:true}");
+    expect(text).toContain("交 bandage 这一步");
     expect(text).not.toContain("穿在身上的衣服撕不了");
     expect(text).not.toContain("运动鞋，编号 52");
     bridge.containerList = [{ ...container("corpse:100,100,0:0", "corpse", HOME.x + 1, HOME.y, 50, [item(70, "Shirt_Denim", "死者的衬衫", "Clothing", 0.4, { rippable: "RipClothing" })]), object: "IsoDeadBody" }];
@@ -199,13 +186,13 @@ describe("zombie_2plus never inherits a stand-and-fight the author did not write
   const fightPlan = (extra: Record<string, unknown> = {}, on: Record<string, string> = {}) =>
     ({ title: "守门", default_while_thinking: "shove_or_fight", nodes: [{ id: "n1", label: "迎战", action: { type: "fight_nearest" }, ...(Object.keys(on).length ? { on } : {}) }], ...extra });
 
-  test("compile: an unwritten zombie_2plus / bleeding exit under a shove_or_fight default is ask_l2:kite_sprint, with a note; zombie_1 still fights", () => {
+  test("compile: an unwritten zombie_2plus exit under a shove_or_fight default is ask_l2:kite_sprint and an unwritten bleeding exit is ask_l2:bandage_now, with notes; zombie_1 still fights", () => {
     const compiled = compilePlan(fightPlan());
     expect(compiled.ok).toBe(true);
     if (!compiled.ok) return;
     const branches = compiled.plan.nodes[0]!.branches;
     expect(branches.zombie_2plus).toBe("ask_l2:kite_sprint");
-    expect(branches.bleeding).toBe("ask_l2:kite_sprint");
+    expect(branches.bleeding).toBe("ask_l2:bandage_now");
     expect(branches.zombie_1).toBe("ask_l2:shove_or_fight");
     expect(branches.spotted).toBe("ask_l2:shove_or_fight");
     expect(compiled.plan.defaultWhileThinking).toBe("shove_or_fight");
@@ -216,7 +203,7 @@ describe("zombie_2plus never inherits a stand-and-fight the author did not write
   test("compile: an explicit ask_l2:shove_or_fight on zombie_2plus (or bleeding) is respected; the other defaults are untouched", () => {
     const explicit = compilePlan(fightPlan({}, { zombie_2plus: "ask_l2:shove_or_fight" }));
     expect(explicit.ok && explicit.plan.nodes[0]!.branches.zombie_2plus).toBe("ask_l2:shove_or_fight");
-    expect(explicit.ok && explicit.plan.nodes[0]!.branches.bleeding).toBe("ask_l2:kite_sprint");
+    expect(explicit.ok && explicit.plan.nodes[0]!.branches.bleeding).toBe("ask_l2:bandage_now");
     const kite = compilePlan(fightPlan({ default_while_thinking: "kite_away" }));
     expect(kite.ok && kite.plan.nodes[0]!.branches.zombie_2plus).toBe("ask_l2:kite_away");
     const stand = compilePlan(fightPlan({ default_while_thinking: "stand_still" }));
@@ -225,6 +212,8 @@ describe("zombie_2plus never inherits a stand-and-fight the author did not write
     expect(own.ok && own.plan.nodes[0]!.branches.zombie_2plus).toBe("ask_l2:climb_escape_window");
     expect(implicitWhileFor("zombie_2plus", "shove_or_fight")).toBe("kite_sprint");
     expect(implicitWhileFor("zombie_1", "shove_or_fight")).toBe("shove_or_fight");
+    // an unwritten bleeding exit is first aid whatever the default is (soak-060: a character with cloth in the pocket bled out waiting ten seconds for the model)
+    for (const fallback of ["kite_away", "kite_sprint", "shove_or_fight", "stand_still", "hold_and_finish"] as const) expect(implicitWhileFor("bleeding", fallback)).toBe("bandage_now");
   });
 
   test("soak r3 generation 3: three zombies at the door, shove_or_fight default, nothing written for zombie_2plus → a sprint, no duel", async () => {

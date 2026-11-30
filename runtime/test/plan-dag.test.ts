@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { compilePlan, DAG_EVENTS, planView, type CompiledPlan } from "../src/plan-dag";
+import { compilePlan, DAG_ACTION_TYPES, DAG_EVENTS, keyFloor, planView, type CompiledPlan } from "../src/plan-dag";
 
 const compile = (raw: unknown, context?: Parameters<typeof compilePlan>[1]) => compilePlan(raw, context);
 const ok = (raw: unknown, context?: Parameters<typeof compilePlan>[1]): CompiledPlan => {
@@ -17,8 +17,8 @@ describe("plan graph: what a model wrote becoming a walkable plan", () => {
       reason: "空手不敢出去",
       default_while_thinking: "kite_away",
       nodes: [
-        step({ type: "equip_weapon" }, { id: "n1", label: "拿撬棍", on: { blocked: "ask_l2:shove_or_fight" } }),
-        step({ type: "wear_clothing" }, { id: "n2", label: "穿上衣" }),
+        step({ type: "loot_nearby" }, { id: "n1", label: "翻柜子找撬棍", on: { blocked: "ask_l2:shove_or_fight" } }),
+        step({ type: "bandage" }, { id: "n2", label: "包好伤口" }),
         step({ type: "move_to", x: 112, y: 98, run: true }, { id: "n3", label: "走到门口", on: { zombie_1: "ask_l2:shove_or_fight", low_endurance: "ask_l2:hold_and_finish" } }),
       ],
     });
@@ -27,7 +27,9 @@ describe("plan graph: what a model wrote becoming a walkable plan", () => {
     // explicit branches survive, implicit ones are filled in
     expect(plan.nodes[0]!.on).toEqual({ blocked: "ask_l2:shove_or_fight" });
     expect(plan.nodes[0]!.branches.ok).toBe("n2");
-    expect(plan.nodes[0]!.branches.bleeding).toBe("ask_l2:kite_away");
+    // an unwritten bleeding exit is first aid whatever the default is
+    expect(plan.nodes[0]!.branches.bleeding).toBe("ask_l2:bandage_now");
+    expect(plan.nodes[0]!.branches.zombie_1).toBe("ask_l2:kite_away");
     expect(plan.nodes[2]!.branches.ok).toBe("ask_l2:stand_still");
     expect(plan.nodes[2]!.branches.low_endurance).toBe("ask_l2:hold_and_finish");
     expect(plan.nodes[2]!.branches.blocked).toBe("ask_l2:kite_away");
@@ -120,7 +122,7 @@ describe("plan graph: what is actually broken is refused with a reason", () => {
     expect(refused({ nodes: [step({ type: "climb_window", key: "door:front" })] }, { knownKeys }).issues[0]).toContain("门不是窗");
     expect(compile({ nodes: [step({ type: "climb_window", key: "window:kitchen" })] }, { knownKeys }).ok).toBe(true);
     expect(refused({ nodes: [step({ type: "loot_nearby", containerKey: "obj:cupboard" })] }, { knownKeys }).issues[0]).toContain("obj:cupboard");
-    expect(refused({ nodes: [step({ type: "equip_weapon", itemId: 99 })] }, { knownKeys }).issues[0]).toContain("99");
+    expect(refused({ nodes: [step({ type: "loot_nearby", take: [99] })] }, { knownKeys }).issues[0]).toContain("99");
     // a key that does not look like an engine key is left alone (it may be outside the scanned radius)
     expect(compile({ nodes: [step({ type: "door", key: "front door", op: "close" })] }, { knownKeys }).ok).toBe(true);
   });
@@ -147,5 +149,95 @@ describe("plan graph: the snapshot the screen draws", () => {
     expect(view.whileThinkingLabel).toBe("背向拉开");
     const shown = [view.title, view.reason, ...view.nodes.map((node) => node.label), ...view.activeBranches.flatMap((branch) => [branch.conditionLabel, branch.targetLabel]), view.whileThinkingLabel ?? "", view.triggerNote ?? ""].join(" ");
     for (const word of ["L1", "L2", "DAG", "ask_l2", "node"]) expect(shown).not.toContain(word);
+  });
+});
+
+describe("route A: the life-side buttons are gone, the game's own menu entries are written as #numbers", () => {
+  const refs = new Map([
+    ["#1", { target: { kind: "item" as const, itemId: 88 }, path: [1], fn: "ISInventoryPaneContextMenu.onEat", label: "开罐", class: "direct" }],
+    ["#2", { target: { kind: "world" as const, x: 2156, y: 6089 }, path: [1, 1], fn: "ISWorldObjectContextMenu.onDrink", label: "饮用", class: "direct" }],
+    ["#3", { target: { kind: "world" as const, x: 2160, y: 6090 }, path: [1, 2], fn: "ISWorldObjectContextMenu.onStoveSetting", label: "设置", class: "panel", needs: "oven" as const }],
+    ["#4", { target: { kind: "world" as const, x: 2160, y: 6092 }, path: [1], fn: "ISWorldObjectContextMenu.onToggleMicrowave", label: "开启", class: "direct" }],
+    ["#5", { target: { kind: "world" as const, x: 2150, y: 6086 }, path: [4], fn: "ISWorldObjectContextMenu.onSleep", label: "睡觉", class: "needs_input", needs: "confirm" as const }],
+    ["#6", { target: { kind: "item" as const, itemId: 7 }, path: [4], fn: "ISInventoryPaneContextMenu.onPlaceItemOnGround", label: "放置物品", class: "needs_cursor", needs: "placeAt" as const }],
+  ]);
+
+  test("every retired life-side action type is refused with the way to say it, and the action list has shrunk to the physical primitives", () => {
+    for (const gone of ["wear_clothing", "rip_clothing", "equip_weapon", "watch_tv", "maintain_needs"]) {
+      const result = compile({ nodes: [step({ type: gone })] }, { interactions: refs });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.issues[0]).toContain("已经撤掉");
+        expect(result.issues[0]).toContain("interact");
+      }
+    }
+    expect(DAG_ACTION_TYPES).toEqual(["move_to", "flee", "door", "climb_window", "fight_nearest", "loot_nearby", "store_loot", "bandage", "sleep", "wait", "interact", "craft"]);
+  });
+
+  test("interact{ref} compiles to the real target / path / fn / label the number stood for, with the game's own word as the step label", () => {
+    const plan = ok({ nodes: [step({ type: "interact", ref: "#1" }), step({ type: "interact", ref: 2 }, { label: "喝口水" })] }, { interactions: refs });
+    expect(plan.nodes[0]!.action).toEqual({ type: "interact", ref: "#1", target: { kind: "item", itemId: 88 }, path: [1], fn: "ISInventoryPaneContextMenu.onEat", label: "开罐" });
+    expect(plan.nodes[0]!.label).toBe("开罐");
+    expect(plan.nodes[1]!.action).toMatchObject({ ref: "#2", target: { kind: "world", x: 2156, y: 6089 }, path: [1, 1], label: "饮用" }); // the step's own label is the author's, the entry keeps the game's word
+    expect(plan.nodes[1]!.label).toBe("喝口水");
+  });
+
+  test("a number that is not in the picture is refused with the numbers that are; no picture at all says so", () => {
+    const refusedRef = compile({ nodes: [step({ type: "interact", ref: "#99" })] }, { interactions: refs });
+    expect(refusedRef.ok).toBe(false);
+    if (!refusedRef.ok) {
+      expect(refusedRef.issues[0]).toContain("#99");
+      expect(refusedRef.issues[0]).toContain("#1");
+    }
+    const none = compile({ nodes: [step({ type: "interact", ref: "#1" })] });
+    expect(none.ok).toBe(false);
+    if (!none.ok) expect(none.issues[0]).toContain("discover_interactions");
+    expect(compile({ nodes: [step({ type: "interact", ref: "abc" })] }, { interactions: refs }).ok).toBe(false);
+  });
+
+  test("the explicit target / path / fn spelling still works (a box's item, a far square)", () => {
+    const plan = ok({ nodes: [step({ type: "interact", target: { itemId: 5 }, path: "2.1", fn: "ISInventoryPaneContextMenu.onEat", label: "吃掉" })] });
+    expect(plan.nodes[0]!.action).toMatchObject({ type: "interact", target: { kind: "item", itemId: 5 }, path: [2, 1], fn: "ISInventoryPaneContextMenu.onEat", label: "吃掉" });
+    expect(plan.nodes[0]!.action).not.toHaveProperty("ref");
+  });
+
+  test("feeds: placeAt is required by a placement entry, oven values are checked, the bed's dialog is answered by itself, the microwave is never used", () => {
+    expect(compile({ nodes: [step({ type: "interact", ref: "#6" })] }, { interactions: refs }).ok).toBe(false);
+    const placed = ok({ nodes: [step({ type: "interact", ref: "#6", placeAt: { x: "2153", y: 6091.4 } })] }, { interactions: refs });
+    expect(placed.nodes[0]!.action).toMatchObject({ placeAt: { x: 2153, y: 6091 } });
+    const oven = ok({ nodes: [step({ type: "interact", ref: "#3", oven: { want: "on", temp: 200, timer: "30" } })] }, { interactions: refs });
+    expect(oven.nodes[0]!.action).toMatchObject({ oven: { want: "on", temp: 200, timer: 30 } });
+    expect(compile({ nodes: [step({ type: "interact", ref: "#3", oven: { temp: 900 } })] }, { interactions: refs }).ok).toBe(false);
+    expect(compile({ nodes: [step({ type: "interact", ref: "#3", oven: { want: "maybe" } })] }, { interactions: refs }).ok).toBe(false);
+    const sleep = ok({ nodes: [step({ type: "interact", ref: "#5" })] }, { interactions: refs });
+    expect(sleep.nodes[0]!.action).toMatchObject({ confirm: true });
+    const microwave = compile({ nodes: [step({ type: "interact", ref: "#4" })] }, { interactions: refs });
+    expect(microwave.ok).toBe(false);
+    if (!microwave.ok) expect(microwave.issues[0]).toContain("微波炉");
+    expect(compile({ nodes: [step({ type: "interact", target: { x: 1, y: 2 }, path: [1], fn: "ISWorldObjectContextMenu.onToggleMicrowave" })] }).ok).toBe(false);
+  });
+
+  test("bleeding with nothing written is ask_l2:bandage_now under every default (soak-060: a character with a rag in the pocket bled out waiting for the model)", () => {
+    for (const fallback of ["kite_away", "kite_sprint", "shove_or_fight", "stand_still", "hold_and_finish", undefined]) {
+      const plan = ok({ default_while_thinking: fallback, nodes: [step({ type: "move_to", x: 1, y: 2 })] });
+      expect(plan.nodes[0]!.branches.bleeding).toBe("ask_l2:bandage_now");
+    }
+    // spelled out, the author's word stands
+    const own = ok({ nodes: [step({ type: "move_to", x: 1, y: 2 }, { on: { bleeding: "ask_l2:kite_sprint" } })] });
+    expect(own.nodes[0]!.branches.bleeding).toBe("ask_l2:kite_sprint");
+  });
+});
+describe("keys of the other floor: not in the picture, not made up either (soak 2026-11-30: a character that went up the stairs was refused for naming the wardrobe up there)", () => {
+  const knownKeys = { doors: ["door:front,0"], windows: [], containers: ["obj:2149,6105,0:1:0"], items: [], floor: 0 };
+  test("a box or a door that names another floor is accepted; one on this floor that is not in the picture is still refused", () => {
+    expect(keyFloor("obj:2155,6086,1:2:0")).toBe(1);
+    expect(keyFloor("door:2152,6094,-1:3")).toBe(-1);
+    expect(keyFloor("floor:2160,6094,0")).toBe(0);
+    expect(keyFloor("front door")).toBeNull();
+    expect(compile({ nodes: [step({ type: "loot_nearby", containerKey: "obj:2155,6086,1:2:0" })] }, { knownKeys }).ok).toBe(true);
+    expect(compile({ nodes: [step({ type: "door", key: "door:2152,6094,1:3", op: "open" })] }, { knownKeys }).ok).toBe(true);
+    expect(compile({ nodes: [step({ type: "loot_nearby", containerKey: "obj:2155,6086,0:2:0" })] }, { knownKeys }).ok).toBe(false);
+    // without a known floor nothing changes
+    expect(compile({ nodes: [step({ type: "loot_nearby", containerKey: "obj:2155,6086,1:2:0" })] }, { knownKeys: { ...knownKeys, floor: undefined } }).ok).toBe(false);
   });
 });

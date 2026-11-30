@@ -33,7 +33,7 @@ describe("the situation picture and dressings", () => {
     const text = (await readSituation(bridge, { radius: 8 })).text;
     expect(text).toContain("撕布料候选：旧T恤（编号 41）、床单（编号 42，床单一撕约 10 条）");
     expect(text).not.toContain("穿着的衬衫（编号 43）");
-    expect(text).toContain("rip_clothing");
+    expect(text).toContain("bandage");
     expect(text).not.toContain("撕布条这里做不到");
   });
 

@@ -26,22 +26,12 @@ const settled = (exec: DagExecutor): boolean => !exec.planView || exec.planView.
 const shirt = (id = 41) => item(id, "Tshirt", "旧T恤", "Clothing", 0.3, { clothing: { bodyLocation: "Tshirt" }, rippable: "RipClothing" });
 const sheet = (id = 42) => item(id, "Sheet", "床单", "Material", 1, { rippable: "RipSheets" });
 
-describe("rip_clothing: a bleeding character with no bandage tears cloth into rags and dresses the wound", () => {
-  test("the step tears the named sheet into rags that can bandage", async () => {
-    const { bridge, exec } = rig();
-    bridge.inventoryItems = [sheet(42)];
-    exec.load(plan({ title: "撕床单", nodes: [{ action: { type: "rip_clothing", itemId: 42 }, label: "撕床单" }] }));
-    await until(() => settled(exec), 3_000, "the rip");
-    expect(bridge.called("ripClothing")[0]!.args).toEqual({ itemId: 42, allowEquipped: true });
-    expect(bridge.inventoryItems.filter((entry) => entry.fullType === "Base.RippedSheets" && entry.medical?.canBandage)).toHaveLength(10);
-    expect(bridge.inventoryItems.some((entry) => entry.id === 42)).toBe(false);
-  });
-
-  test("maintain_needs with no dressing tears a spare garment first, then bandages with the rags and the bleeding stops", async () => {
+describe("bandage: a bleeding character with no bandage tears cloth into rags and dresses the wound", () => {
+  test("a bandage step with no dressing tears a spare garment first, then bandages with the rags and the bleeding stops", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.player.injuries = [{ part: "UpperArm_R", bleeding: true, scratched: true }];
     bridge.inventoryItems = [shirt()];
-    exec.load(plan({ title: "止血", nodes: [{ id: "n1", label: "包扎右臂", action: { type: "maintain_needs", bandage: true, eat: false, drink: false } }] }));
+    exec.load(plan({ title: "止血", nodes: [{ id: "n1", label: "包扎右臂", action: { type: "bandage" } }] }));
     await until(() => settled(exec), 4_000, "the bandage step");
     const names = bridge.calls.map((call) => call.name).filter((name) => ["bandage", "ripClothing"].includes(name));
     expect(names).toEqual(["bandage", "ripClothing", "bandage"]); // refused for lack of dressings → torn → applied
@@ -52,29 +42,19 @@ describe("rip_clothing: a bleeding character with no bandage tears cloth into ra
   test("nothing carried can be torn: the step says why, in words, and hands back", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.player.injuries = [{ part: "Head", bleeding: true }];
-    exec.load(plan({ title: "止血", nodes: [{ id: "n1", label: "包扎", action: { type: "maintain_needs", bandage: true, eat: false, drink: false } }] }));
+    exec.load(plan({ title: "止血", nodes: [{ id: "n1", label: "包扎", action: { type: "bandage" } }] }));
     await until(() => wakes.length > 0, 3_000, "the wake");
     expect(wakes[0]!.event).toBe("blocked");
     expect(wakes[0]!.note).toContain("没有能撕的棉质衣物或床单");
     expect(wakes[0]!.note).not.toMatch(/no_rippable_cloth/);
   });
 
-  test("a worn garment is refused by the game and the step reports it", async () => {
-    const { bridge, exec, wakes } = rig();
-    bridge.inventoryItems = [{ ...shirt(43), equipped: true }];
-    exec.load(plan({ title: "撕", nodes: [{ id: "n1", action: { type: "rip_clothing", itemId: 43 } }] }));
-    await until(() => wakes.length > 0, 3_000, "the wake");
-    expect(wakes[0]!.event).toBe("blocked");
-    expect(wakes[0]!.note).toContain("撕不了");
-  });
-
-  test("the plan compiler accepts rip_clothing and checks its item id against the situation", () => {
-    expect(compilePlan({ nodes: [{ action: { type: "rip_clothing" } }] }).ok).toBe(true);
-    const bad = compilePlan({ nodes: [{ action: { type: "rip_clothing", itemId: 999 } }] }, { knownKeys: { items: [41, 42] } });
-    expect(bad.ok).toBe(false);
+  test("the plan compiler no longer takes rip_clothing: it points at interact and craft instead", () => {
+    const refused = compilePlan({ nodes: [{ action: { type: "rip_clothing" } }] });
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.issues.join(" ")).toContain("interact");
   });
 });
-
 describe("fight_nearest: the doorway rhythm", () => {
   test("a zombie that is already coming is waited for at the spot, then shoved the moment it is in reach and stomped at once", async () => {
     const { bridge, exec, kills } = rig();
@@ -295,11 +275,11 @@ describe("what the model is told", () => {
   test("a bite is a death sentence to spend well, never a reason to sit indoors; torn cloth is a dressing; a pack at 85 % stops", () => {
     expect(SYSTEM_PROMPT).toContain("绝不坐在屋里干等死");
     expect(SYSTEM_PROMPT).toContain("拼到最后一口气");
-    expect(SYSTEM_PROMPT).toContain("rip_clothing");
+    expect(SYSTEM_PROMPT).toContain("撕成碎布条");
     expect(SYSTEM_PROMPT).toContain("撕布料候选");
     expect(SYSTEM_PROMPT).toContain("zombie_2plus");
     expect(SYSTEM_PROMPT).toContain("八成五");
-    expect(SUBMIT_PLAN_DESCRIPTION).toContain("rip_clothing");
+    expect(SUBMIT_PLAN_DESCRIPTION).toContain("bandage");
   });
 });
 
