@@ -10,7 +10,7 @@
  */
 
 import type { PlayerState, ZombieSighting } from "./bridge-types";
-import { bleedingParts, zombiesWithin } from "./world";
+import { bleedingParts, isShutOut, zombiesWithin } from "./world";
 
 /** Close enough to touch: a swing lands, a shove lands, a bite lands. */
 export const TOUCH_RADIUS = 2;
@@ -50,7 +50,9 @@ export function snapshotOf(state: PlayerState): LiveSnapshot {
   state.nearestZombies.forEach((zombie, index) => key.set(zombie, zombie.id ?? -(index + 1)));
   const ids = (group: ZombieSighting[]): Set<number> => new Set(group.map((zombie) => key.get(zombie)!));
   const reachable = (zombie: ZombieSighting): boolean => zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false);
-  const seen = zombiesWithin(state, SIGHT_RADIUS);
+  // outside the wall with no line to the character: neither seen nor chasing, whatever it does against the wall (soak-v2: a zombie
+  // pounding at the front door kept the thinking gap's retreat going)
+  const seen = zombiesWithin(state, SIGHT_RADIUS).filter((zombie) => !isShutOut(state, zombie));
   return {
     // a zombie already on the ground is the fight's own business; the second one on its feet is the crowd
     pairIds: ids(zombiesWithin(state, PAIR_RADIUS).filter((zombie) => reachable(zombie) && zombie.knockedDown !== true)),

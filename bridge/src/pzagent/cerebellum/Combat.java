@@ -108,6 +108,25 @@ final class Combat {
     private float peelStartY;
     private float calmSince;
 
+    // ---- peel_retreat: self-defence, the way out of a building, the going-nowhere watch ----
+    /** The close fight a trapped retreat turns into lasts this long before the way out is tried again. */
+    static final int BRAWL_FRAMES = 360;
+    private final SpinWatch spin = new SpinWatch();
+    private boolean exitActive;
+    private int exitFails;
+    private long exitRetryFrame;
+    private int guardAimFrames;
+    private float brawlCalm;
+    private float brawlClear;
+    private int suppressFrames;
+    private long harvestHoldUntil;
+    boolean brawl;
+    private long brawlUntilFrame;
+    int guardShoves;
+    int exitRoutes;
+    int trapped;
+    int harvestOverrides;
+
     // ---- per-order state ----
     boolean fused;
     String fuseReason = "";
@@ -127,6 +146,7 @@ final class Combat {
     private float moveDirX;
     private float moveDirY;
     private float lastHp;
+    private float damageMark;
     private long fenceSeenFrame = -1;
     private int fenceSeenId = -1;
     private float lastEndurance = 1f;
@@ -270,6 +290,7 @@ final class Combat {
         bleedAtStart = bleedingParts(player);
         healthAtStart = player.getBodyDamage().getOverallBodyHealth();
         lastHp = healthAtStart;
+        damageMark = healthAtStart;
         swings = 0;
         shoves = 0;
         chops = 0;
@@ -297,6 +318,22 @@ final class Combat {
         retreatProbeFrame = -1;
         pinnedEvents = 0;
         lineUpFrames = 0;
+        spin.reset();
+        exitActive = false;
+        exitFails = 0;
+        exitRetryFrame = 0;
+        guardAimFrames = 0;
+        brawl = false;
+        brawlUntilFrame = 0;
+        brawlCalm = 0f;
+        brawlClear = 0f;
+        suppressFrames = 0;
+        harvestHoldUntil = 0;
+        guardShoves = 0;
+        exitRoutes = 0;
+        trapped = 0;
+        harvestOverrides = 0;
+        peelDone = false;
     }
 
     private static int bleedingParts(IsoPlayer player) {
@@ -347,9 +384,13 @@ final class Combat {
                 fuse(tel, frame, "bleeding");
             }
         }
-        if (hp < lastHp - 0.05f) {
+        // one event per half a point lost (a bleeding character used to write one per frame and push every other event out of the ring)
+        if (hp < damageMark - 0.5f) {
             damageEvents++;
-            tel.event(frame, "damage", "health " + round2(lastHp) + " -> " + round2(hp));
+            tel.event(frame, "damage", "health " + round2(damageMark) + " -> " + round2(hp));
+            damageMark = hp;
+        } else if (hp > damageMark) {
+            damageMark = hp;
         }
         lastHp = hp;
         if (!fused && lastEndurance < staminaFloor && t.standingCount > 0) {
@@ -370,11 +411,33 @@ final class Combat {
         // hit-reaction stun: the engine ignores input, so only keep the aim up
         boolean stunned = p.isCurrentState(PlayerHitReactionState.instance());
 
-        if (stance == PEEL || fused) {
+        if (brawl && frame > brawlUntilFrame) {
+            brawl = false;
+            spin.reset();
+            exitFails = 0;
+            tel.event(frame, "brawl_end", "close defence over: back to the way out");
+        }
+        if ((stance == PEEL || fused) && !brawl) {
             phase = P_PEEL;
             flags |= peel(brain, p, h, t, nowNs, frame, tel);
             probe(p, t, frame);
             return flags | (fused ? F_FUSED : 0);
+        }
+        if (brawl) {
+            // a trapped retreat fights its way clear; it is over (as a peel) once nothing stands within 8 tiles for a moment
+            boolean calmNow = t.standingCount == 0 || t.nearestStanding > 8f;
+            brawlCalm = calmNow ? brawlCalm + dt : 0f;
+            brawlClear = Tactics.wayClear(t.liveCount, t.nearestLive) ? brawlClear + dt : 0f;
+            if (stance == PEEL && brawlCalm > 1.5f) {
+                tel.event(frame, "peeled", "close defence won: nothing standing within 8 tiles for 1.5 s");
+                peelDone = true;
+            } else if (brawlClear > 0.4f && frame > brawlUntilFrame - BRAWL_FRAMES + 60) {
+                // the zombies on the character are down or off it: out through the door while they get up
+                brawl = false;
+                spin.reset();
+                exitFails = 0;
+                tel.event(frame, "brawl_end", "room made (nothing live within " + Tactics.BRAWL_CLEAR + " tiles): back to the way out");
+            }
         }
 
         // target selection ------------------------------------------------------------------------------------
@@ -392,6 +455,19 @@ final class Combat {
         int proneIdx = t.nearestProneIdx;
         if (proneIdx >= 0 && t.dist[proneIdx] > 4.5f) {
             proneIdx = -1;
+        }
+        // The fallen come first when nothing standing is a live threat (soak-v2: 104 s on a downed zombie, never swung, because a
+        // zombie standing still five tiles off was "the target"), and after SUPPRESS_CAP_FRAMES of standing on one without a
+        // blow they come first unless something standing is already inside arm's reach.
+        if (Tactics.suppressExpired(suppressFrames, t.nearestLive)) {
+            harvestHoldUntil = frame + 90;
+            suppressFrames = 0;
+            tel.event(frame, "harvest_override", "stood on a fallen zombie for " + Tactics.SUPPRESS_CAP_FRAMES / 60 + " s+ with nothing live within " + Tactics.SUPPRESS_REACH + " tiles: finishing it");
+        }
+        boolean suppressTimedOut = frame <= harvestHoldUntil && t.nearestLive > Tactics.SUPPRESS_REACH;
+        if (Tactics.harvestFirst(standIdx >= 0, proneIdx >= 0, t.liveCount, suppressTimedOut)) {
+            standIdx = -1;
+            harvestOverrides++;
         }
         boolean engaged = standIdx >= 0 || proneIdx >= 0;
         boolean attackReady = !stunned && attackReady(p);
@@ -523,7 +599,8 @@ final class Combat {
                 }
                 boolean mayStepNow = stance != HOLD || !hasAnchor || Math.hypot(px - anchorX, py - anchorY) < holdLeash;
                 boolean danger = false;
-                if (predict && !pinned && mayStepNow && d >= biteRadius + 0.2f) {
+                // (a trapped retreat fighting its way clear stands and strikes: no step-back vetoes, nowhere to step to)
+                if (predict && !pinned && !brawl && mayStepNow && d >= biteRadius + 0.2f) {
                     // a veto only helps when there is somewhere to go and room to go there: otherwise strike first
                     danger = dangerAfter(t, ti, px, py, wantShove ? lockShove : lockWeapon);
                     if (danger) {
@@ -562,7 +639,7 @@ final class Combat {
             }
             if (!pressed) {
                 // positioning: step on a downed zombie, or back off when it is too close and the hands are busy
-                boolean tooClose = d < dangerGap;
+                boolean tooClose = d < dangerGap && !brawl;
                 // a doorway holder may give ground, but only within a short leash of its frame square
                 boolean mayStep = stance != HOLD || !hasAnchor || Math.hypot(px - anchorX, py - anchorY) < holdLeash;
                 // zombies converging from different sides: back off along the open side so they string out into a line
@@ -619,8 +696,8 @@ final class Combat {
             aimX = t.x[gi];
             aimY = t.y[gi];
             float d = t.dist[gi];
-            boolean safe = t.standingCount == 0 || t.nearestStanding > finishSafe;
-            if (predict && safe && t.standingCount > 0) {
+            boolean safe = t.liveCount == 0 || t.nearestLive > finishSafe || suppressTimedOut;
+            if (predict && safe && t.liveCount > 0 && !suppressTimedOut) {
                 safe = !dangerAfter(t, -1, px, py, lockWeapon + 0.6f);
             }
             boolean chop = !bare && useWeapon;
@@ -629,7 +706,7 @@ final class Combat {
             if (h.manualFloorAtk) {
                 flags |= F_FLOOR;
             }
-            if (safe || d < 0.9f && t.standingCount == 0) {
+            if (safe || d < 0.9f && t.liveCount == 0) {
                 phase = P_FINISH;
                 if (d > strikeDist) {
                     wantMove = true;
@@ -703,6 +780,8 @@ final class Combat {
             flags |= F_STEPPED;
         }
         brain.aimAt(aimX, aimY);
+        // standing on a fallen zombie without a blow: counted so the harvest can take over (see suppressTimedOut)
+        suppressFrames = phase == P_SUPPRESS && !pressed ? suppressFrames + 1 : 0;
         probe(p, t, frame);
         return flags;
     }
@@ -988,31 +1067,121 @@ final class Combat {
         float px = p.getX();
         float py = p.getY();
         int flags = 0;
-        retreatDir(p, t, frame, px, py, false);
-        if (!retreatBlocked) {
-            if (moveDirX == 0f && moveDirY == 0f) {
-                moveDirX = retreat[0];
-                moveDirY = retreat[1];
-            } else {
-                moveDirX = moveDirX * 0.7f + retreat[0] * 0.3f;
-                moveDirY = moveDirY * 0.7f + retreat[1] * 0.3f;
+        IsoGridSquare own = p.getCurrentSquare();
+        boolean indoors = own != null && own.getRoom() != null;
+        // Indoors the fallen are not "gone": they get up within seconds, so the way out goes on while any lies within reach
+        boolean calm = (t.standingCount == 0 || t.nearestStanding > 8f) && (!indoors || t.proneNear == 0);
+
+        // going nowhere (running round a closed room, pushing at a wall with zombies in the way): close defence instead ---------
+        float net = spin.record(frame, px, py);
+        if (Tactics.trapped(net, calm, t.liveCount, t.nearestLive)) {
+            trapped++;
+            tel.event(frame, indoors ? "trapped_indoors" : "trapped", "net movement " + round2(net) + " tiles in "
+                    + SpinWatch.SPAN_FRAMES / 60 + " s with " + t.liveCount + " live zombies (nearest " + round2(t.nearestLive)
+                    + "): fighting clear instead of circling");
+            brawl = true;
+            brawlUntilFrame = frame + BRAWL_FRAMES;
+            brawlCalm = 0f;
+            brawlClear = 0f;
+            spin.reset();
+            if (exitActive) {
+                brain.nav.reset();
+                exitActive = false;
             }
-            h.setWorldMove(moveDirX, moveDirY);
-            h.run = lastEndurance > 0.08f;
-            flags |= F_MOVE | F_RETREAT;
-            retreatFrames++;
-        } else if (t.standingCount > 0 && t.nearestStanding < 1.6f && !p.isAttackStarted() && p.getMeleeDelay() <= 0f) {
-            // cornered: shove what is on us
-            h.aim = true;
-            aimHeldFrames++;
-            int i = t.nearestStandingIdx;
-            snap(p, t.x[i] - px, t.y[i] - py);
-            brain.aimAt(t.x[i], t.y[i]);
-            h.melee = true;
-            flags |= F_AIM | F_MELEE;
+            if (indoors) {
+                // the thinking layer hears it as a fuse (blocked); the body keeps fighting meanwhile
+                fuse(tel, frame, "trapped_indoors");
+            }
+            guardAimFrames = 0;
+            return flags;
+        }
+
+        // self-defence: a standing zombie inside bite distance is shoved back before the retreat goes on --------------------
+        int gi = guardTarget(t, px, py);
+        if (gi >= 0 && !p.isCurrentState(PlayerHitReactionState.instance())) {
+            if (!p.isAttackStarted() && p.getMeleeDelay() <= 0f && p.getRecoilDelay() <= 0f && !p.isBannedAttacking()
+                    && frame - lastPressFrame >= 20) {
+                h.aim = true;
+                flags |= F_AIM;
+                snap(p, t.x[gi] - px, t.y[gi] - py);
+                brain.aimAt(t.x[gi], t.y[gi]);
+                guardAimFrames++;
+                if (guardAimFrames >= 2) {
+                    h.melee = true;
+                    flags |= F_MELEE;
+                    guardShoves++;
+                    registerPress(p, 1, gi, t, frame);
+                    if (guardShoves <= 3 || guardShoves % 5 == 0) {
+                        tel.event(frame, "guard_shove", "zombie " + t.id[gi] + " at " + round2(t.dist[gi]) + " tiles while retreating (#"
+                                + guardShoves + ")");
+                    }
+                }
+                return flags;
+            }
+            // still recovering from the last shove: the feet are the engine's, keep the retreat going below
+        } else {
+            guardAimFrames = 0;
+        }
+
+        // indoors: out through the nearest usable door (or window) instead of orbiting the room ---------------------------
+        boolean walking = false;
+        if (indoors && !brawl && exitFails < 3 && (exitActive || !calm)) {
+            if (!exitActive && frame >= exitRetryFrame) {
+                if (brain.nav.beginExit(p, t, nowNs)) {
+                    exitActive = true;
+                    exitRoutes++;
+                    tel.event(frame, "exit_route", "peel_retreat indoors: walking out through the nearest way out");
+                } else {
+                    exitFails++;
+                    exitRetryFrame = frame + 90;
+                    tel.event(frame, "no_exit", "no way out of the building: " + brain.nav.reason);
+                }
+            }
+            if (exitActive) {
+                brain.nav.step(p, h, t, nowNs, tel, frame);
+                if (brain.nav.moving()) {
+                    walking = h.move;
+                    if (walking) {
+                        flags |= F_MOVE | F_RETREAT;
+                        retreatFrames++;
+                    }
+                } else if (!brain.nav.active()) {
+                    exitActive = false;
+                    if (Navigator.FAILED.equals(brain.nav.status)) {
+                        exitFails++;
+                        exitRetryFrame = frame + 60;
+                        tel.event(frame, "exit_failed", brain.nav.reason);
+                    }
+                }
+            }
+        }
+
+        if (!walking) {
+            retreatDir(p, t, frame, px, py, false);
+            if (!retreatBlocked) {
+                if (moveDirX == 0f && moveDirY == 0f) {
+                    moveDirX = retreat[0];
+                    moveDirY = retreat[1];
+                } else {
+                    moveDirX = moveDirX * 0.7f + retreat[0] * 0.3f;
+                    moveDirY = moveDirY * 0.7f + retreat[1] * 0.3f;
+                }
+                h.setWorldMove(moveDirX, moveDirY);
+                h.run = lastEndurance > 0.08f;
+                flags |= F_MOVE | F_RETREAT;
+                retreatFrames++;
+            } else if (t.standingCount > 0 && t.nearestStanding < 1.6f && !p.isAttackStarted() && p.getMeleeDelay() <= 0f) {
+                // cornered: shove what is on us
+                h.aim = true;
+                aimHeldFrames++;
+                int i = t.nearestStandingIdx;
+                snap(p, t.x[i] - px, t.y[i] - py);
+                brain.aimAt(t.x[i], t.y[i]);
+                h.melee = true;
+                flags |= F_AIM | F_MELEE;
+            }
         }
         float travelled = (float) Math.hypot(px - peelStartX, py - peelStartY);
-        boolean calm = t.standingCount == 0 || t.nearestStanding > 8f;
         calmSince = calm ? calmSince + 1f / 60f : 0f;
         if (stance == PEEL && (travelled > peelDistance || (calmSince > 1.5f && travelled > 3f))) {
             h.clear();
@@ -1025,6 +1194,25 @@ final class Combat {
         return flags;
     }
 
+    /** The nearest standing zombie inside bite distance that can be shoved (not crawling, not vaulting, not already reeling), or -1. */
+    private int guardTarget(Threats t, float px, float py) {
+        float speed = spin.speed();
+        for (int i = 0; i < t.n; i++) {
+            if (t.dist[i] > Tactics.GUARD_GAP) {
+                return -1;
+            }
+            if (!Tactics.guardable(t.dist[i], t.prone[i], t.crawling[i], t.climbing[i], t.zombie[i].isStaggerBack())) {
+                continue;
+            }
+            // one trailing behind a character that is running away cannot bite it: no shove, keep running
+            float dot = (t.x[i] - px) * spin.segmentX() + (t.y[i] - py) * spin.segmentY();
+            if (Tactics.trailing(t.dist[i], dot, speed)) {
+                continue;
+            }
+            return i;
+        }
+        return -1;
+    }
     boolean peelDone;
 
     // ------------------------------------------------------------------------------------------------------
@@ -1164,6 +1352,11 @@ final class Combat {
         out.put("facingSnaps", snaps);
         out.put("pinnedEvents", pinnedEvents);
         out.put("lineUpFrames", lineUpFrames);
+        out.put("guardShoves", guardShoves);
+        out.put("exitRoutes", exitRoutes);
+        out.put("trapped", trapped);
+        out.put("brawl", brawl);
+        out.put("harvestOverrideFrames", harvestOverrides);
         out.put("damageEvents", damageEvents);
         out.put("newBleedEvents", bleedEvents);
         out.put("weaponReach", round2(reachW));

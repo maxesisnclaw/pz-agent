@@ -7,6 +7,7 @@ import pzagent.http.BridgeServer;
 import pzagent.http.Request;
 import pzagent.json.Json;
 import pzagent.world.Round;
+import zombie.GameTime;
 import zombie.VirtualZombieManager;
 import zombie.characters.IsoPlayer;
 import zombie.characters.IsoZombie;
@@ -61,6 +62,14 @@ public final class CerebellumApi {
         server.post("/debug/spawn_zombies", request -> GameThread.call(() -> spawn(request)));
         server.post("/debug/teleport", request -> GameThread.call(() -> teleport(request)));
         server.post("/debug/clear_zombies", request -> GameThread.call(CerebellumApi::clearZombies));
+        // moves the clock inside the current day (the date and the nights counter are left alone, so the state stays a natural one when the
+        // jump does not cross 07:00 backwards): lets a run reach midnight / the early morning without waiting 15 game hours
+        server.post("/debug/set_time", request -> GameThread.call(() -> {
+            GameSession.requirePlayer();
+            GameTime time = GameTime.getInstance();
+            time.setTimeOfDay((float) Math.max(0.0, Math.min(23.99, request.requireNumber("hour"))));
+            return Json.obj("timeOfDay", Round.two(time.getTimeOfDay()), "day", time.getDayPlusOne(), "nightsSurvived", time.getNightsSurvived());
+        }));
         server.post("/debug/speed", request -> GameThread.call(() -> {
             GameSession.requirePlayer();
             int speed = (int) request.requireNumber("speed");

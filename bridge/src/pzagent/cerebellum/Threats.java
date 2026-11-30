@@ -4,17 +4,29 @@ import zombie.ai.states.ClimbOverFenceState;
 import zombie.ai.states.ClimbThroughWindowState;
 import zombie.characters.IsoPlayer;
 import zombie.characters.IsoZombie;
+import zombie.iso.IsoGridSquare;
 import zombie.iso.IsoWorld;
+import zombie.iso.LosUtil;
 
 import java.util.ArrayList;
 
 /**
  * Per-frame view of the zombies around the player: nearest-first fixed arrays plus a small velocity tracker keyed by zombie
  * id (smoothed finite differences, so the combat code can extrapolate 0.2-0.4 s ahead). Preallocated, no allocation per frame.
+ *
+ * <p>Only zombies the character can actually be reached by are in the arrays: a zombie with no line through the game's own
+ * vision test (a solid wall, a shut door further than {@link Tactics#DOOR_KEEP} away) is counted in {@link #walledCount} and left out,
+ * so a zombie pacing on the other side of a wall is not a target, not a threat and not a reason for a fight order to stay
+ * open (soak-v2: two orders stood 45 s holding a weapon at a wall). On top of that every standing zombie is classified
+ * {@link #live}: close enough to bite at once, or closing in; a zombie that stands still five tiles away is in the pocket
+ * but is not a threat that may hold up finishing a fallen one.
  */
 final class Threats {
     static final int MAX = 24;
     private static final int TRACKERS = 96;
+    private static final byte LOS_OPEN = (byte) Tactics.LOS_OPEN;
+    private static final byte LOS_DOOR = (byte) Tactics.LOS_DOOR;
+    private static final byte LOS_WALL = (byte) Tactics.LOS_WALL;
 
     int n;
     final IsoZombie[] zombie = new IsoZombie[MAX];
@@ -30,12 +42,22 @@ final class Threats {
     /** In ClimbOverFenceState / ClimbThroughWindowState. */
     final boolean[] climbing = new boolean[MAX];
     final boolean[] steppedOn = new boolean[MAX];
+    /** Standing, and either within {@link Tactics#LIVE_NEAR} or closing in: the zombies a fight is actually about. */
+    final boolean[] live = new boolean[MAX];
 
+    /** Standing zombies the character can be reached by (walled-off ones are not counted). */
     int standingCount;
     int proneCount;
     float nearestStanding = Float.POSITIVE_INFINITY;
     int nearestStandingIdx = -1;
     int nearestProneIdx = -1;
+    /** Zombies inside the scan range with no open line to the character (solid wall / shut door), left out of the arrays. */
+    int walledCount;
+    int liveCount;
+    float nearestLive = Float.POSITIVE_INFINITY;
+    int nearestLiveIdx = -1;
+    /** Fallen zombies within {@link Tactics#WORK_RANGE}. */
+    int proneNear;
 
     private final int[] trkId = new int[TRACKERS];
     private final float[] trkX = new float[TRACKERS];
@@ -44,6 +66,10 @@ final class Threats {
     private final float[] trkVy = new float[TRACKERS];
     private final long[] trkNs = new long[TRACKERS];
     private final long[] trkSeenFrame = new long[TRACKERS];
+    private final byte[] trkLos = new byte[TRACKERS];
+    private final long[] trkLosFrame = new long[TRACKERS];
+    private float tvx;
+    private float tvy;
 
     void scan(IsoPlayer player, long nowNs, long frame, float range) {
         n = 0;
@@ -52,6 +78,11 @@ final class Threats {
         nearestStanding = Float.POSITIVE_INFINITY;
         nearestStandingIdx = -1;
         nearestProneIdx = -1;
+        walledCount = 0;
+        liveCount = 0;
+        nearestLive = Float.POSITIVE_INFINITY;
+        nearestLiveIdx = -1;
+        proneNear = 0;
         if (IsoWorld.instance == null || IsoWorld.instance.currentCell == null) {
             return;
         }
@@ -76,31 +107,69 @@ final class Threats {
             }
             insert(z, (float) Math.sqrt(d2));
         }
-        for (int i = 0; i < n; i++) {
+        // second pass over the nearest-first list: track every zombie, drop the walled-off ones, compact the rest in place
+        int m = 0;
+        int count = n;
+        for (int i = 0; i < count; i++) {
             IsoZombie z = zombie[i];
-            id[i] = z.getID();
-            x[i] = z.getX();
-            y[i] = z.getY();
-            track(i, nowNs, frame);
-            climbing[i] = z.isCurrentState(ClimbOverFenceState.instance()) || z.isCurrentState(ClimbThroughWindowState.instance());
-            crawling[i] = z.isCrawling();
+            float d = dist[i];
+            int zid = z.getID();
+            float zx = z.getX();
+            float zy = z.getY();
+            int slot = track(zid, zx, zy, nowNs, frame);
+            if (walledOff(player, z, d, slot, frame)) {
+                walledCount++;
+                continue;
+            }
+            zombie[m] = z;
+            dist[m] = d;
+            id[m] = zid;
+            x[m] = zx;
+            y[m] = zy;
+            vx[m] = tvx;
+            vy[m] = tvy;
+            climbing[m] = z.isCurrentState(ClimbOverFenceState.instance()) || z.isCurrentState(ClimbThroughWindowState.instance());
+            crawling[m] = z.isCrawling();
             boolean down = z.isOnFloor() || z.isKnockedDown();
-            prone[i] = down && !crawling[i];
-            if (prone[i]) {
+            prone[m] = down && !crawling[m];
+            live[m] = false;
+            if (prone[m]) {
                 proneCount++;
-                steppedOn[i] = z.isBeingSteppedOn();
+                steppedOn[m] = z.isBeingSteppedOn();
                 if (nearestProneIdx < 0) {
-                    nearestProneIdx = i;
+                    nearestProneIdx = m;
+                }
+                if (d <= Tactics.WORK_RANGE) {
+                    proneNear++;
                 }
             } else {
-                steppedOn[i] = false;
+                steppedOn[m] = false;
                 standingCount++;
-                if (dist[i] < nearestStanding) {
-                    nearestStanding = dist[i];
-                    nearestStandingIdx = i;
+                if (d < nearestStanding) {
+                    nearestStanding = d;
+                    nearestStandingIdx = m;
+                }
+                float closing = d > 1e-3f ? -(tvx * (zx - px) + tvy * (zy - py)) / d : 0f;
+                if (Tactics.live(true, d, climbing[m], closing)) {
+                    live[m] = true;
+                    liveCount++;
+                    if (d < nearestLive) {
+                        nearestLive = d;
+                        nearestLiveIdx = m;
+                    }
                 }
             }
+            m++;
         }
+        for (int i = m; i < count; i++) {
+            zombie[i] = null;
+        }
+        n = m;
+    }
+
+    /** Fallen or live zombies within reach of the harvest / suppress logic (what keeps a clear_pocket order busy). */
+    int activeCount() {
+        return liveCount + proneNear;
     }
 
     private void insert(IsoZombie z, float d) {
@@ -122,8 +191,33 @@ final class Threats {
         dist[pos] = d;
     }
 
-    private void track(int i, long nowNs, long frame) {
-        int zid = id[i];
+    /**
+     * No open line between the character and the zombie: a solid wall (or a shut door the zombie is not about to open).
+     * The game's own vision test, refreshed every 4 frames per zombie.
+     */
+    private boolean walledOff(IsoPlayer player, IsoZombie z, float d, int slot, long frame) {
+        byte los;
+        if (trkLosFrame[slot] != 0 && frame >= trkLosFrame[slot] && frame - trkLosFrame[slot] < 4) {
+            los = trkLos[slot];
+        } else {
+            IsoGridSquare own = player.getCurrentSquare();
+            IsoGridSquare theirs = z.getCurrentSquare();
+            if (own == null || theirs == null || own == theirs) {
+                los = LOS_OPEN;
+            } else {
+                LosUtil.TestResults result = LosUtil.lineClear(IsoWorld.instance.currentCell, own.getX(), own.getY(), own.getZ(),
+                        theirs.getX(), theirs.getY(), theirs.getZ(), false);
+                los = result == LosUtil.TestResults.Blocked ? LOS_WALL
+                        : result == LosUtil.TestResults.ClearThroughClosedDoor ? LOS_DOOR : LOS_OPEN;
+            }
+            trkLos[slot] = los;
+            trkLosFrame[slot] = frame;
+        }
+        return Tactics.walledOff(los, d);
+    }
+
+    /** Smoothed velocity of the zombie into {@link #tvx}/{@link #tvy}; returns the tracker slot. */
+    private int track(int zid, float zx, float zy, long nowNs, long frame) {
         int slot = -1;
         int oldest = 0;
         for (int t = 0; t < TRACKERS; t++) {
@@ -138,15 +232,16 @@ final class Threats {
         if (slot < 0) {
             slot = oldest;
             trkId[slot] = zid;
-            trkX[slot] = x[i];
-            trkY[slot] = y[i];
+            trkX[slot] = zx;
+            trkY[slot] = zy;
             trkVx[slot] = 0f;
             trkVy[slot] = 0f;
             trkNs[slot] = nowNs;
             trkSeenFrame[slot] = frame;
-            vx[i] = 0f;
-            vy[i] = 0f;
-            return;
+            trkLosFrame[slot] = 0;
+            tvx = 0f;
+            tvy = 0f;
+            return slot;
         }
         float dt = (nowNs - trkNs[slot]) * 1e-9f;
         if (dt >= 0.004f) {
@@ -154,18 +249,19 @@ final class Threats {
                 trkVx[slot] = 0f;
                 trkVy[slot] = 0f;
             } else {
-                float rawX = (x[i] - trkX[slot]) / dt;
-                float rawY = (y[i] - trkY[slot]) / dt;
+                float rawX = (zx - trkX[slot]) / dt;
+                float rawY = (zy - trkY[slot]) / dt;
                 trkVx[slot] = trkVx[slot] * 0.7f + rawX * 0.3f;
                 trkVy[slot] = trkVy[slot] * 0.7f + rawY * 0.3f;
             }
-            trkX[slot] = x[i];
-            trkY[slot] = y[i];
+            trkX[slot] = zx;
+            trkY[slot] = zy;
             trkNs[slot] = nowNs;
         }
         trkSeenFrame[slot] = frame;
-        vx[i] = trkVx[slot];
-        vy[i] = trkVy[slot];
+        tvx = trkVx[slot];
+        tvy = trkVy[slot];
+        return slot;
     }
 
     int indexOfId(int zombieId) {

@@ -367,7 +367,12 @@ bridge 0.7.0   Cerebellum: BridgeInputComponent each rendered frame · edge-sema
   (`nav_failed`: `no_entrance`, `unreachable`, `no_building`, `no_room`, `stalled`, …), `calm` (combat: nothing standing or fallen in the pocket for 1.5 s;
   an empty pocket from the start ends after 0.9 s with `sawZombies:false`), `peeled`, `fuse`, `lost` (`human_takeover`, `paused`, `dead`, `lease_expired`, `replaced`,
   `faulted`), `not_adopted` (nothing took the order within 4 s: a paused game) and `timeout`. Orders and releases leave through one chain, in the order they were asked for.
-  The timing (`ttlMs`, `renewMs`, `pollMs`, `pendingMs`, `calmMs`, `emptyMs`) is `BodyTiming`; tests shorten it.
+  The timing (`ttlMs`, `renewMs`, `pollMs`, `pendingMs`, `calmMs`, `emptyMs`, `idleMs`) is `BodyTiming`; tests shorten it. What counts as "the pocket" is the bridge's: zombies behind a solid
+  wall or a shut door are not in `pocket.tracked` (they are `pocket.walled`), so a fight order with only those left ends after the 0.9 s empty time as `calm {sawZombies:false, walled:n}` (the step is `ok`, code
+  `no_reachable_threat`, not a `no_target` block), and a pocket whose zombies are all idle (`pocket.active == 0`: nothing live, nothing fallen within 4.5 tiles) ends after `idleMs` 4 s as `calm {idle:true}`
+  (soak-v2: two `clear_pocket` orders stood 45 s at a wall). `world.isShutOut` (indoors, the zombie outside the building with no line) keeps such a zombie out of the thinking gap's "still hunted" test, the live
+  picture (`spotted` / `zombie_unaware`) and the menu prefetch's combat skip. The outdoor `cautious_drift` is one long smooth `head` leg of 8–12 tiles (never past the sector's clear distance minus one; a heading
+  with 8+ clear tiles first), not a 2–6 tile shuffle every 2.5–3 s; the next plan takes the hand over wherever the walk has got to.
 * **Plan action → order.** `move_to` is the low-level fallback (`navigate/goto {x,y}`, `run`, `arrivalRadius`); `enter_building{buildingDefId, allowWindow?}` →
   `navigate/enter_building`; `go_room{room, buildingDefId?}` → `navigate/go_room {roomName, buildingDefId?}` (refused up front outdoors without a building);
   `go_home` → `enter_building` of the safehouse building (one more try with `allowWindow` when the door answers `no_entrance`), then `goto` the marked spot;
@@ -377,7 +382,7 @@ bridge 0.7.0   Cerebellum: BridgeInputComponent each rendered frame · edge-sema
   `doorKey` or the nearest door with one), `peel_retreat` (`dir`, `distance`). A best carried melee weapon goes into the hands first while nothing is within 2.5 tiles.
   `fight_nearest` / `flee` are accepted by the compiler only as aliases (`combat clear_pocket` / `combat peel_retreat`, with a note to the model). The navigator is 3D since the stairs work (bridge `(x, y, z)` A*, `docs/bridge-api.md` "Stairs"): `go_room` / `approach` / `move_to` take a target on another floor of the same building (or its basement), the executor passes the target's `z` in the order's anchor only when it differs from the character's floor, and `other_floor` is no longer produced by the walking steps (it stays the bridge's word for a world-menu target of another floor). `terrain.topologyLines` writes a house of several floors as `本栋可达房间：kitchen（厨房）(1楼)（脚下）、bedroom（卧室）(2楼，走楼梯) 14 步 …` plus a `楼梯：` line from `/topology.stairs`; a one-floor house reads as before.
 * **Fuses are events.** The cerebellum's own fuse (`combat.fused`, `fuseReason`) ends the step *at once* with the plan's event: `stamina` → `low_endurance`, a new wound →
-  `bleeding`, `too_many:n` → `zombie_2plus`, `retreat_blocked` → `blocked`; the body is already disengaging (the hand is left to the next order). A combat step is not cut by
+  `bleeding`, `too_many:n` → `zombie_2plus`, `retreat_blocked` → `blocked`, `trapped_indoors` → `blocked` (`fuse_trapped`: the retreat circled a room with zombies on it, the body is already fighting clear); the body is already disengaging (the hand is left to the next order). A combat step is not cut by
   `zombie_1` / `zombie_2plus` / `spotted` / `zombie_unaware` (the stance copes with up to `maxEngaged` itself); `peel_retreat` and `go_home` are the answer to zombies and are not cut by them either
   (unless the plan routed the event to a later step on purpose).
 * **When the hand goes back.** The cerebellum force-stops any timed action the game is running as soon as it holds a move input, so `/ctl/release` is sent: before every step that

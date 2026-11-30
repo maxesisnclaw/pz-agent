@@ -16,7 +16,7 @@ import { isApplianceContainer, isFloorContainer, isUsableBandage, isVehicleConta
 import { clueLabel, type MapLedger } from "./map-ledger";
 import { compassWordOf, fenceAnchors, fenceLine, reachableEntrances, sectorLines, topologyLines } from "./terrain";
 import type { Safehouse } from "./policy";
-import { bleedingParts, distance2d, gameDayOf, inSafehouse, isWalledOff, round, untreatedWounds, weightRatio } from "./world";
+import { bleedingParts, distance2d, gameDayOf, inSafehouse, isShutOut, isWalledOff, round, untreatedWounds, weightRatio } from "./world";
 
 export interface SituationOptions {
   safehouse?: Safehouse | null;
@@ -203,7 +203,7 @@ export const PREFETCH_DANGER_RADIUS = 6;
 export function prefetchVerdict(state: PlayerState | null, zombies: ZombieSighting[], option: boolean | PrefetchOptions | undefined): string | null {
   if (option === false) return "off";
   if (!state) return "no_state";
-  if (zombies.some((zombie) => zombie.distance <= PREFETCH_DANGER_RADIUS && (meleeReachableFor(state, zombie) || zombie.targetsPlayer === true))) return "combat";
+  if (zombies.some((zombie) => zombie.distance <= PREFETCH_DANGER_RADIUS && (meleeReachableFor(state, zombie) || (zombie.targetsPlayer === true && !isShutOut(state, zombie))))) return "combat";
   if (state.placementCursor) return "cursor";
   if (state.isAsleep) return "asleep";
   return null;

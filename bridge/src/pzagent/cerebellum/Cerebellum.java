@@ -636,6 +636,10 @@ public final class Cerebellum {
         pocket.put("tracked", threats.n);
         pocket.put("standing", threats.standingCount);
         pocket.put("prone", threats.proneCount);
+        // zombies with no open line (a solid wall / shut door) are not in the pocket at all; live = standing and close or closing in
+        pocket.put("walled", threats.walledCount);
+        pocket.put("live", threats.liveCount);
+        pocket.put("active", threats.activeCount());
         pocket.put("nearestStanding", threats.nearestStanding == Float.POSITIVE_INFINITY ? null
                 : (Object) (Math.round(threats.nearestStanding * 100.0) / 100.0));
         List<Object> near = new ArrayList<>();
@@ -643,7 +647,7 @@ public final class Cerebellum {
             near.add(Json.obj("id", threats.id[i], "x", Math.round(threats.x[i] * 100.0) / 100.0,
                     "y", Math.round(threats.y[i] * 100.0) / 100.0, "dist", Math.round(threats.dist[i] * 100.0) / 100.0,
                     "prone", threats.prone[i], "crawling", threats.crawling[i], "climbing", threats.climbing[i],
-                    "steppedOn", threats.steppedOn[i], "speedType", threats.zombie[i].speedType,
+                    "steppedOn", threats.steppedOn[i], "live", threats.live[i], "speedType", threats.zombie[i].speedType,
                     "vx", Math.round(threats.vx[i] * 100.0) / 100.0, "vy", Math.round(threats.vy[i] * 100.0) / 100.0));
         }
         pocket.put("zombies", near);

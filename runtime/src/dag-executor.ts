@@ -51,7 +51,7 @@ import { chooseFence, pickOpenDirection } from "./terrain";
 import { shortFn } from "./interact-view";
 import { containerFreeWeight, isFluidContainer, isFloorContainer, isUsableBandage, isVehicleContainer } from "./items";
 import { LiveMonitor, PAIR_RADIUS, SIGHT_RADIUS, snapshotOf, type LiveEvent } from "./live-monitor";
-import { bleedingParts, inSafehouse, isWalledOff, untreatedWounds, zombiesWithin } from "./world";
+import { bleedingParts, huntersWithin, inSafehouse, isWalledOff, untreatedWounds, zombiesWithin } from "./world";
 
 export const DEFAULT_PLAN_POLL_MS = 250;
 
@@ -118,6 +118,9 @@ const DMN_STORE_FROM_RATIO = 0.55;
 const DMN_DRIFT_ZOMBIE_RANGE = 14;
 /** DMN watch walk: how far from where the idle spell began it goes before it turns back. */
 const DMN_PACE_LEASH = 4;
+/** One outdoor drift leg: a long smooth walk of 8-12 tiles (never past what the sector report says is clear), not a 2-3 s shuffle. */
+export const DMN_DRIFT_LEG_MIN = 8;
+export const DMN_DRIFT_LEG_MAX = 12;
 const DMN_DOOR_RADIUS = 6;
 const DMN_CONTAINER_RADIUS = 5;
 const DMN_SIT_CHUNK_MS = 1_000;
@@ -366,6 +369,7 @@ export class DagExecutor {
   /** Where this idle spell began (the watch walk stays near it) and how many watch-walk rounds it has done. */
   private dmnAnchor: { x: number; y: number; z: number } | null = null;
   private dmnPaceRound = 0;
+  private dmnDriftRound = 0;
   /** Garments / bags a DMN loot-more round already put on (or tried to): never retried. */
   private readonly dmnWearTried = new Set<number>();
   /** Every window token handed out by a step that has not been closed yet (the safety net for a plan that is replaced or stopped). */
@@ -705,6 +709,7 @@ export class DagExecutor {
     this.dmnAction = action;
     this.dmnAnchor = state ? { x: state.x, y: state.y, z: state.z } : null;
     this.dmnPaceRound = 0;
+    this.dmnDriftRound = 0;
     this.triggerNote = `「${node.label}」做完了，${DMN_LABELS[action]} · 正在规划下一步`;
     this.lastWakeAt = this.clock.now();
     // What the thinking layer is about to be told is not news for the emergency watch below — except a zombie already on the
@@ -818,10 +823,17 @@ export class DagExecutor {
     const zombies = state.nearestZombies.filter((zombie) => zombie.floor === state.z && zombie.distance <= DMN_DRIFT_ZOMBIE_RANGE && !isWalledOff(zombie));
     const sectors = await this.bridge.sectors(15).catch(() => null);
     if (signal.aborted) throw new AbortedError();
-    const direction = pickOpenDirection(sectors, { minClear: 4 });
+    // a heading with room for a real leg first (8+ tiles clear), a shorter one only when nothing better is open
+    const direction = pickOpenDirection(sectors, { minClear: DMN_DRIFT_LEG_MIN }) ?? pickOpenDirection(sectors, { minClear: 4 });
     if (!direction) return this.dmnPace(state, signal, { steps: [3, 4.5], lookMs: 900 });
-    this.log("plan_dmn_action", { action: "cautious_drift", from: zombies.length, direction });
-    const walked = await this.navigate("head", { dir: direction, dist: zombies.length > 0 ? 6 : 4 }, { run: false, timeoutMs: 15_000 }, signal, { arrived: "向开阔处挪了几步", what: "戒备移动" });
+    // One long smooth leg per round (8-12 tiles, the farther end when zombies are about, never past what is clear): the bridge walks it
+    // as one order, and the next plan takes the hand over wherever the walk has got to.
+    const clear = Math.max(0, (sectors?.sectors.find((sector) => sector.dir === direction)?.clearDist ?? 6) - 1);
+    this.dmnDriftRound += 1;
+    const wanted = zombies.length > 0 ? DMN_DRIFT_LEG_MAX : DMN_DRIFT_LEG_MIN + (this.dmnDriftRound % (DMN_DRIFT_LEG_MAX - DMN_DRIFT_LEG_MIN + 1));
+    const dist = Math.max(3, Math.min(wanted, clear));
+    this.log("plan_dmn_action", { action: "cautious_drift", from: zombies.length, direction, dist });
+    const walked = await this.navigate("head", { dir: direction, dist }, { run: false, timeoutMs: 20_000 }, signal, { arrived: "向开阔处缓步走了一段", what: "戒备移动" });
     return walked.ok;
   }
 
@@ -1035,7 +1047,7 @@ export class DagExecutor {
   private async stillHunted(): Promise<boolean> {
     try {
       const state = await this.bridge.state();
-      return zombiesWithin(state, SIGHT_RADIUS).some((zombie) => zombie.targetsPlayer);
+      return huntersWithin(state, SIGHT_RADIUS).length > 0;
     } catch {
       return false;
     }
@@ -1107,7 +1119,7 @@ export class DagExecutor {
     const before = (await this.bridge.state().catch(() => null))?.zombieKills ?? 0;
     let end: BodyEnd;
     try {
-      end = await this.drive({ kind: "combat", stance: "clear_pocket" }, signal, { calmMs: this.body.timing.calmMs, emptyMs: this.body.timing.emptyMs, deadlineMs: COMBAT_DEADLINE_MS });
+      end = await this.drive({ kind: "combat", stance: "clear_pocket" }, signal, { calmMs: this.body.timing.calmMs, emptyMs: this.body.timing.emptyMs, idleMs: this.body.timing.idleMs, deadlineMs: COMBAT_DEADLINE_MS });
     } finally {
       await this.tallyKills(before);
     }
@@ -1571,6 +1583,8 @@ export class DagExecutor {
         return { ok: false, event: "zombie_2plus", code: "fuse_crowd", note: `围上来的僵尸太多（${end.reason.replace(/^too_many:?/, "") || "多"} 只贴脸），小脑已经开始脱战，别硬接` };
       case "blocked":
         return { ok: false, event: "blocked", code: "fuse_blocked", note: "被围在原地退不开了，小脑在拼着推开，快换办法" };
+      case "trapped":
+        return { ok: false, event: "blocked", code: "fuse_trapped", note: "在屋里被僵尸堵住、3 秒没挪动几步，小脑已经改成近身推开清缺口，别再让它绕圈；换办法（打倒挡路的、翻窗、关门挡）" };
     }
   }
 
@@ -1743,7 +1757,7 @@ export class DagExecutor {
     let end: BodyEnd;
     let kills = 0;
     try {
-      end = await this.drive(order.intent, signal, action.stance === "peel_retreat" ? { deadlineMs: COMBAT_DEADLINE_MS } : { calmMs: this.body.timing.calmMs, emptyMs: this.body.timing.emptyMs, deadlineMs: COMBAT_DEADLINE_MS });
+      end = await this.drive(order.intent, signal, action.stance === "peel_retreat" ? { deadlineMs: COMBAT_DEADLINE_MS } : { calmMs: this.body.timing.calmMs, emptyMs: this.body.timing.emptyMs, idleMs: this.body.timing.idleMs, deadlineMs: COMBAT_DEADLINE_MS });
     } finally {
       // a fight that is cut short (a new plan, a stop) still counts what it killed
       kills = await this.tallyKills(killsBefore);
@@ -1752,8 +1766,12 @@ export class DagExecutor {
     switch (end.kind) {
       case "calm":
         await this.releaseBody("fight_done");
+        // the bridge leaves zombies behind a wall or a shut door out of the pocket: a fight order with only those left is finished,
+        // not a standoff to wait out (soak-v2: 45 s holding a weapon at a wall)
+        if (!end.sawZombies && end.walled > 0) return { ok: true, code: "no_reachable_threat", note: `${doneKills}没有能打到的僵尸（${end.walled} 只隔着墙或关着的门，够不着，也过不来）` };
         if (!end.sawZombies) return { ok: false, event: "blocked", code: "no_target", note: "附近没有能打的僵尸" };
-        return { ok: true, note: `${doneKills}周围清干净了` };
+        if (end.idle) return { ok: true, code: "no_reachable_threat", note: `${doneKills}剩下的僵尸站着不动、没追过来，先不理它们` };
+        return { ok: true, note: `${doneKills}周围清干净了${end.walled > 0 ? `（另有 ${end.walled} 只隔着墙或门，够不着）` : ""}` };
       case "peeled":
         return { ok: true, note: "已经脱离，周围没有追上来的了" };
       case "timeout":

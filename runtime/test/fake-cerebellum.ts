@@ -256,10 +256,22 @@ export class FakeCerebellum {
     this.intent = null;
   }
 
-  /** What `/state.nearestZombies` shows the cerebellum: the pocket of the character's own floor within 12 tiles. */
+  /**
+   * What `/state.nearestZombies` shows the cerebellum: the pocket of the character's own floor within 12 tiles, minus the zombies a
+   * wall or a shut door shuts out (the real bridge leaves those out of the pocket and counts them as `pocket.walled`).
+   */
   private pocket(): ZombieSighting[] {
     const player = this.world.player;
-    return player.nearestZombies.filter((zombie) => zombie.floor === player.z && zombie.distance <= 12);
+    return player.nearestZombies.filter((zombie) => zombie.floor === player.z && zombie.distance <= 12 && !this.shutOut(zombie));
+  }
+
+  private shutOut(zombie: ZombieSighting): boolean {
+    return this.world.player.isOutside === false && zombie.visible === false && zombie.sameBuilding === false;
+  }
+
+  /** Standing and either close or coming for the character (the bridge's `Threats.live`: close, vaulting or closing in). */
+  private live(zombie: ZombieSighting): boolean {
+    return zombie.knockedDown !== true && (zombie.distance <= 2.2 || zombie.targetsPlayer === true);
   }
 
   private step(): void {
@@ -299,7 +311,8 @@ export class FakeCerebellum {
     // clear_pocket / lure_to_fence / hold_doorway: the nearest standing zombie goes down, then the fallen one is finished
     if (now - this.lastKillAt < this.killMs) return;
     const down = pocket.find((zombie) => zombie.knockedDown === true);
-    const target = standing.sort((a, b) => a.distance - b.distance)[0];
+    // the fight is about the live ones; a zombie standing still far off waits (the fallen are finished meanwhile)
+    const target = standing.filter((zombie) => this.live(zombie)).sort((a, b) => a.distance - b.distance)[0];
     if (target) {
       this.lastKillAt = now;
       this.combat.swings += 1;
@@ -398,6 +411,9 @@ export class FakeCerebellum {
         tracked: pocket.length,
         standing: standing.length,
         prone: pocket.length - standing.length,
+        walled: this.world.player.nearestZombies.filter((zombie) => zombie.floor === this.world.player.z && zombie.distance <= 12 && this.shutOut(zombie)).length,
+        live: standing.filter((zombie) => this.live(zombie)).length,
+        active: standing.filter((zombie) => this.live(zombie)).length + pocket.filter((zombie) => zombie.knockedDown === true && zombie.distance <= 4.5).length,
         nearestStanding: standing.length > 0 ? Math.min(...standing.map((zombie) => zombie.distance)) : null,
         zombies: pocket.slice(0, 6).map((zombie, index) => ({ id: zombie.id ?? index, x: zombie.x, y: zombie.y, dist: zombie.distance, prone: zombie.knockedDown === true })),
       },

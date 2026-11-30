@@ -173,8 +173,8 @@ public final class StateReport {
                 "timeOfDay", Round.two(time.getTimeOfDay()),
                 "day", time.getDayPlusOne(),
                 "daysSurvived", time.getDaysSurvived(),
-                // world clock, not the character's: day 1 is the first 24 h of the world (TV schedule, header clock)
-                "gameDay", (int) Math.floor(time.getWorldAgeHours() / 24.0) + 1);
+                // world clock, not the character's: the calendar day of the game date (7/9 = day 1, midnight makes it day 2)
+                "gameDay", CalendarDay.of(time.getWorldAgeHours()));
     }
 
     private static Map<String, Object> threats(IsoPlayer player) {

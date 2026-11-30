@@ -72,7 +72,15 @@ final class Navigator {
     private static final int GOAL_APPROACH = 3;
     private static final int GOAL_POINT = 4;
     private static final int GOAL_HEAD = 5;
+    /** The nearest open ground outside every building on the ground floor (peel_retreat's way out of a house). */
+    private static final int GOAL_OUTSIDE = 6;
     private int goalKind;
+    /** Standing zombies the exit search keeps a berth from (GOAL_OUTSIDE only). */
+    private static final int AVOID_MAX = 8;
+    private static final float AVOID_RADIUS = 2.0f;
+    private final float[] avoidX = new float[AVOID_MAX];
+    private final float[] avoidY = new float[AVOID_MAX];
+    private int avoidN;
     private BuildingDef goalBuilding;
     private long goalRoomId;
     private float goalX;
@@ -81,6 +89,8 @@ final class Navigator {
 
     // ---- policy ----
     boolean run;
+    /** What climbing through an openable window costs in the search (an escape route uses a much higher price: a window is slow and a dead end with zombies behind). */
+    private float windowCost = 9f;
     boolean allowWindow;
     boolean allowHop;
     float arrivalRadius = 0.5f;
@@ -170,6 +180,8 @@ final class Navigator {
         Map<String, Object> p = in.params;
         Map<String, Object> a = in.anchor;
         run = Intent.flag(p, "run", false);
+        windowCost = 9f;
+        avoidN = 0;
         allowWindow = Intent.flag(p, "allowWindow", false);
         allowHop = Intent.flag(p, "allowHop", false);
         arrivalRadius = (float) Math.max(0.2, Math.min(3.0, Intent.num(p, "arrivalRadius", 0.5)));
@@ -290,6 +302,8 @@ final class Navigator {
     /** Internal order used by the combat stances: walk to a point (arrival 0.3). */
     boolean beginPoint(IsoPlayer player, float x, float y, boolean runFlag, long nowNs) {
         run = runFlag;
+        windowCost = 9f;
+        avoidN = 0;
         allowWindow = false;
         allowHop = false;
         arrivalRadius = 0.3f;
@@ -312,6 +326,67 @@ final class Navigator {
         goalX = x;
         goalY = y;
         return replan(player, nowNs, "begin");
+    }
+
+    /**
+     * Internal order used by peel_retreat inside a building: run to the nearest open ground outside (a door that can be pushed
+     * open, or an openable window as the costlier way), keeping a berth from the standing zombies in {@code threats}. The search is
+     * a plain Dijkstra over the same edge graph, so a locked door is a wall here as everywhere; the stairs are used when the
+     * character is upstairs or in a basement. Returns false (status failed, reason {@code no_exit}) when no way out exists.
+     */
+    boolean beginExit(IsoPlayer player, Threats threats, long nowNs) {
+        run = true;
+        // a window is the way out only when no door is within reach: climbing takes seconds with the zombies right behind
+        windowCost = 40f;
+        allowWindow = true;
+        allowHop = false;
+        arrivalRadius = 0.4f;
+        clearance = 0;
+        timeoutMs = 20_000;
+        verb = "exit_building";
+        stairsOk = true;
+        goalZ = 0;
+        moveId++;
+        startedNs = nowNs;
+        replans = 0;
+        toggles = 0;
+        stuckStrikes = 0;
+        blackCount = 0;
+        phase2 = false;
+        headShortfall = 0;
+        headBlockedBy = "";
+        trailLen = 0;
+        trailNs = 0;
+        blockedSeen.clear();
+        goalKind = GOAL_OUTSIDE;
+        goalBuilding = null;
+        goalAdjusted = false;
+        avoidN = 0;
+        for (int i = 0; i < threats.n && avoidN < AVOID_MAX; i++) {
+            if (!threats.prone[i]) {
+                avoidX[avoidN] = threats.x[i];
+                avoidY[avoidN] = threats.y[i];
+                avoidN++;
+            }
+        }
+        return replan(player, nowNs, "begin");
+    }
+
+    /** True while a planned path is being walked (not while the search is still running). */
+    boolean moving() {
+        return MOVING.equals(status);
+    }
+
+    /** Extra cost of stepping onto (x, y): squares within {@link #AVOID_RADIUS} of a standing zombie are expensive. */
+    private float avoidCost(int x, int y) {
+        float extra = 0f;
+        for (int i = 0; i < avoidN; i++) {
+            float d = (float) Math.hypot(x + 0.5f - avoidX[i], y + 0.5f - avoidY[i]);
+            if (d < AVOID_RADIUS) {
+                extra += (AVOID_RADIUS - d) * 6f;
+            }
+        }
+        return extra;
     }
 
     private boolean fail(String why) {
@@ -522,6 +597,8 @@ final class Navigator {
             }
             case GOAL_POINT:
                 return x == (int) Math.floor(goalX) && y == (int) Math.floor(goalY);
+            case GOAL_OUTSIDE:
+                return sq.getRoom() == null && sq.isOutside();
             default:
                 return false;
         }
@@ -576,6 +653,10 @@ final class Navigator {
     private float heuristic(int x, int y) {
         float tx;
         float ty;
+        if (goalKind == GOAL_OUTSIDE) {
+            // any open ground will do: no direction to guess, a plain Dijkstra
+            return 0f;
+        }
         if (goalKind == GOAL_BUILDING || (goalKind == GOAL_ROOM && goalBuilding != null)) {
             BuildingDef def = goalBuilding;
             float dx = Math.max(Math.max(def.getX() - x, 0), x - def.getX2());
@@ -683,7 +764,7 @@ final class Navigator {
             case Edges.DOOR_OPENABLE:
                 return 4f;
             case Edges.WINDOW_CLIMB:
-                return allowWindow ? 9f : INF;
+                return allowWindow ? windowCost : INF;
             case Edges.HOP_LOW:
                 return allowHop ? 12f : INF;
             default:
@@ -862,6 +943,9 @@ final class Navigator {
                         continue;
                     }
                 }
+                if (avoidN > 0 && goalKind == GOAL_OUTSIDE) {
+                    cost += avoidCost(nx, ny);
+                }
                 relax(node, gHere, nnode, cost, nx, ny);
             }
         }
@@ -877,7 +961,7 @@ final class Navigator {
             headShortfall = sBestH;
         }
         if (goalNode < 0) {
-            return fail(goalKind == GOAL_BUILDING ? "no_entrance" : "unreachable");
+            return fail(goalKind == GOAL_BUILDING ? "no_entrance" : goalKind == GOAL_OUTSIDE ? "no_exit" : "unreachable");
         }
         if (goalNode == sStart && goalKind != GOAL_HEAD && goalKind != GOAL_APPROACH) {
             // already there: a one-node path

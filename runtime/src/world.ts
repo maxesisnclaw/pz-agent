@@ -11,6 +11,13 @@ export const distance2d = (ax: number, ay: number, bx: number, by: number): numb
  */
 export const isWalledOff = (zombie: ZombieSighting): boolean => zombie.visible === false && zombie.sameBuilding === false && !zombie.targetsPlayer;
 
+/**
+ * The character is inside and the zombie is outside its building with no line to it (a wall or a shut door between): hunting or not,
+ * pounding at the wall or not, it cannot reach the character right now. The bridge's fight orders leave such zombies out of the
+ * pocket the same way; soak-v2 had them keep the thinking gap's retreat and the menu prefetch going for as long as they stood there.
+ */
+export const isShutOut = (state: Pick<PlayerState, "isOutside">, zombie: ZombieSighting): boolean => state.isOutside === false && zombie.visible === false && zombie.sameBuilding === false;
+
 /** Zombies on the player's own floor closer than `radius`, walled-off ones excluded (see {@link isWalledOff}). */
 export function zombiesWithin(state: Pick<PlayerState, "nearestZombies" | "z">, radius: number): ZombieSighting[] {
   return state.nearestZombies.filter((zombie) => zombie.floor === state.z && zombie.distance < radius && !isWalledOff(zombie));
@@ -45,6 +52,11 @@ export function inSafehouse(
 }
 
 export const weightRatio = (state: Pick<PlayerState, "inventoryWeight" | "maxWeight">): number => (state.maxWeight > 0 ? state.inventoryWeight / state.maxWeight : 0);
+
+/** Zombies within `radius` that have the character as their target and are not shut out by a wall (see {@link isShutOut}). */
+export function huntersWithin(state: Pick<PlayerState, "nearestZombies" | "z" | "isOutside">, radius: number): ZombieSighting[] {
+  return zombiesWithin(state, radius).filter((zombie) => zombie.targetsPlayer && !isShutOut(state, zombie));
+}
 
 export const bleedingParts = (state: Pick<PlayerState, "injuries">): InjuryEntry[] => state.injuries.filter((injury) => injury.bleeding);
 

@@ -72,7 +72,10 @@ the bridge's JSON reader hands numbers back as doubles, so the string form is wh
 Vitals: `health, bodyHealth, hunger, thirst, fatigue, endurance, stress, pain` (0‒1 stats; `bodyHealth` 0‒100),
 `inventoryWeight, maxWeight`. `injuries`: one entry per body part with a condition
 `{part, bleeding, scratched, cut, deepWounded, bitten, burnt, infected, stitched, bandaged, bandageLife, pain, health}`.
-Time: `gameTime` (`yyyy-MM-dd HH:mm`), `timeOfDay`, `day` (day of month), `daysSurvived`.
+Time: `gameTime` (`yyyy-MM-dd HH:mm`), `timeOfDay`, `day` (day of month), `daysSurvived`, `gameDay` — the survival day the way a
+viewer counts it: **the calendar day of the game date, 1-based from the start date** (a world starts on 9 July 09:00; the whole of 9 July is day 1,
+the first midnight makes it day 2 — `floor((getWorldAgeHours() + 7) / 24) + 1`, `GameTime.getWorldAgeHours()` counting from 07:00 of the start day).
+Before 0.7.0 (second fix round) it was `floor(worldAgeHours / 24) + 1`, which still said day 1 at 06:28 on 10 July.
 Threats: `zombieCount`, `nearestZombies` (≤ 15: `id, distance, x, y, floor, knockedDown, targetsPlayer`, plus the **wall-awareness** triple
 `sameBuilding` (player and zombie are in the same `IsoBuilding`), `sameRoom` (same non-null `IsoRoom`), `visible`
 (`LosUtil.lineClear(cell, px,py,pz, zx,zy,zz, false) != Blocked`; an unloaded square counts as visible)), `nearbyPlayers`
@@ -849,11 +852,32 @@ Combat stances (all frames on the main thread, no allocation in the hot path):
   inside 3.4 tiles, the character backs off along the open side so they string out into a line (counter `lineUpFrames`);
   the swing is released `closing x windup` early (<= `leadMax`); a vaulting fence zombie is pre-announced; retreat candidates look
   5 tiles ahead.
+* **the pocket** (`Threats`): only zombies the character can be reached by are in it. A zombie with no open line through the game's own vision test
+  (`LosUtil.lineClear` Blocked: a solid wall; or ClearThroughClosedDoor further than 1.8 tiles: a shut door) is left out of every array, counted in
+  `pocket.walled` and never a target, a threat, a retreat repulsion or a reason for an order to stay open (soak-v2: two `clear_pocket` orders
+  stood 45 s holding a weapon at zombies on the other side of a wall). Of the zombies in the pocket a standing one is **live** when it is inside
+  2.2 tiles, vaulting, or closing in faster than 0.2 tiles/s inside 9 tiles (`pocket.live`; `pocket.active` = live + fallen ones within 4.5 tiles).
+  A standing zombie that just stands there five tiles off is in the pocket but not live.
+* **harvest before wait** (`clear_pocket` / `lure_to_fence`): the fallen come first when a fallen zombie is within 4.5 tiles and no standing zombie
+  is live, and after 2.5 s of standing on one without a blow (`suppressFrames`) unless something live is inside 2.4 tiles (event `harvest_override`,
+  counter `harvestOverrideFrames`): the 5x floor swing / stomp runs at once instead of stepping on it until the lease ends (soak-v2: 104 s, `stepF` 5817,
+  `swingF` 0).
+* **peel_retreat** – (1) *self-defence*: a standing zombie inside 1.15 tiles that is not crawling, vaulting or already reeling is shoved (face it, aim
+  >= 2 frames, `melee`; event `guard_shove`, counter `guardShoves`) before the retreat goes on — except one trailing behind a character that is running
+  away at >= 1.2 tiles/s (it cannot bite) and is not already within 0.8 tiles; (2) *the way out*: indoors (`square.getRoom() != null`) and not calm
+  (a standing zombie within 8 tiles, or a fallen one within 4.5 — they get up) the retreat does not orbit the room: `Navigator.beginExit` runs a
+  Dijkstra over the same edge graph to the nearest open ground outside (`getRoom() == null && isOutside()`, ground floor, stairs allowed, a pushable
+  door costs 4, an openable window 9, locked / barricaded openings are walls, squares within 2 tiles of a standing zombie cost up to 12 more) and walks it
+  running, pushing doors open on the way (events `exit_route`, `no_exit`, `exit_failed`; counter `exitRoutes`); (3) *the going-nowhere watch* (`SpinWatch`:
+  position every 0.25 s over 3 s): net movement under 1.2 tiles in 3 s with a live zombie within 4 tiles turns the retreat into close defence for up to 6 s
+  (`brawl`: the clear_pocket logic without the step-back vetoes, ends early when nothing live is within 2 tiles for 0.4 s, or as `peeled` after 1.5 s calm; events
+  `trapped_indoors` / `trapped`, `brawl_end`, counter `trapped`) and, indoors, blows the fuse `trapped_indoors` so the thinking layer hears it.
 * **lure_to_fence** – stands `standDist` from the fence line, aims at the vaulter and shoves it the moment `ClimbFenceStarted` /
   `ClimbWindowStarted` is set (any hit pins it: `climbFenceWindowHit`), then harvests it on the ground.
 * **fuses** (emitted as `fuse` events, `combat.fused` / `combat.fuseReason` in `/ctl/state`, and the stance turns into a running disengage that releases
   with `fuse_cleared` after 2 s without a standing zombie within 8 tiles): `stamina` (endurance below `staminaFloor`), `bleeding` (a new bleeding/bitten part), `too_many:<n>`
-  (more than `maxEngaged` standing zombies within 5 tiles), `retreat_blocked` (no retreat arc for 0.5 s with a zombie inside 1.5 tiles). `peel_retreat` ends itself with
+  (more than `maxEngaged` standing zombies within 5 tiles), `retreat_blocked` (no retreat arc for 0.5 s with a zombie inside 1.5 tiles), `trapped_indoors` (see peel_retreat).
+  `peel_retreat` ends itself with
   `peeled` (25 tiles or 1.5 s calm after 3 tiles).
 * **release reasons** (`lastRelease.reason` in `/ctl/state`, the way a runtime tells how an order ended — an order that finished by itself has `intent: null`):
   `nav_arrived` (navigator `reason` `entered_building` / `reached` / `blocked_short`), `nav_failed` (navigator `reason` `no_entrance`, `unreachable`, `no_building`, `no_room`,
@@ -865,9 +889,10 @@ one piece) no longer shows up as a long frame. Stalls are caught two ways: 2.5 s
 current waypoint (a slowly turning body can orbit a waypoint; the capture radius grows the longer a waypoint is the target and a waypoint the
 character already passed is accepted).
 
-`GET /ctl/state` returns the intent, lease, `armed`, fault text, the pocket (`standing/prone/nearestStanding`, per-zombie
-`steppedOn/climbing/speedType/vx/vy`), combat counters (`swings, shoves, chops, stomps, hitsObserved, predictionVetoes,
-predictionBackoffs, leadPreSwings, fencePins, steppedOnFrames, retreatFrames, facingSnaps, damageEvents, newBleedEvents`), the
+`GET /ctl/state` returns the intent, lease, `armed`, fault text, the pocket (`tracked/standing/prone` of the zombies that can reach the character, `walled` = shut out by a wall or shut door, `live`, `active`, `nearestStanding`,
+per-zombie `steppedOn/climbing/live/speedType/vx/vy`), combat counters (`swings, shoves, chops, stomps, hitsObserved, predictionVetoes,
+predictionBackoffs, leadPreSwings, fencePins, steppedOnFrames, retreatFrames, facingSnaps, guardShoves, exitRoutes, trapped, harvestOverrideFrames, damageEvents (one per
+half a point of health lost), newBleedEvents`), the
 navigator state and the last 24 events. `GET /ctl/events?since=` is the structured event ring (`intent, release, fuse, fault,
 human_takeover via release, door_toggle, climb, nav_*, fence_*`). `GET /ctl/trace?since=<row>&limit=` returns the per-frame trace
 (`cols` + `rows`: frame, ms, position, forward, aim error in degrees, target id/distance/dot, phase, flag bits, move input, standing
@@ -949,7 +974,7 @@ allocated once; 8-neighbour moves stay on one floor). A flight is a chain of ord
 
 Development only (the vanilla game has no cheat for these; they only add vanilla things): `POST /debug/give {type,count}`,
 `POST /debug/spawn_zombies {count,dir|x,y,distance,spreadDeg}`, `POST /debug/teleport {x,y,z}`, `POST /debug/clear_zombies`,
-`POST /debug/speed {speed}`.
+`POST /debug/speed {speed}`, `POST /debug/set_time {hour}` (moves the clock inside the current day without touching the date or the nights counter — to reach midnight or the early morning without waiting 15 game hours).
 ## Updating to a new game build
 
 The bridge calls the game's own classes directly, so a game update can break it at compile time — or worse, at runtime

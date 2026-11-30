@@ -30,18 +30,21 @@ export interface BodyTiming {
   calmMs: number;
   /** ...and one that never had a zombie in its pocket ends after this long. */
   emptyMs: number;
+  /** ...and one whose pocket only holds zombies that are neither close nor closing in (and no fallen one to finish) ends after this long. */
+  idleMs: number;
 }
 
-export const DEFAULT_BODY_TIMING: BodyTiming = { ttlMs: 12_000, renewMs: 4_000, pollMs: 250, pendingMs: 4_000, calmMs: 1_500, emptyMs: 900 };
+export const DEFAULT_BODY_TIMING: BodyTiming = { ttlMs: 12_000, renewMs: 4_000, pollMs: 250, pendingMs: 4_000, calmMs: 1_500, emptyMs: 900, idleMs: 4_000 };
 
 /** The cerebellum's own fuses, in the words the plan's events use: stamina → low_endurance, crowd → zombie_2plus, bleeding → bleeding. */
-export type FuseKind = "stamina" | "crowd" | "bleeding" | "blocked";
+export type FuseKind = "stamina" | "crowd" | "bleeding" | "blocked" | "trapped";
 
 export function fuseKindOf(reason: string): FuseKind | null {
   if (reason === "stamina") return "stamina";
   if (reason === "bleeding") return "bleeding";
   if (reason.startsWith("too_many")) return "crowd";
   if (reason === "retreat_blocked") return "blocked";
+  if (reason === "trapped_indoors") return "trapped";
   return reason ? "blocked" : null;
 }
 
@@ -50,8 +53,12 @@ export type BodyEnd =
   | { kind: "arrived"; reason: string; state: CtlState }
   /** The route does not exist or broke down (`no_entrance`, `unreachable`, `no_building`, `stalled`, `timeout`, …). */
   | { kind: "failed"; reason: string; state: CtlState }
-  /** A combat order with nothing left to fight for `calmMs` (or nothing there at all: `sawZombies` false). */
-  | { kind: "calm"; sawZombies: boolean; state: CtlState }
+  /**
+   * A combat order with nothing left to fight for `calmMs` (or nothing there at all: `sawZombies` false). `walled` counts the zombies
+   * the bridge left out of the pocket because a wall or a shut door is between them and the character; `idle` says the order ended
+   * with zombies still in the pocket that were neither close nor coming (a stand-off the fight cannot win by waiting).
+   */
+  | { kind: "calm"; sawZombies: boolean; walled: number; idle: boolean; state: CtlState }
   /** A peel_retreat that got clear. */
   | { kind: "peeled"; state: CtlState }
   /** The cerebellum's fuse blew: the body is already disengaging, the thinking layer must pick the tactic. */
@@ -68,6 +75,8 @@ export interface RunOptions {
   calmMs?: number;
   /** Combat: a pocket that is empty from the start ends after this long as `calm` with `sawZombies: false`. */
   emptyMs?: number;
+  /** Combat: a pocket whose zombies are all idle (not close, not closing in, nothing fallen to finish) ends after this long as `calm`. */
+  idleMs?: number;
   /** Ends the run with `timeout` after this long. */
   deadlineMs?: number;
 }
@@ -162,6 +171,7 @@ export class BodyLink {
     let lastRenewAt = startedAt;
     let seen = false;
     let calmSince: number | null = null;
+    let idleSince: number | null = null;
     let sawZombies = false;
     let failures = 0;
     this.log("body_order", { kind: intent.kind, stance: intent.stance, anchor: intent.anchor, params: intent.params });
@@ -235,16 +245,26 @@ export class BodyLink {
         continue;
       }
       if (intent.kind === "combat" && options.calmMs !== undefined) {
+        // `tracked` is what the bridge can reach: zombies behind a wall or a shut door are not in it (they are `walled`); `active` is
+        // what is close, closing in, or lying within reach to finish (an old bridge has no such field: everything tracked counts)
         const pocket = state.pocket;
         const standing = pocket?.standing ?? 0;
-        const empty = (pocket?.tracked ?? 0) === 0 && standing === 0;
-        if (!empty) {
-          sawZombies = true;
+        const tracked = pocket?.tracked ?? 0;
+        const empty = tracked === 0 && standing === 0;
+        const idle = !empty && (pocket?.active ?? tracked) === 0;
+        if (!empty) sawZombies = true;
+        if (!empty && !idle) {
           calmSince = null;
+          idleSince = null;
+        } else if (idle) {
+          calmSince = null;
+          idleSince ??= now;
+          if (options.idleMs !== undefined && now - idleSince >= options.idleMs) return { kind: "calm", sawZombies: true, walled: pocket?.walled ?? 0, idle: true, state };
         } else {
+          idleSince = null;
           calmSince ??= now;
           const needed = sawZombies ? options.calmMs : (options.emptyMs ?? options.calmMs);
-          if (now - calmSince >= needed) return { kind: "calm", sawZombies, state };
+          if (now - calmSince >= needed) return { kind: "calm", sawZombies, walled: pocket?.walled ?? 0, idle: false, state };
         }
       }
       if (options.deadlineMs !== undefined && now - startedAt >= options.deadlineMs) return { kind: "timeout", state };

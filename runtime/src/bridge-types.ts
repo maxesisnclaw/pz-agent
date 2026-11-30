@@ -802,12 +802,14 @@ export interface CtlPocketZombie {
   crawling?: boolean;
   climbing?: boolean;
   steppedOn?: boolean;
+  /** Standing and either inside arm's reach, vaulting, or closing in (a zombie standing still five tiles off is not live). */
+  live?: boolean;
   speedType?: number;
   vx?: number;
   vy?: number;
 }
 
-/** `Combat.stats()`; `fused` + `fuseReason` (`stamina`, `bleeding`, `too_many:<n>`, `retreat_blocked`) are what wake the thinking layer. */
+/** `Combat.stats()`; `fused` + `fuseReason` (`stamina`, `bleeding`, `too_many:<n>`, `retreat_blocked`, `trapped_indoors`) are what wake the thinking layer. */
 export interface CtlCombatStats {
   stance: string;
   phase: number;
@@ -830,6 +832,15 @@ export interface CtlCombatStats {
   facingSnaps?: number;
   pinnedEvents?: number;
   lineUpFrames?: number;
+  /** peel_retreat: shoves of a zombie inside bite distance while retreating. */
+  guardShoves?: number;
+  /** peel_retreat inside a building: exit routes planned through the nearest door / window. */
+  exitRoutes?: number;
+  /** Times the going-nowhere watch turned the retreat into close defence. */
+  trapped?: number;
+  brawl?: boolean;
+  /** Frames the fallen were finished ahead of a standing zombie that was not a live threat. */
+  harvestOverrideFrames?: number;
   damageEvents?: number;
   newBleedEvents?: number;
   weaponReach?: number;
@@ -886,7 +897,12 @@ export interface CtlState {
   /** Why the hand was last given back: `nav_arrived`, `nav_failed`, `peeled`, `fuse_cleared`, `lease_expired`, `human_takeover`, `paused`, `dead`, `release_requested`, `uninstall`, ... */
   lastRelease: { reason: string; frame: number; atMs: number };
   fps: number;
-  pocket: { tracked: number; standing: number; prone: number; nearestStanding: number | null; zombies: CtlPocketZombie[] };
+  /**
+   * The zombies the body can be reached by. `tracked` / `standing` / `prone` leave out the ones behind a solid wall or a shut door
+   * (`walled`: counted, not in the pocket); `live` = standing and close or closing in; `active` = `live` + fallen ones within reach to finish.
+   * A bridge older than the walled-off classification does not send the last three.
+   */
+  pocket: { tracked: number; standing: number; prone: number; walled?: number; live?: number; active?: number; nearestStanding: number | null; zombies: CtlPocketZombie[] };
   combat: CtlCombatStats;
   navigator: CtlNavigatorState;
   aimErrDeg: number;

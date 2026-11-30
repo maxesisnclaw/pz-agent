@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DagExecutor, isSurplusLoot, pickWearable, type DagExecutorDeps, type PlanWake } from "../src/dag-executor";
+import { DagExecutor, DMN_DRIFT_LEG_MAX, DMN_DRIFT_LEG_MIN, isSurplusLoot, pickWearable, type DagExecutorDeps, type PlanWake } from "../src/dag-executor";
 import { PAIR_RADIUS } from "../src/live-monitor";
 import { SUBMIT_PLAN_PARAMETERS } from "../src/l2-tools";
 import { compilePlan, DMN_ACTIONS, DMN_LABELS, resolveDmn, type DmnAction } from "../src/plan-dag";
@@ -157,14 +157,35 @@ describe("dmn: what the body does when the plan ends well", () => {
     expect(order.params).toMatchObject({ run: false });
     expect(bridge.called("walkTo")).toHaveLength(0); // never the blind walk
   });
-  test("cautious_drift outdoors with nothing in sight: it still moves, on the best open heading, a few tiles at a time", async () => {
+  test("cautious_drift outdoors with nothing in sight: it still moves, on the best open heading, in one long smooth leg of 8-12 tiles", async () => {
     const { bridge, exec } = rig();
     bridge.player.isOutside = true;
-    bridge.cerebellum.sectorData = sectorsOf([5, 12, 6, 6, 6, 6, 6, 6]);
+    bridge.cerebellum.sectorData = sectorsOf([5, 14, 6, 6, 6, 6, 6, 6]);
     exec.load(quick("cautious_drift"));
     await until(() => adopted(bridge, "head").length > 0, 3_000, "the drift order");
     const order = adopted(bridge, "head")[0]!;
-    expect(order.anchor).toMatchObject({ dir: "NE", dist: 4 });
+    expect(order.anchor).toMatchObject({ dir: "NE" });
+    const dist = (order.anchor as { dist: number }).dist;
+    // soak-v2 wrote 112 short heads of 2-6 tiles (2.5-3 s each): a drift leg is 8-12 tiles now, one order the plan interrupts when it arrives
+    expect(dist).toBeGreaterThanOrEqual(DMN_DRIFT_LEG_MIN);
+    expect(dist).toBeLessThanOrEqual(DMN_DRIFT_LEG_MAX);
+    expect(order.params).toMatchObject({ run: false });
+  });
+  test("cautious_drift never walks a leg past what the sector report says is clear, and prefers a heading with room for a real leg", async () => {
+    // only a 6-tile heading and a 14-tile one: the long one wins (minClear 8 first), and a leg is never longer than clear - 1
+    const roomy = rig();
+    roomy.bridge.player.isOutside = true;
+    roomy.bridge.cerebellum.sectorData = sectorsOf([6, 3, 3, 3, 3, 3, 3, 10]);
+    roomy.exec.load(quick("cautious_drift"));
+    await until(() => adopted(roomy.bridge, "head").length > 0, 3_000, "the drift order");
+    expect(adopted(roomy.bridge, "head")[0]!.anchor).toMatchObject({ dir: "NW", dist: 9 });
+    // nothing has 8 tiles: the best 4+ heading is taken, for what is clear of it
+    const tight = rig();
+    tight.bridge.player.isOutside = true;
+    tight.bridge.cerebellum.sectorData = sectorsOf([3, 3, 3, 3, 3, 3, 3, 6]);
+    tight.exec.load(quick("cautious_drift"));
+    await until(() => adopted(tight.bridge, "head").length > 0, 3_000, "the short drift order");
+    expect(adopted(tight.bridge, "head")[0]!.anchor).toMatchObject({ dir: "NW", dist: 5 });
   });
   test("cautious_drift outdoors with every heading shut: no standing on the grass — slow watch-walk rounds that turn to a new heading each time", async () => {
     const { bridge, exec } = rig();
