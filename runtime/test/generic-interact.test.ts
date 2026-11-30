@@ -7,7 +7,7 @@ import { AlertLog } from "../src/alerts";
 import { ChatOutbox } from "../src/chat";
 import { RUNTIME_ROOT } from "../src/config";
 import type { InteractOption } from "../src/bridge-types";
-import { BANDAGE_SAFE_RADIUS, DagExecutor, PANEL_DWELL_MS, type PlanWake } from "../src/dag-executor";
+import { BANDAGE_ABORT_RADIUS, BANDAGE_SAFE_RADIUS, DagExecutor, PANEL_DWELL_MS, type PlanWake } from "../src/dag-executor";
 import { listOptions } from "../src/interact-view";
 import { createGameTools, SUBMIT_PLAN_PARAMETERS } from "../src/l2-tools";
 import { compilePlan, hasDevWords, planView, WHILE_THINKING_LABELS } from "../src/plan-dag";
@@ -281,6 +281,48 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
     await until(() => wakes.length > 0, 1_500, "the wake");
     await until(() => bridge.called("bandage").length > 0, 1_500, "the bandage");
     expect(bridge.called("walkTo")).toHaveLength(0);
+  });
+
+  test("a zombie in reach defers the dressing and the body keeps backing off for as long as it hunts (soak-v2 gen 20: one second of sprint, then twelve seconds standing bitten)", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.inventoryItems = [dressing()];
+    bridge.cerebellum.peelLeavesZombies = false;
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:bandage_now", bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    await sleep(20);
+    bridge.player.injuries = bleeding;
+    bridge.setZombies([{ id: 9, distance: 1.3, targetsPlayer: true, meleeReachable: true }]);
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    expect(wakes[0]!.whileThinking).toBe("bandage_now");
+    await until(() => bridge.cerebellum.adopted.filter((order) => order.stance === "peel_retreat").length >= 3, 3_000, "the body backing off again and again");
+    expect(bridge.called("bandage")).toHaveLength(0);
+  });
+
+  test("a dressing under way is dropped when a standing zombie closes inside bite reach: the action is stopped and the body backs off", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.actionMs = 800;
+    bridge.inventoryItems = [dressing()];
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    await sleep(20);
+    bridge.player.injuries = bleeding;
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    await until(() => bridge.called("bandage").length > 0, 1_500, "the bandage");
+    bridge.setZombies([{ id: 9, distance: BANDAGE_ABORT_RADIUS - 0.5, targetsPlayer: true, meleeReachable: true }]);
+    await until(() => bridge.called("stop").length > 0, 1_500, "the dressing dropped");
+    await until(() => bridge.cerebellum.adopted.some((order) => order.stance === "peel_retreat"), 1_500, "the sprint");
+    expect(bridge.player.injuries.some((injury) => injury.bleeding)).toBe(true);
+  });
+
+  test("a hunter in sight but out of reach while the wound is dressed: the dressing is done first, then the body backs off for as long as it still hunts", async () => {
+    const { bridge, exec, wakes } = rig();
+    bridge.inventoryItems = [dressing()];
+    bridge.cerebellum.peelLeavesZombies = false;
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    await sleep(20);
+    bridge.player.injuries = bleeding;
+    bridge.setZombies([{ id: 9, distance: BANDAGE_SAFE_RADIUS + 3, targetsPlayer: true, meleeReachable: true }]);
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    await until(() => bridge.player.injuries.every((injury) => !injury.bleeding), 1_500, "the wound dressed");
+    await until(() => bridge.cerebellum.adopted.filter((order) => order.stance === "peel_retreat").length >= 2, 3_000, "the body backing off after the dressing");
   });
 
   test("no dressing at all: nothing is torn up while the model is already on its way, the body just holds", async () => {

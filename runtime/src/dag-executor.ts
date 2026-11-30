@@ -180,6 +180,8 @@ const LOST_WORDS: Record<string, string> = {
 };
 /** A bandage while thinking is only done with nothing standing within this reach of the character (a bite lands inside it). */
 export const BANDAGE_SAFE_RADIUS = 2.5;
+/** A dressing under way is dropped (and the body backs off) the moment a standing zombie is this close: a bite lands there, and a dressing takes seconds. */
+export const BANDAGE_ABORT_RADIUS = 1.6;
 /** How long a window a step opened stays up after the step's own work is done, so a viewer can read it. */
 export const PANEL_DWELL_MS = 2_000;
 /** What one step may wait for a queued menu action or a craft to run out. */
@@ -620,7 +622,9 @@ export class DagExecutor {
         // and the new plan has not arrived: no round limit (a 4-round cap left the character standing still, bitten, whenever
         // the model took longer than four walks). A new plan or a stop aborts the signal; a round that returns at once (no
         // path, nothing to flee from) waits a beat so the loop never spins on the bridge.
-        while ((whileThinking === "kite_away" || whileThinking === "kite_sprint") && !abort.signal.aborted && generation === this.generation && (await this.stillHunted())) {
+        // A dressing in the gap is held to the same rule (soak-v2 gen 20: the deferred dressing sprinted for one second, the next
+        // bite ended that, and the body stood bitten for twelve seconds until the plan came); bandageNow decides each round.
+        while ((whileThinking === "kite_away" || whileThinking === "kite_sprint" || whileThinking === "bandage_now") && !abort.signal.aborted && generation === this.generation && (await this.stillHunted())) {
           const roundStart = this.clock.now();
           await this.runWhileThinking(whileThinking, abort.signal);
           if (this.clock.now() - roundStart < KITE_MIN_ROUND_MS) await this.clock.sleep(KITE_MIN_ROUND_MS, abort.signal).catch(() => undefined);
@@ -1089,14 +1093,17 @@ export class DagExecutor {
    */
   private async bandageNow(signal: AbortSignal): Promise<void> {
     const state = await this.state(signal);
-    const reachable = (zombie: ZombieSighting): boolean => zombie.knockedDown !== true && (zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false));
-    if (zombiesWithin(state, BANDAGE_SAFE_RADIUS).some(reachable)) {
+    if (this.standingInReach(state, BANDAGE_SAFE_RADIUS)) {
       this.log("plan_bandage_now_deferred", { reason: "zombie within reach" });
       await this.kite(KITE_SPRINT_DISTANCE, signal);
       return;
     }
     await this.releaseBody("while_bandage");
-    if (bleedingParts(state).length === 0) return;
+    if (bleedingParts(state).length === 0) {
+      // nothing left to dress: whatever is still coming for the character is what the body answers (suspend calls this again)
+      if (await this.stillHunted()) await this.kite(KITE_DISTANCE, signal);
+      return;
+    }
     let dressed = false;
     for (let attempt = 0; attempt < 2 && !dressed; attempt++) {
       try {
@@ -1111,10 +1118,40 @@ export class DagExecutor {
       }
     }
     if (dressed) {
-      await this.waitIdle(signal, 8_000).catch(() => false);
+      const waited = await this.waitDressing(signal, 8_000).catch(() => "done" as const);
+      if (waited === "bite") {
+        this.log("plan_bandage_now_interrupted", {});
+        await this.kite(KITE_SPRINT_DISTANCE, signal);
+        return;
+      }
       this.log("plan_bandage_now_done", {});
     } else {
       this.log("plan_bandage_now_none", {});
+      if (await this.stillHunted()) await this.kite(KITE_DISTANCE, signal);
+    }
+  }
+
+  /** A standing zombie that can bite from where it is, within `radius` of the character (one on the ground, or behind a wall, does not count). */
+  private standingInReach(state: PlayerState, radius: number): boolean {
+    return zombiesWithin(state, radius).some((zombie) => zombie.knockedDown !== true && (zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false)));
+  }
+
+  /** `waitIdle` for a dressing in the thinking gap: ends early, the queued action stopped, when a standing zombie comes within bite reach. */
+  private async waitDressing(signal: AbortSignal, timeoutMs: number): Promise<"done" | "timeout" | "bite"> {
+    const deadline = this.clock.now() + timeoutMs;
+    let idle = 0;
+    for (;;) {
+      if (signal.aborted) throw new AbortedError();
+      const state = await this.bridge.state();
+      if (this.standingInReach(state, BANDAGE_ABORT_RADIUS)) {
+        await this.bridge.stop().catch(() => undefined);
+        return "bite";
+      }
+      const busy = state.currentActions.length > 0 || state.activeMove.status === "moving";
+      idle = busy ? 0 : idle + 1;
+      if (idle >= 2) return "done";
+      if (this.clock.now() >= deadline) return "timeout";
+      await this.clock.sleep(this.pollMs, signal);
     }
   }
 
