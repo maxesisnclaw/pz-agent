@@ -157,16 +157,43 @@ describe("dmn: what the body does when the plan ends well", () => {
     expect(walk.x).toBeGreaterThan(HOME.x + 2);
   });
 
-  test("cautious_drift outdoors already at a wall: it stays there, it does not walk on to a farther house and back", async () => {
+  test("cautious_drift outdoors already at a wall: no standing on the grass — slow watch-walk rounds that turn to a new heading each time and come back to where the idle began", async () => {
     const { bridge, exec } = rig();
     bridge.player.isOutside = true;
     const house = (centerX: number) => ({ buildingId: 1, defId: 1, residential: true, loaded: true, playerInside: false, roomTypes: {}, minX: centerX - 4, maxX: centerX + 4, minY: HOME.y - 4, maxY: HOME.y + 4, centerX, centerY: HOME.y, distance: 0, distanceToCenter: 0, zombiesInside: 0, zombiesAround6: 0 }) as unknown as BuildingEntry;
     bridge.buildingList = [house(HOME.x + 6), house(HOME.x - 30)];
     exec.load(quick("cautious_drift"));
     await until(() => inDmn(exec, "戒备移动"), 2_000, "the drift to start");
-    const walks = bridge.called("walkTo").length;
-    await sleep(250);
-    expect(bridge.called("walkTo")).toHaveLength(walks);
+    const before = bridge.called("walkTo").length;
+    await until(() => bridge.called("walkTo").length >= before + 4, 8_000, "the watch walk rounds");
+    const walks = bridge.called("walkTo").slice(before).map((call) => call.args as { x: number; y: number; run: boolean });
+    expect(walks.every((walk) => walk.run === false)).toBe(true); // never a run
+    const headings = new Set(walks.map((walk) => `${Math.sign(Math.round((walk.x - HOME.x) * 10))}${Math.sign(Math.round((walk.y - HOME.y) * 10))}`));
+    expect(headings.size).toBeGreaterThan(1); // the facing changes round to round
+    for (const walk of walks) expect(Math.hypot(walk.x - HOME.x, walk.y - HOME.y)).toBeLessThan(10); // on a leash around where it began
+  });
+
+  test("the idle watch-walk is on a leash: it turns back to where the idle began instead of wandering off", async () => {
+    const { bridge, exec } = rig();
+    bridge.player.isOutside = true;
+    exec.load(quick("cautious_drift"));
+    await until(() => inDmn(exec, "戒备移动"), 2_000, "the drift to start");
+    await until(() => bridge.called("walkTo").length >= 10, 15_000, "ten rounds");
+    for (const call of bridge.called("walkTo").slice(1)) {
+      const walk = call.args as { x: number; y: number };
+      expect(Math.hypot(walk.x - HOME.x, walk.y - HOME.y)).toBeLessThan(9);
+    }
+  }, 30_000);
+
+  test("tidy_home with nothing left to tidy: the character paces the room a little instead of standing", async () => {
+    const { bridge, exec } = rig();
+    bridge.player.isOutside = false;
+    exec.load(quick("tidy_home"));
+    await until(() => inDmn(exec, "顺手整理"), 2_000, "the tidy to start");
+    const before = bridge.called("walkTo").length;
+    await until(() => bridge.called("walkTo").length >= before + 3, 8_000, "the pacing");
+    const walk = bridge.called("walkTo").at(-1)!.args as { run: boolean };
+    expect(walk.run).toBe(false);
   });
   test("sit_rest sits down; stand_still does nothing at all", async () => {
     const sit = rig();

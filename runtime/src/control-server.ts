@@ -130,7 +130,7 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
   const publicDir = deps.publicDir ?? join(RUNTIME_ROOT, "public");
   const statusIntervalMs = deps.statusIntervalMs ?? 2_000;
   const livehimeOff: LivehimeStreamStatus = { enabled: false, role: "idle", connected: false, streaming: false, lastError: null, lastAddrPresent: false };
-  const danmakuOff: DanmakuStatus = { enabled: false, connected: false, roomId: null, authenticated: false, loggedIn: false, received: 0, popularity: null, lastError: null };
+  const danmakuOff: DanmakuStatus = { enabled: false, connected: false, roomId: null, authenticated: false, loggedIn: false, received: 0, framesRx: 0, cmdTypes: {}, lastFrameAt: null, popularity: null, lastError: null };
 
   // ---- nearby houses (cached: the radar and the buildings route share one bridge call) ----------------------------------
   let buildingsCache: { at: number; list: BuildingEntry[]; radius: number } = { at: 0, list: [], radius: 0 };

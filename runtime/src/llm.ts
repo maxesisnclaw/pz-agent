@@ -12,7 +12,6 @@ export interface LlmConfig {
   /** Passed to pi unchanged; must be the model's real window or compaction fires too late. */
   contextWindow: number;
   maxOutputTokens: number;
-  vision: boolean;
   /** How the endpoint streams its reasoning: `deepseek` (`reasoning_content`), `openai` (`reasoning`) or `none`. */
   thinkingFormat: "deepseek" | "openai" | "none";
   /** True when the endpoint rejects an assistant turn whose reasoning content was not replayed. */

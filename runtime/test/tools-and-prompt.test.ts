@@ -123,7 +123,6 @@ const FAKE_LLM: LlmConfig = {
   baseUrl: "http://127.0.0.1:1/never-called",
   apiKey: "test-key",
   model: "y",
-  vision: false,
   contextWindow: 1_000_000,
   maxOutputTokens: 384_000,
   thinkingFormat: "deepseek",

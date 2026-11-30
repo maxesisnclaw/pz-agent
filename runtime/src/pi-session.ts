@@ -62,7 +62,7 @@ export async function createPiBrainSession(options: PiSessionOptions): Promise<B
     get systemPrompt() {
       return session.systemPrompt;
     },
-    prompt: (text, images) => (images && images.length > 0 ? session.prompt(text, { images }) : session.prompt(text)),
+    prompt: (text) => session.prompt(text),
     async compact(instructions) {
       const result = await session.compact(instructions);
       return { tokensBefore: result.tokensBefore, summaryChars: result.summary.length };

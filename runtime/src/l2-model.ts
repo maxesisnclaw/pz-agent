@@ -37,7 +37,7 @@ export async function createLlmModel(options: {
         id: llm.model,
         name: llm.model,
         reasoning: true,
-        input: llm.vision ? ["text", "image"] : ["text"],
+        input: ["text"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: llm.contextWindow,
         maxTokens: llm.maxOutputTokens,

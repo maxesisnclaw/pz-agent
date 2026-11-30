@@ -54,8 +54,6 @@ export interface RuntimeConfig {
   currencySymbol: string;
   /** OBS scene control; `obs.url` null = off. */
   obs: ObsConfig;
-  /** Attach OBS's clean game still to every L2 wake-up when the model reads images (`PZ_VISION_CAPTURE`, default on; `false` for headless runs). */
-  visionCapture: boolean;
   /** Bilibili Livehime IPC link; `livehime.enabled` false = the module stays idle and touches nothing. */
   livehime: LivehimeConfig;
   /** Bilibili live-room danmaku (`PZ_BILIBILI_*`); `bilibili.roomId` null = the module stays idle and opens nothing. */
@@ -88,7 +86,6 @@ export function loadConfig(envOverrides: Record<string, string | undefined> = {}
       model: require("PZ_LLM_MODEL"),
       contextWindow: numberOr(read("PZ_LLM_CONTEXT_WINDOW"), 128_000),
       maxOutputTokens: numberOr(read("PZ_LLM_MAX_OUTPUT_TOKENS"), 8_192),
-      vision: trimmed("PZ_LLM_VISION") === "true",
       thinkingFormat: (trimmed("PZ_LLM_THINKING_FORMAT") as LlmConfig["thinkingFormat"] | undefined) ?? "deepseek",
       reasoningReplay: trimmed("PZ_LLM_REASONING_REPLAY") !== "false",
       sessionHeader: trimmed("PZ_LLM_SESSION_HEADER") ?? "X-PZ-Session",
@@ -115,7 +112,6 @@ export function loadConfig(envOverrides: Record<string, string | undefined> = {}
     currencyRate: numberOr(read("PZ_CURRENCY_RATE"), 1),
     currencySymbol: trimmed("PZ_CURRENCY_SYMBOL") ?? "$",
     obs: loadObsConfig(read),
-    visionCapture: trimmed("PZ_VISION_CAPTURE") !== "false",
     livehime: loadLivehimeConfig(read),
     bilibili: loadBilibiliConfig(read),
     ping: loadPingConfig(read),

@@ -189,6 +189,12 @@ export interface DanmakuStatus {
   loggedIn: boolean;
   /** Danmaku received since the daemon started. */
   received: number;
+  /** Every business packet (op 5) of any kind since the daemon started: proves the live stream is alive even in a room where nobody is typing. */
+  framesRx: number;
+  /** Business packets by cmd (the DANMU_MSG:4:0:2:2:2:0 suffix cut), at most 24 kinds. */
+  cmdTypes: Record<string, number>;
+  /** Epoch ms of the last business packet, or null. */
+  lastFrameAt: number | null;
   /** The room's popularity from the last heartbeat receipt. */
   popularity: number | null;
   lastError: string | null;
@@ -217,6 +223,7 @@ export interface DanmakuClientDeps {
 }
 
 const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+const MAX_CMD_KINDS = 24;
 const FALLBACK_HOST = { host: "broadcastlv.chat.bilibili.com", wss_port: 443 };
 
 interface DanmuInfo {
@@ -232,6 +239,9 @@ export class BilibiliDanmaku {
   private connected = false;
   private authenticated = false;
   private received = 0;
+  private framesRx = 0;
+  private cmdTypes: Record<string, number> = {};
+  private lastFrameAt: number | null = null;
   private popularity: number | null = null;
   private lastError: string | null = null;
   private currentToken: string | null = null;
@@ -267,6 +277,9 @@ export class BilibiliDanmaku {
       authenticated: this.authenticated,
       loggedIn: this.loggedIn,
       received: this.received,
+      framesRx: this.framesRx,
+      cmdTypes: { ...this.cmdTypes },
+      lastFrameAt: this.lastFrameAt,
       popularity: this.popularity,
       lastError: this.lastError,
     };
@@ -420,6 +433,7 @@ export class BilibiliDanmaku {
       } else if (packet.op === OP.HEARTBEAT_REPLY && packet.body.length >= 4) {
         this.popularity = packet.body.readUInt32BE(0);
       } else if (packet.op === OP.MESSAGE) {
+        this.countFrame(packet);
         for (const message of danmakuFromPackets([packet])) {
           this.received += 1;
           try {
@@ -430,6 +444,21 @@ export class BilibiliDanmaku {
         }
       }
     }
+  }
+
+  /** One business packet of any kind: the total, its `cmd` and the time, so a quiet room is told apart from a dead stream. */
+  private countFrame(packet: Packet): void {
+    this.framesRx += 1;
+    this.lastFrameAt = this.now();
+    let cmd = "unparsed";
+    try {
+      const raw = (JSON.parse(packet.body.toString("utf8")) as { cmd?: unknown }).cmd;
+      if (typeof raw === "string" && raw) cmd = raw.split(":")[0]!.slice(0, 40);
+    } catch {
+      // a business packet that is not JSON still counts, as "unparsed"
+    }
+    if (Object.hasOwn(this.cmdTypes, cmd) || Object.keys(this.cmdTypes).length < MAX_CMD_KINDS) this.cmdTypes[cmd] = (Object.hasOwn(this.cmdTypes, cmd) ? this.cmdTypes[cmd]! : 0) + 1;
+    else this.cmdTypes.other = (this.cmdTypes.other ?? 0) + 1;
   }
 
   private startHeartbeat(socket: SocketLike): void {

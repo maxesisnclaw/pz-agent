@@ -445,11 +445,40 @@ describe("plan executor: the kite goes on while the thinking layer is still answ
       }),
     );
     await sleep(20);
-    bridge.setZombies([{ id: 1, distance: 1.5, x: HOME.x + 1.5, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
+    // a zombie that really keeps up: it stands 1.5 tiles behind the character wherever the kite has taken it
+    const chase = setInterval(() => bridge.setZombies([{ id: 1, distance: 1.5, x: bridge.player.x + 1.5, y: bridge.player.y, targetsPlayer: true, meleeReachable: true }]), 30);
     await until(() => wakes.length > 0, 1_500, "the wake");
     await until(() => bridge.called("walkTo").length >= 3, 2_500, "back-to-back kites");
-    expect(bridge.called("walkTo").length).toBeLessThanOrEqual(4); // bounded: one wake never turns into an endless run
-  });
+    // no round limit any more (a 4-round cap used to leave the character standing, bitten, when the model was slow): it keeps backing off while hunted
+    await until(() => bridge.called("walkTo").length >= 7, 6_000, "kites past the old four-round stop");
+    clearInterval(chase);
+    bridge.setZombies([]);
+    await sleep(500);
+    const settled = bridge.called("walkTo").length;
+    await sleep(600);
+    expect(bridge.called("walkTo")).toHaveLength(settled); // nothing after it any more: the kite ends by itself
+  }, 20_000);
+
+  test("the new plan ends a kite that has no limit: the body goes with the new plan, not on running", async () => {
+    const { bridge, exec, wakes } = rig();
+    exec.load(
+      plan({
+        default_while_thinking: "kite_away",
+        nodes: [{ id: "n1", label: "等着", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:kite_away" } }],
+      }),
+    );
+    await sleep(20);
+    const chase = setInterval(() => bridge.setZombies([{ id: 1, distance: 1.5, x: bridge.player.x + 1.5, y: bridge.player.y, targetsPlayer: true, meleeReachable: true }]), 30);
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    await until(() => bridge.called("walkTo").length >= 5, 5_000, "five kites");
+    clearInterval(chase);
+    bridge.setZombies([{ id: 1, distance: 1.5, x: bridge.player.x + 1.5, y: bridge.player.y, targetsPlayer: true, meleeReachable: true }]); // still on its heels when the plan arrives
+    exec.load(plan({ title: "新图", nodes: [{ id: "m1", label: "站着", action: { type: "wait", seconds: 5 } }] }));
+    await sleep(100);
+    const atLoad = bridge.called("walkTo").length;
+    await sleep(900);
+    expect(bridge.called("walkTo").length).toBeLessThanOrEqual(atLoad + 1);
+  }, 20_000);
 
   test("nothing is after the character any more: one kite and then it waits", async () => {
     const { bridge, exec, wakes } = rig();

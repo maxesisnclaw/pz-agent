@@ -118,7 +118,6 @@ describe("LLM configuration", () => {
     PZ_CONTROL_TOKEN: "t",
     PZ_LLM_CONTEXT_WINDOW: "",
     PZ_LLM_MAX_OUTPUT_TOKENS: "",
-    PZ_LLM_VISION: "",
     PZ_LLM_THINKING_FORMAT: "",
     PZ_LLM_REASONING_REPLAY: "",
     PZ_LLM_SESSION_HEADER: "",
@@ -138,7 +137,6 @@ describe("LLM configuration", () => {
       model: "some-model",
       contextWindow: 128_000,
       maxOutputTokens: 8_192,
-      vision: false,
       thinkingFormat: "deepseek",
       reasoningReplay: true,
       sessionHeader: "X-PZ-Session",
@@ -146,13 +144,12 @@ describe("LLM configuration", () => {
     expect(llmHeaders(config.llm, "pz-agent-abc123")).toEqual({ "X-PZ-Session": "pz-agent-abc123" });
   });
 
-  test("every optional value — limits, vision, thinking format, header, prices, currency — is configurable", () => {
+  test("every optional value — limits, thinking format, header, prices, currency — is configurable", () => {
     const config = loadConfig(
       {
         ...base,
         PZ_LLM_CONTEXT_WINDOW: "1000000",
         PZ_LLM_MAX_OUTPUT_TOKENS: "384000",
-        PZ_LLM_VISION: "true",
         PZ_LLM_THINKING_FORMAT: "none",
         PZ_LLM_REASONING_REPLAY: "false",
         PZ_LLM_SESSION_HEADER: "X-Session-Id",
@@ -165,7 +162,7 @@ describe("LLM configuration", () => {
       },
       null,
     );
-    expect(config.llm).toMatchObject({ contextWindow: 1_000_000, maxOutputTokens: 384_000, vision: true, thinkingFormat: "none", reasoningReplay: false, sessionHeader: "X-Session-Id" });
+    expect(config.llm).toMatchObject({ contextWindow: 1_000_000, maxOutputTokens: 384_000, thinkingFormat: "none", reasoningReplay: false, sessionHeader: "X-Session-Id" });
     expect(config.price).toEqual({ inputPerM: 0.3, outputPerM: 1.2, cacheReadPerM: 0.006, cacheWritePerM: 0.05 });
     expect(config.currencyRate).toBe(7.2);
     expect(config.currencySymbol).toBe("¥");

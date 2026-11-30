@@ -67,7 +67,6 @@ Copy `runtime/.env.example` to `runtime/.env`. Only three keys are required.
 | `PZ_LLM_API_KEY` | – (required) | key of that endpoint |
 | `PZ_LLM_MODEL` | – (required) | model id sent in the request body |
 | `PZ_LLM_CONTEXT_WINDOW` / `PZ_LLM_MAX_OUTPUT_TOKENS` | `128000` / `8192` | the model's real limits; a too-small window makes compaction fire too late |
-| `PZ_LLM_VISION` | `false` | the endpoint accepts images |
 | `PZ_LLM_THINKING_FORMAT` | `deepseek` | `deepseek` (`reasoning_content`), `openai` (`reasoning`) or `none` |
 | `PZ_LLM_REASONING_REPLAY` | `true` | the endpoint rejects an assistant turn without its reasoning content |
 | `PZ_LLM_SESSION_HEADER` | `X-PZ-Session` | header carrying the stable install id (some endpoints use it for prompt-cache affinity) |
@@ -327,10 +326,14 @@ a patch that touches a locked one is refused as a whole with `field_locked`.
   * **One seam between two plans: the default-mode action.** There is no pre-wake while the last step still runs, no queue of the next
     plan behind it, no "tail wake" grace period and no cut of a trailing `wait` by a queued plan (all removed: `tailPlan`, `queuedPlan`,
     `plan_tail_wake`, `plan_queued`, `plan_queue_started`, `plan_queue_dropped`, `plan_wait_cut_by_queue`, `queueAfter`, `onTail`). When the
-    last step ends `ok` the executor wakes the thinking layer once, with the picture of that moment (state, live game picture), and the body
+    last step ends `ok` the executor wakes the thinking layer once, with the picture of that moment (the text snapshot; the model never receives an image), and the body
     runs the plan's `dmn` while the model thinks; the plan that comes back **always** takes over on the spot (`load` aborts whatever runs,
     DMN included); a zombie on the character or a new wound ends the DMN first (`plan_dmn_emergency`). `L1Engine.submitPlan` still drops
-    the stale `PLAN` wake-ups from the event queue, so only the present picture is acted on.
+    the stale `PLAN` wake-ups from the event queue, so only the present picture is acted on. The body never stands frozen in either gap:
+    the while-thinking kite (`kite_away` / `kite_sprint`) repeats round after round for as long as something still hunts the character and
+    no new plan has arrived (no round limit; a round that returns at once waits 300 ms), and a DMN round that has nothing to do
+    (`cautious_drift` already at a wall or with none in reach, `tidy_home` / `loot_more` with nothing left) takes a slow *watch walk*: 3–4.5 tiles
+    outdoors, 2–3 indoors, in a heading that turns 135° every round, a short look, then back to where the idle spell began once it is 4 tiles away (`plan_dmn_action {action:"pace"}`).
   * **The watch for live conditions is a pure edge detector** (`live-monitor.ts`, `LiveMonitor`): a `LiveSnapshot` (`pairIds`, `touchIds`,
     `chasingIds`, `seenIds`, `bleedingParts`, `lowEndurance`) is compared with the baseline held by the monitor and only what is **new**
     fires — `zombie_2plus` (two or more in 3.9 tiles, fewer before or a new id stepped in), `zombie_1` (exactly one inside 2 tiles and it is
@@ -509,7 +512,9 @@ Off unless `PZ_BILIBILI_ROOM_ID` is set. No dependency beyond `fetch`, `WebSocke
   good authentication starts it over) and the next host of the list.
 * **Messages**: only `DANMU_MSG` / `DANMU_MSG:…` — text `info[1]`, uid `info[2][0]`, nick `info[2][1]`; one line, at most
   80 characters, empty ones dropped. `GET /control/status` → `danmaku {enabled, connected, roomId, authenticated, loggedIn,
-  received, popularity, lastError}`. Cookie, token and device id never appear in the status, a log line or an error text.
+  received, framesRx, cmdTypes, lastFrameAt, popularity, lastError}`: `received` counts danmaku only, `framesRx` / `cmdTypes` /
+  `lastFrameAt` count every business packet (op 5) by `cmd`, so a quiet room (`received: 0`, `framesRx` still growing or
+  only the broadcast frames of an empty room) is told apart from a dead stream (`framesRx` frozen). Cookie, token and device id never appear in the status, a log line or an error text.
 * **Trust boundary** (`DanmakuInbox`): the danmaku of `PZ_BILIBILI_HOST_UID` starting with `!` / `！` (rest non-empty) is
   the streamer's order: an immediate `[DIRECTIVE]` event. The streamer's other lines are `[HOST_DANMAKU]` (chat; only an
   explicit instruction changes the plan), the audience's `[DANMAKU]` (suggestions that never override the safety red

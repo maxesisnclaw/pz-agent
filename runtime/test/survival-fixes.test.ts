@@ -215,7 +215,10 @@ describe("a walk that stood still is not the model's problem yet", () => {
     bridge.stuckWalks = 1;
     exec.load(plan({ title: "走", nodes: [{ id: "n1", action: { type: "move_to", x: HOME.x + 5, y: HOME.y } }] }));
     await until(() => settled(exec), 4_000, "the walk");
-    expect(bridge.called("walkTo")).toHaveLength(2);
+    // the stalled walk and its one retry (the idle watch-walk of the default-mode action may add more after the plan's end)
+    expect(bridge.called("walkTo").length).toBeGreaterThanOrEqual(2);
+    expect(bridge.called("walkTo").slice(0, 2).map((call) => (call.args as { x: number }).x)).toEqual([HOME.x + 5, HOME.x + 5]);
+    expect(wakes).toHaveLength(1);
     expect(wakes[0]!.event).toBe("ok");
   });
 

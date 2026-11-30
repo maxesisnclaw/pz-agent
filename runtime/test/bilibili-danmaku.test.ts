@@ -270,10 +270,35 @@ describe("BilibiliDanmaku client", () => {
     socket.deliver(frame(danmuPayload("第四条", 13, "丁")));
     expect(rig.messages.map((message) => message.text)).toEqual(["第一条", "第二条", "第三条", "第四条"]);
     expect(rig.client.status().received).toBe(4);
+    // every business packet is counted by its cmd (the suffix of DANMU_MSG:4:0:2:2:2:0 cut), danmaku or not
+    expect(rig.client.status()).toMatchObject({ framesRx: 5, cmdTypes: { DANMU_MSG: 4, INTERACT_WORD: 1 } });
+    expect(rig.client.status().lastFrameAt).toBeGreaterThan(1_700_000_000_000);
 
     // the status and the log carry no credential
     const everything = JSON.stringify(rig.client.status()) + JSON.stringify(rig.logs);
     for (const secret of [FAKE_SESSDATA, FAKE_BUVID, FAKE_TOKEN]) expect(everything).not.toContain(secret);
+    rig.client.stop();
+  });
+
+  test("a quiet room is told apart from a dead stream: broadcast frames count in framesRx / cmdTypes while received stays 0; unparsable and rare kinds are bounded", async () => {
+    const rig = clientRig();
+    expect(rig.client.status()).toMatchObject({ received: 0, framesRx: 0, cmdTypes: {}, lastFrameAt: null });
+    rig.client.start();
+    await until(() => rig.sockets.length === 1, 2_000, "socket");
+    const socket = rig.sockets[0]!;
+    socket.open();
+    socket.deliver(frame({ code: 0 }, OP.AUTH_REPLY, 1));
+    // an empty room only ever says broadcast things
+    socket.deliver(frame({ cmd: "STOP_LIVE_ROOM_LIST", data: {} }));
+    socket.deliver(frame({ cmd: "WATCHED_CHANGE", data: { num: 1 } }));
+    socket.deliver(encodePacket(OP.MESSAGE, "this is not json", 0));
+    expect(rig.client.status()).toMatchObject({ received: 0, framesRx: 3, cmdTypes: { STOP_LIVE_ROOM_LIST: 1, WATCHED_CHANGE: 1, unparsed: 1 } });
+    // a hostile room cannot grow the map without bound
+    for (let kind = 0; kind < 40; kind++) socket.deliver(frame({ cmd: `KIND_${kind}`, data: {} }));
+    const cmdTypes = rig.client.status().cmdTypes;
+    expect(Object.keys(cmdTypes).length).toBeLessThanOrEqual(25);
+    expect(cmdTypes.other).toBeGreaterThan(0);
+    expect(rig.client.status().framesRx).toBe(43);
     rig.client.stop();
   });
 
@@ -661,7 +686,7 @@ describe("the prompt and the control surface", () => {
     await rig.engine.tick();
     const call = async () => (await handle(new Request("http://x/control/status", { headers: { Authorization: "Bearer t" } }))).json() as Promise<any>;
     const body = await call();
-    expect(body.danmaku).toEqual({ enabled: true, connected: false, roomId: 1234567, authenticated: false, loggedIn: false, received: 0, popularity: null, lastError: null });
+    expect(body.danmaku).toEqual({ enabled: true, connected: false, roomId: 1234567, authenticated: false, loggedIn: false, received: 0, framesRx: 0, cmdTypes: {}, lastFrameAt: null, popularity: null, lastError: null });
     expect(JSON.stringify(body)).not.toContain(FAKE_SESSDATA);
     expect(body.broadcast.danmakuReply).toMatchObject({ user: "小明", question: "你好吗", reply: "还行 刚找到一把斧头" });
     // the server drops the reply 30 s after it was written (checked with explicit times: the inbox here runs on a fake clock)

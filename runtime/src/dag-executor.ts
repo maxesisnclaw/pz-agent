@@ -96,6 +96,8 @@ const DMN_LOOT_WEIGHT_STOP = 0.7;
 const DMN_STORE_FROM_RATIO = 0.55;
 /** DMN: nearest zombie farther than this is not worth drifting away from. */
 const DMN_DRIFT_ZOMBIE_RANGE = 14;
+/** DMN watch walk: how far from where the idle spell began it goes before it turns back. */
+const DMN_PACE_LEASH = 4;
 const DMN_DOOR_RADIUS = 6;
 const DMN_CONTAINER_RADIUS = 5;
 const DMN_SIT_CHUNK_MS = 1_000;
@@ -106,8 +108,8 @@ const DMN_EMERGENCIES: ReadonlySet<LiveEvent> = new Set<LiveEvent>(["zombie_1", 
 const APPLIANCE_TYPES = /fridge|freezer|stove|oven|microwave|washer|dryer|counter|sink/i;
 /** Looting stops at this share of the carry limit: past it the character crawls, cannot climb and stops walking straight (12/8 kg live). */
 export const LOOT_WEIGHT_STOP = 0.85;
-/** Back-to-back kites while the thinking layer is still answering and something is still after the character. */
-const KITE_ROUNDS = 4;
+/** A kite round shorter than this (no path, blocked at once) waits out the rest of it, so back-to-back kites never spin the bridge. */
+const KITE_MIN_ROUND_MS = 300;
 /** Steps that can run for minutes and are cut at any moment: `hold_and_finish` does not apply to them once a zombie is on the character. */
 const OPEN_ENDED_STEPS: ReadonlySet<string> = new Set(["wait", "sleep"]);
 /** A swing at a zombie closer than this is a shove first: no room for a weapon arc, and a shove is what interrupts a lunge. */
@@ -367,6 +369,9 @@ export class DagExecutor {
   private readonly dmnLooted = new Set<string>();
   /** Doors a DMN tidy round already tried to shut (a door that does not shut is not retried every round). */
   private readonly dmnDoorsTried = new Set<string>();
+  /** Where this idle spell began (the watch walk stays near it) and how many watch-walk rounds it has done. */
+  private dmnAnchor: { x: number; y: number; z: number } | null = null;
+  private dmnPaceRound = 0;
   /** Garments / bags a DMN loot-more round already put on (or tried to): never retried. */
   private readonly dmnWearTried = new Set<number>();
   /** Every window token handed out by a step that has not been closed yet (the safety net for a plan that is replaced or stopped). */
@@ -616,10 +621,14 @@ export class DagExecutor {
         }
         await first;
         // A kite is one walk of 4-8 tiles, then the body used to stand until the thinking layer answered (4-9 s a round
-        // in soak-052-final) with the zombies still on its heels. Keep backing off while something is still after it.
-        for (let round = 1; round < KITE_ROUNDS && (whileThinking === "kite_away" || whileThinking === "kite_sprint"); round++) {
-          if (abort.signal.aborted || generation !== this.generation || !(await this.stillHunted())) break;
+        // in soak-052-final) with the zombies still on its heels. Keep backing off for as long as something is still after it
+        // and the new plan has not arrived: no round limit (a 4-round cap left the character standing still, bitten, whenever
+        // the model took longer than four walks). A new plan or a stop aborts the signal; a round that returns at once (no
+        // path, nothing to flee from) waits a beat so the loop never spins on the bridge.
+        while ((whileThinking === "kite_away" || whileThinking === "kite_sprint") && !abort.signal.aborted && generation === this.generation && (await this.stillHunted())) {
+          const roundStart = this.clock.now();
           await this.runWhileThinking(whileThinking, abort.signal);
+          if (this.clock.now() - roundStart < KITE_MIN_ROUND_MS) await this.clock.sleep(KITE_MIN_ROUND_MS, abort.signal).catch(() => undefined);
         }
       } catch {
         // the while action failing changes nothing: the thinking layer is already on its way
@@ -654,6 +663,8 @@ export class DagExecutor {
     this.thinking = true;
     this.whileThinking = null;
     this.dmnAction = action;
+    this.dmnAnchor = state ? { x: state.x, y: state.y, z: state.z } : null;
+    this.dmnPaceRound = 0;
     this.triggerNote = `「${node.label}」做完了，${DMN_LABELS[action]} · 正在规划下一步`;
     this.lastWakeAt = this.clock.now();
     // What the thinking layer is about to be told is not news for the emergency watch below — except a zombie already on the
@@ -736,9 +747,10 @@ export class DagExecutor {
       case "cautious_drift":
         return this.dmnDrift(state, signal);
       case "tidy_home":
-        return this.dmnTidyHome(state, signal);
+        // nothing to tidy: a slow turn about the room beats standing in it
+        return (await this.dmnTidyHome(state, signal)) || this.dmnPace(state, signal, { steps: [2, 3], lookMs: 1_200 });
       case "loot_more":
-        return this.dmnLootMore(state, signal);
+        return (await this.dmnLootMore(state, signal)) || this.dmnPace(state, signal, { steps: [2, 3], lookMs: 1_200 });
     }
   }
 
@@ -765,7 +777,9 @@ export class DagExecutor {
     // the nearest wall decides: standing at it already is the point (soak r3 walked back and forth between two houses when the
     // nearest one was skipped for being too close)
     const wall = buildings.sort((a, b) => a.distance - b.distance)[0];
-    if (!wall || wall.distance <= 2.5) return false;
+    // at the wall (or with no wall in reach) the body keeps a slow watch walk instead of standing on the grass for 30 s like a frozen
+    // character (found live 2026-11-30, 21:00 stream)
+    if (!wall || wall.distance <= 2.5) return this.dmnPace(state, signal, { steps: [3, 4.5], lookMs: 900 });
     const toCenter = Math.hypot(wall.centerX - state.x, wall.centerY - state.y) || 1;
     const step = Math.min(wall.distance - 1.5, 6);
     this.log("plan_dmn_action", { action: "cautious_drift", toWall: Math.round(wall.distance) });
@@ -774,6 +788,36 @@ export class DagExecutor {
       { run: false, arrivalRadius: 1, timeoutMs: 12_000 },
       signal,
     );
+    return walked.ok;
+  }
+
+  /**
+   * A small, slow watch walk for the idle seconds when nothing else is to be done: a few tiles out in a heading that turns
+   * every round (so the character faces a different way each time, like looking around), a short look, then back towards
+   * where the idle time began — never a run, never far from that spot. A walk that fails (a wall in the way) is not
+   * retried here: the next round simply picks the next heading.
+   */
+  private async dmnPace(state: PlayerState, signal: AbortSignal, options: { steps: [number, number]; lookMs: number }): Promise<boolean> {
+    const anchor = (this.dmnAnchor ??= { x: state.x, y: state.y, z: state.z });
+    if (anchor.z !== state.z) {
+      anchor.x = state.x;
+      anchor.y = state.y;
+      anchor.z = state.z;
+    }
+    this.dmnPaceRound += 1;
+    const fromAnchor = Math.hypot(state.x - anchor.x, state.y - anchor.y);
+    let target: { x: number; y: number; z: number };
+    if (fromAnchor >= DMN_PACE_LEASH) {
+      target = { x: anchor.x, y: anchor.y, z: state.z };
+    } else {
+      // 135° a round: every heading of the compass in eight rounds, never two the same way running
+      const heading = (this.dmnPaceRound * 135 * Math.PI) / 180;
+      const length = options.steps[this.dmnPaceRound % 2];
+      target = { x: state.x + Math.cos(heading) * length, y: state.y + Math.sin(heading) * length, z: state.z };
+    }
+    this.log("plan_dmn_action", { action: "pace", round: this.dmnPaceRound, back: fromAnchor >= DMN_PACE_LEASH });
+    const walked = await this.walkTo(target, { run: false, arrivalRadius: 0.8, timeoutMs: 10_000 }, signal);
+    if (walked.ok) await this.clock.sleep(options.lookMs, signal).catch(() => undefined);
     return walked.ok;
   }
 
