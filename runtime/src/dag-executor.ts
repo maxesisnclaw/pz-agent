@@ -130,6 +130,10 @@ const APPLIANCE_TYPES = /fridge|freezer|stove|oven|microwave|washer|dryer|counte
 export const LOOT_WEIGHT_STOP = 0.85;
 /** A kite round shorter than this (no path, blocked at once) waits out the rest of it, so back-to-back kites never spin the bridge. */
 const KITE_MIN_ROUND_MS = 300;
+/** What the body does when the pack shows up again during the wait for a plan: the gap's own answer where it is one (backing off, fighting, dressing), else a retreat. */
+function guardActionFor(action: WhileThinkingAction): WhileThinkingAction {
+  return action === "kite_away" || action === "kite_sprint" || action === "shove_or_fight" || action === "bandage_now" ? action : "kite_away";
+}
 /** Steps that can run for minutes and are cut at any moment: `hold_and_finish` does not apply to them once a zombie is on the character. */
 const OPEN_ENDED_STEPS: ReadonlySet<string> = new Set(["wait", "sleep"]);
 /** Equipping takes about a second: only done while the nearest zombie is farther than this. */
@@ -637,7 +641,44 @@ export class DagExecutor {
     }
     wakeNow();
     if (this.whileThinking === whileThinking) this.whileThinking = null;
-    await this.waitForPlan(generation);
+    await this.guardUntilPlan(generation, guardActionFor(whileThinking));
+  }
+
+  /**
+   * The wait for the new plan after the thinking gap's own action is over is not a blind one (soak-v2, both deaths at 23.5 min:
+   * the sprint ended clear of the horde, the body stood idle for the model's 10-22 s, the pack that was tracking it arrived and
+   * took five bites at once). Every poll the zombies that have the character as their target are looked at again, and the gap's
+   * action answers them the moment one is inside sight; a new plan or a stop ends the watch (they abort `whileAbort`).
+   */
+  private async guardUntilPlan(generation: number, action: WhileThinkingAction): Promise<void> {
+    if (!this.planValue || this.generation !== generation) return;
+    const arrived = this.waitForPlan(generation);
+    let over = false;
+    void arrived.then(() => {
+      over = true;
+    });
+    const abort = new AbortController();
+    this.whileAbort = abort;
+    try {
+      while (!over && !abort.signal.aborted && generation === this.generation) {
+        await this.clock.sleep(this.pollMs, abort.signal).catch(() => undefined);
+        if (over || abort.signal.aborted || generation !== this.generation) break;
+        if (!(await this.stillHunted())) continue;
+        const roundStart = this.clock.now();
+        this.log("plan_guard", { action });
+        this.whileThinking = action;
+        try {
+          await this.runWhileThinking(action, abort.signal);
+        } catch {
+          // the answer failing changes nothing: the next poll looks again
+        }
+        if (this.whileThinking === action) this.whileThinking = null;
+        if (this.clock.now() - roundStart < KITE_MIN_ROUND_MS) await this.clock.sleep(KITE_MIN_ROUND_MS, abort.signal).catch(() => undefined);
+      }
+    } finally {
+      if (this.whileAbort === abort) this.whileAbort = null;
+    }
+    await arrived;
   }
 
   // ---- the default-mode action (DMN) ------------------------------------------------------------------------------

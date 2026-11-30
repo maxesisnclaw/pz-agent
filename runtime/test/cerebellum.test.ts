@@ -528,6 +528,49 @@ describe("the cerebellum's fuses wake the thinking layer as the plan's own event
     await until(() => adopted(bridge, "peel_retreat").length > 0, 2_000, "the retreat after the fuse");
     expect(adopted(bridge, "clear_pocket").length).toBeGreaterThan(0);
   });
+
+  test("the wait for the plan is not blind: a pack that shows up after the gap's action ended is answered with a retreat (soak-v2: both 23.5 min deaths stood idle while the horde arrived)", async () => {
+    const { bridge, exec, wakes, logs } = rig();
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:stand_still" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    await sleep(20);
+    bridge.player.injuries = [{ part: "Hand_L", bleeding: true, bitten: false }];
+    await until(() => wakes.length > 0, 1_500, "the wake");
+    expect(wakes[0]).toMatchObject({ event: "bleeding", whileThinking: "stand_still" });
+    await sleep(150);
+    expect(adopted(bridge, "peel_retreat")).toHaveLength(0); // nobody hunts: the body stands, as the plan asked
+    bridge.setZombies([{ id: 9, distance: 6, targetsPlayer: true, meleeReachable: true }]);
+    await until(() => adopted(bridge, "peel_retreat").length > 0, 1_500, "the retreat from the pack");
+    expect(logs.some((entry) => entry.event === "plan_guard")).toBe(true);
+    // a new plan ends the watch: nothing is ordered for the old one any more
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 0.05 } }] }));
+    await sleep(100);
+    const orders = bridge.cerebellum.posts.length;
+    await sleep(300);
+    expect(bridge.cerebellum.posts.length).toBe(orders);
+  });
+
+  test("re-posting the body that is still the bridge's live order is not 'replaced': the live order keeps the seq it was adopted with (a kite round after a fuse)", async () => {
+    const bridge = new FakeBridge({ multiplayer: false });
+    const body = { kind: "combat", stance: "peel_retreat", params: { distance: 25 } } as const;
+    bridge.cerebellum.peelMs = 300;
+    await bridge.ctlIntent({ ...body, ttlMs: 400 });
+    await until(async () => (await bridge.ctlState()).intent !== null, 500, "the order live");
+    const link = new BodyLink(bridge, { timing: { ...TIMING, pollMs: 5 } });
+    const end = await link.run(body, new AbortController().signal, { deadlineMs: 1_000 });
+    expect(end.kind).toBe("peeled");
+    expect(adopted(bridge, "peel_retreat")).toHaveLength(1); // the second post was only a renewal
+  });
+
+  test("a live order of another shape is still 'replaced' (a newer plan or a tool took the hand)", async () => {
+    const bridge = new FakeBridge({ multiplayer: false });
+    const link = new BodyLink(bridge, { timing: { ...TIMING, pollMs: 5 } });
+    bridge.cerebellum.navMs = 5_000;
+    const running = link.run({ kind: "navigate", stance: "head", anchor: { dir: "N", dist: 6 } }, new AbortController().signal);
+    await until(() => adopted(bridge, "head").length > 0, 500, "the walk");
+    await bridge.ctlIntent({ kind: "combat", stance: "clear_pocket", ttlMs: 400 });
+    const end = await running;
+    expect(end).toMatchObject({ kind: "lost", reason: "replaced" });
+  });
 });
 
 // ---- 6. giving the hand back ---------------------------------------------------------------------------------------------

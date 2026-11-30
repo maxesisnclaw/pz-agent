@@ -14,7 +14,7 @@
  */
 
 import { BridgeError } from "./bridge-client";
-import type { BridgeApi, CtlIntentRequest, CtlState } from "./bridge-types";
+import type { BridgeApi, CtlIntentRequest, CtlIntentView, CtlState } from "./bridge-types";
 import { AbortedError, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 
 export interface BodyTiming {
@@ -73,6 +73,21 @@ export interface RunOptions {
 }
 
 const notInGame = (error: unknown): boolean => error instanceof BridgeError && error.notInGame;
+
+/** Key-sorted JSON, so two objects compare equal whatever order the bridge wrote their keys in. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/** The bridge's own test for a renewal (`Intent.sameShape`): same kind, stance, anchor and params; seq and lease do not count. */
+function sameOrder(live: CtlIntentView, request: CtlIntentRequest): boolean {
+  return live.kind === request.kind && (request.stance === undefined || live.stance === request.stance) && canonical(live.anchor ?? {}) === canonical(request.anchor ?? {}) && canonical(live.params ?? {}) === canonical(request.params ?? {});
+}
 
 export class BodyLink {
   readonly timing: BodyTiming;
@@ -166,6 +181,10 @@ export class BodyLink {
       check();
       failures = 0;
       const live = state.intent !== null && state.intent !== undefined;
+      // Re-posting the very body that is already the bridge's order only extends its lease (`Intent.sameShape`): the running order
+      // keeps the seq it was adopted with, so a live order of the same shape is ours whatever seq it carries (soak-v2: every kite
+      // round after a fuse read "replaced" at once and the run never saw the order it was holding).
+      if (live && !mine.has(state.intent!.seq) && sameOrder(state.intent!, intent)) mine.add(state.intent!.seq);
       if (live && mine.has(state.intent!.seq)) seen = true;
       else if (live) {
         // another order took the hand (a newer plan, a tool): this run is over and must not touch it
