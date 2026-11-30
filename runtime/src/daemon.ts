@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AlertLog } from "./alerts";
 import { BilibiliDanmaku, DanmakuInbox, danmakuWakeAllowed } from "./bilibili-danmaku";
+import { MaintainerPing } from "./maintainer-ping";
 import { BridgeClient } from "./bridge-client";
 import { ChatOutbox } from "./chat";
 import type { RuntimeConfig } from "./config";
@@ -163,6 +164,8 @@ export async function startDaemon(config: RuntimeConfig) {
     log,
   });
   const danmaku = new BilibiliDanmaku({ config: config.bilibili, onMessage: (message) => inbox.ingest(message), log });
+  // "come and take a look" doorbell: a content-free, throttled signal L2 can press through submit_plan
+  const maintainerPing = new MaintainerPing({ config: config.ping, roomId: () => config.bilibili.roomId, log });
 
   // L2 is told about policy changes as an event at the end of its next batch; its own edits need no echo
   policy.onChange((change) => {
@@ -180,6 +183,7 @@ export async function startDaemon(config: RuntimeConfig) {
     viewSeq: () => brain.viewSeq,
     chatAllowed: () => brain.chatAllowedForRun,
     onDanmakuReply: (raw) => inbox.recordReply(raw),
+    onPingMaintainer: () => void maintainerPing.trigger(),
   });
 
   brain = await startBrain(ledger.generation);
@@ -310,6 +314,7 @@ export async function startDaemon(config: RuntimeConfig) {
     obs,
     livehime,
     danmaku: { status: () => danmaku.status(), reply: () => inbox.currentReply() },
+    maintainerPing: () => maintainerPing.status(),
     log,
     cost24h: () => tokenCost.window24h(),
     generation: () => cycle.status() as GenerationStatus,

@@ -191,6 +191,8 @@ export interface PlanSubmission {
   dmn?: string;
   /** A viewer's danmaku answered in passing (`[DANMAKU]` / `[HOST_DANMAKU]` wake-ups only; left out otherwise). The plan itself ignores it: the tool hands it to the screen. */
   danmaku_reply?: { user: string; question: string; reply: string };
+  /** `true` presses the content-free "come and take a look" doorbell for the maintainer; the plan itself ignores it (the tool hands it on). */
+  ping_maintainer?: boolean;
   nodes: unknown[];
 }
 

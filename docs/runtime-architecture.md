@@ -45,6 +45,7 @@ runtime/
     obs-controller.ts  OBS WebSocket v5 scene switcher + streaming requests
     livehime-ipc.ts    Bilibili Livehime OBS IPC (pipe, role mutex) + stream link
     bilibili-danmaku.ts  Bilibili live-room danmaku (WBI, packet frame, client) + the host / audience trust boundary
+    maintainer-ping.ts   content-free "come and take a look" doorbell (cooldown, Intake POST) pressed via submit_plan.ping_maintainer
     control-server.ts  control HTTP + console page + live stream   daemon.ts / main.ts   wiring + entry
     token-cost.ts      rolling 24 h spend ledger
   public/              index.html · app.js · styles.css   (the console; zero build, served by control-server.ts)
@@ -93,6 +94,10 @@ Copy `runtime/.env.example` to `runtime/.env`. Only three keys are required.
 | `PZ_BILIBILI_SESSDATA` | – | optional login cookie: real nick names and uid; without it the socket joins anonymously (`uid: 0`) |
 | `PZ_BILIBILI_BUVID3` | – | optional device id; fetched from `finger/spi` when absent |
 | `PZ_BILIBILI_HOST_UID` | – | optional uid of the streamer: its danmaku is the streamer speaking (see "Bilibili live danmaku") |
+| `PZ_PING_URL` | – (off) | endpoint of the maintainer doorbell (a standard Intake `POST /api/intake/push`); empty = a press is only logged |
+| `PZ_PING_TAG` | `pz-agent:ping` | routing tag the receiver files the signal under |
+| `PZ_PING_TOKEN` | – | optional bearer token (sent only as the `Authorization` header; never logged or shown in the status) |
+| `PZ_PING_COOLDOWN_SEC` | `600` | minimum seconds between two signals |
 
 Every request carries the install's stable session id (`data/session-id.txt`) in `PZ_LLM_SESSION_HEADER`, so the
 endpoint's prompt cache stays attached across restarts.
@@ -516,6 +521,22 @@ Off unless `PZ_BILIBILI_ROOM_ID` is set. No dependency beyond `fetch`, `WebSocke
   characters). When the plan is accepted the daemon logs `danmaku_replied` and keeps the reply; `broadcast.danmakuReply`
   `{user, question, reply, at}` (viewer's words, `null` after 30 s) feeds the overlay's reply card. The run stays one
   model call.
+
+### Maintainer doorbell (`src/maintainer-ping.ts`)
+
+A content-free "come and take a look" signal. `submit_plan` takes an optional `ping_maintainer: boolean`; when an
+accepted plan carries `true` the daemon presses the doorbell in the background (no extra model round trip, the run
+stays one call). The prompt limits it to danmaku that point at a framework / experience problem, or to repeated
+in-game-unsolvable system dead ends; an ordinary death or a missing supply is not a reason.
+
+* **Request**: with `PZ_PING_URL` set, one `POST` (JSON, `Authorization: Bearer <PZ_PING_TOKEN>` when a token is set,
+  5 s timeout, errors swallowed) with `{source: "pz-agent", tag: PZ_PING_TAG, messageId: "pz-ping-<ms>-<seq>",
+  occurredAt, conversation: {type: "live", targetId: <room id or "singleplayer">, displayName: "PZ Live"},
+  sender: {id: "pz-l2", name: "PZ L2"}, kind: "text", text: "ping"}`. Nothing the model wrote travels with it.
+* **Throttle**: a press within `PZ_PING_COOLDOWN_SEC` (default 600) of the last passed press is skipped.
+* **Log**: every press writes `maintainer_ping {sent, outcome: cooldown | no_url | ok | http_error | failed, status?}`;
+  the token and the url are never in it. `GET /control/status` → `maintainerPing {enabled, count, lastAt, cooldownSec}`
+  (`enabled` = a url is configured; `count` / `lastAt` = presses that passed the cooldown).
 
 ## Known limits
 

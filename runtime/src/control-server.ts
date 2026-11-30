@@ -12,6 +12,7 @@ import type { L1Engine } from "./l1-engine";
 import type { BrainSurface } from "./l2-brain";
 import { buildBroadcast, type DanmakuReplyView } from "./broadcast";
 import type { DanmakuStatus } from "./bilibili-danmaku";
+import type { MaintainerPingStatus } from "./maintainer-ping";
 import type { GenerationStatus } from "./generations";
 import { silentLog, type LogFn } from "./infra";
 import type { ObsController } from "./obs-controller";
@@ -47,6 +48,8 @@ export interface ControlDeps {
   livehime?: LivehimeLink;
   /** Bilibili live-room danmaku: the connection's state (`/control/status` → `danmaku`) and the reply card the overlay shows; absent = off. */
   danmaku?: { status: () => DanmakuStatus; reply: () => DanmakuReplyView | null };
+  /** Maintainer doorbell state for `/control/status` → `maintainerPing` (no url, tag or token); absent = off. */
+  maintainerPing?: () => MaintainerPingStatus;
   log?: LogFn;
   /** Called by POST /control/shutdown after the reply has been sent. */
   shutdown?: () => void;
@@ -164,6 +167,8 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
       livehime: livehime ? livehime.status() : livehimeOff,
       /** Live-room danmaku link (no cookie, no token in it). */
       danmaku: deps.danmaku ? deps.danmaku.status() : danmakuOff,
+      /** Maintainer doorbell: whether it is wired to an endpoint, how often it rang, when last. */
+      maintainerPing: deps.maintainerPing ? deps.maintainerPing() : { enabled: false, count: 0, lastAt: null, cooldownSec: 0 },
       /** Model spend of the last 24 h (`token-usage.jsonl`), and the generation/respawn state. */
       cost24h,
       generation,

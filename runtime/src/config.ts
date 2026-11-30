@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { loadBilibiliConfig, type BilibiliConfig } from "./bilibili-danmaku";
 import type { LlmConfig } from "./llm";
 import { loadLivehimeConfig, type LivehimeConfig } from "./livehime-ipc";
+import { loadPingConfig, type PingConfig } from "./maintainer-ping";
 import { loadObsConfig, type ObsConfig } from "./obs-controller";
 import type { TokenPrice } from "./token-cost";
 
@@ -59,6 +60,8 @@ export interface RuntimeConfig {
   livehime: LivehimeConfig;
   /** Bilibili live-room danmaku (`PZ_BILIBILI_*`); `bilibili.roomId` null = the module stays idle and opens nothing. */
   bilibili: BilibiliConfig;
+  /** "Come and take a look" doorbell to the maintainer (`PZ_PING_*`); `ping.url` null = the press is only logged. */
+  ping: PingConfig;
 }
 
 const numberOr = (value: string | undefined, fallback: number): number => {
@@ -115,5 +118,6 @@ export function loadConfig(envOverrides: Record<string, string | undefined> = {}
     visionCapture: trimmed("PZ_VISION_CAPTURE") !== "false",
     livehime: loadLivehimeConfig(read),
     bilibili: loadBilibiliConfig(read),
+    ping: loadPingConfig(read),
   };
 }

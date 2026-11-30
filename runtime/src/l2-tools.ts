@@ -26,6 +26,8 @@ export interface ToolDeps {
   chatAllowed?: () => boolean;
   /** `submit_plan` carried a `danmaku_reply`: the live screen shows it (the callback cleans, stores and logs it). Returns what was stored. */
   onDanmakuReply?: (raw: unknown) => unknown;
+  /** `submit_plan` carried `ping_maintainer: true`: press the content-free "come and take a look" doorbell (throttled and fire-and-forget inside). */
+  onPingMaintainer?: () => void;
 }
 
 /**
@@ -103,6 +105,12 @@ export const SUBMIT_PLAN_PARAMETERS = Type.Object({
     }),
   ),
   danmaku_reply: Type.Optional(DANMAKU_REPLY_SCHEMA),
+  ping_maintainer: Type.Optional(
+    Type.Boolean({
+      description:
+        "可选，按一下门铃叫维护者过来看日志，不用附带任何说明：仅当弹幕提到值得改进的框架/体验问题，或你连续遇到游戏内解不了的系统卡点时才设为 true；普通的游戏内阵亡、缺物资不要按。不需要就整个省略",
+    }),
+  ),
   nodes: Type.Array(
     Type.Object({
       id: Type.Optional(Type.String({ description: "这一步的 id，例如 n1；不写会自动按顺序补" })),
@@ -188,6 +196,8 @@ export function createGameTools(deps: ToolDeps): ToolDefinition[] {
         const result = await engine.submitPlan(params);
         // the danmaku answered in passing goes to the live screen only once the plan itself went through (a refused plan is re-sent whole)
         if (result.ok === true && params.danmaku_reply !== undefined) deps.onDanmakuReply?.(params.danmaku_reply);
+        // the doorbell too only rings for an accepted plan; it adds no model round trip (the run still ends right here)
+        if (result.ok === true && params.ping_maintainer === true) deps.onPingMaintainer?.();
         // An accepted plan is the whole answer of this run: the body is already walking it. Letting pi feed the tool
         // result back for a closing model call only buys one sentence of chatter, doubles the run's latency and cache
         // reads (measured live 2026-11-29: llmCalls=2 on every run). `terminate` ends the run after this batch; a
