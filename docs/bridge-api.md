@@ -940,7 +940,7 @@ and are only looked at with the object API when flagged: `open`, `door_open`, `d
 **hard wall**), `window_climb` (cost 9, only with `allowWindow`; a closed unlocked window is opened first), `hop_low` (cost 12, only
 with `allowHop`, otherwise infinite - the old "hop, step, hop back" loop cannot be planned), `wall`, `square_blocked`. A locked door
 opens from the inside (the engine's `canBeOpenFromInside`). A plan that fails answers `no_entrance` / `unreachable` with the blocked
-edges it met; a stuck step (2.5 s without 0.15 tiles) blacklists the edge for 30 s and replans once.
+edges it met; a stuck step (0.7.2: 0.7 s without 0.10 tiles, three in a row give up; 0.7.0-0.7.1: 2.5 s without 0.15 tiles) blacklists the edge for 30 s and replans.
 
 ### Stairs: 3D A*, cross-floor `go_room` / `approach` / `goto` (0.7.0, B42.22.2)
 
@@ -1037,6 +1037,32 @@ hand is not touched. Rules (`DoorCourtesy`, game-free, tested in `bridge/test.ps
   indoors it is still the fight at once. Gen 14 spent 28 of its last 47 s in that fight with a weapon that had taken nothing off the pack.
 * **`dir` is a lean, not a rule.** The named direction counts in the sector scoring only while it is open (three open look-ahead steps and no standing zombie
   within about 2.8 tiles dead ahead); while it is shut the best open sector wins whichever way it lies (`peel_dir_deflected`).
+
+## Bridge 0.7.2: no more five seconds against a wall corner (`pzagent.cerebellum`)
+
+Live 2026-12-01 15:54 and 15:56 (`nav_stuck_at ... leg 2176,6046->2177,6046 kind=open`): the character stood still for the whole 2.5 s window of a
+fresh `head` / `go_room` leg (and for a second window, 5 s in all) on a leg the planner called open. What was checked, read from the game's own
+source (`IsoGridSquare.CalculateCollide` / `testCollideAdjacent` / `testCollideSpecialObjects`, `IsoMovingObject.DoCollide`, `IsoPlayer.updateMovementFromInput`), not guessed:
+
+* **`Edges` did not miss a flag on that edge.** `Edges.edgeFlagged` tests every flag `IsoGridSquare.isWall` / `isWindow` / `isDoorTo` / `getHoppableTo` look at (`collideN/W`, `WallN/W`, `doorN/W`, `windowN/W`, `WindowN/W`, `HoppableN/W`,
+  `TallHoppableN/W`, `DoorWallN/W`); the target square of the report (`2177,6046,1`) carried the floor tile only, and from the same start (`2176.02,6046.49,1`, `/debug/teleport`) `head E` walks that leg cleanly (`/ctl/plan` trail 2176.0 -> 2177.4) while
+  `/topology` shows the bedroom's only openings on that wall: the open door `2175,6045 -> 2176,6045` and the east windows. The edge was open: the body did not move for another reason.
+* **The engine has movement locks the planner never sees**: `IsoPlayer.updateMovementFromInput` returns at once while `isBlockMovement()` and `IsoPlayer` ignores the input while `getIgnoreMovement()` is set, which a dozen player states do
+  (`PlayerHitReactionState`, `PlayerGetUpState`, `PlayerKnockedDown`, `PlayerOnGroundState`, `PlayerFallDownState`, `OpenWindowState`, `CloseWindowState`, `ForceOpenState`, `FitnessState`, `SmashWindowState`, `ClimbThroughWindowState`, `CollideWithWallState`...).
+  Both stuck legs of that run began within seconds of a timed action / fight (`dmn` `loot_more` / `wear`, a zombie stomped); 0.7.2 tells the two apart in the telemetry instead of blaming the edge.
+* The waypoint capture radius *grows* while a body waits (0.7 s -> up to 1.14 tiles), so by the time the 2.5 s window ended the waypoint index had run ahead of a body that never left its first square: the leg in `nav_stuck_at` was not the step the body was attempting.
+  The blacklist and the replan therefore did nothing for the real first step; and **a blacklisted diagonal leg was never honoured** (`searchRun` checked the blacklist for orthogonal steps only).
+
+What 0.7.2 does:
+
+* **`Edges.engineBlocks(a, b)`** = the two questions `IsoMovingObject.DoCollide` puts for a step: `a.CalculateCollide(b, false, false, false)` (the rule that fills `collideMatrix`) and `a.testCollideSpecialObjects(b)` (thumpable walls and solids). Asked only for an edge whose flags
+  say open (and for the diagonal corner of a diagonal step): a flagged edge still goes through the object API, so **doors that can be pushed open, climbable windows, low fences and flights are untouched**; the engine can only turn an unflagged "open" edge into `wall`. `GET /debug/edges?radius=10` (dev)
+  compares the planner with that verdict over every orthogonal step of the character's floor within the radius: `flagMissCount` (an edge with none of the tested flags that the engine blocks, with both squares' objects), `plannerOpenEngineBlockedCount` (anything but a pushable door is a bug),
+  `plannerBlockedEngineOpenCount`, `staleMatrixCount` (collideMatrix bit against the formula).
+* **Stuck detection (`StuckWatch`, game-free, unit-tested):** a 0.7 s window with less than 0.10 tiles of movement is one strike; the leg is blacklisted (**and** the steps from the square the body really stands on to the waypoint it was heading for and the one before it, diagonals included) and the plan is made again; the third strike in a row gives up with `stuck`
+  (`nav_stuck`), 2.1 s at worst instead of 5 s. A waypoint that stays the target for 2.5 s (was 6 s) is `nav_stall` and a strike too. The windows start over while the navigator holds the body itself (a door swinging open, a window climb), and while the engine refuses movement input
+  (`getIgnoreMovement()` / `isBlockMovement()` / asleep / sitting / climbing) for up to 1.5 s, so none of those waits is a stuck body.
+* **Telemetry:** `nav_stuck_at` and `nav_stall` end with `| engine: state=<player state> ignoreMove blockMove collided=<NSEW> actions=<queue size> square=<x,y,z> collidedObj=<class>` and `strike n`: the next occurrence names its own cause.
 
 ## Updating to a new game build
 

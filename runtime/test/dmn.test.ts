@@ -224,6 +224,34 @@ describe("dmn: what the body does when the plan ends well", () => {
     await until(() => adopted(bridge, "head").length >= 3, 8_000, "the pacing");
     expect((adopted(bridge, "head").at(-1)!.params as { run: boolean }).run).toBe(false);
   });
+  test("the indoor pace reads /sectors: in a small room where every way is under 2.5 squares it sends no head order at all (nothing walked at the corner)", async () => {
+    const { bridge, exec, logs } = rig();
+    bridge.player.isOutside = false;
+    bridge.cerebellum.sectorData = sectorsOf([1, 2, 2.4, 1, 0, 2, 1, 2.4]);
+    exec.load(quick("tidy_home"));
+    await until(() => inDmn(exec, "顺手整理"), 2_000, "the tidy to start");
+    await until(() => logs.filter((entry) => (entry.data as { action?: string } | undefined)?.action === "pace_skip").length >= 2, 4_000, "the skipped rounds");
+    expect(bridge.called("sectors").length).toBeGreaterThanOrEqual(2);
+    expect(adopted(bridge, "head")).toHaveLength(0);
+    expect(logs.some((entry) => (entry.data as { action?: string; reason?: string } | undefined)?.reason === "no_clear_sector")).toBe(true);
+  });
+  test("the indoor pace only turns to a sector with 2.5+ squares clear and no zombie close, and its step stays a square short of the wall", async () => {
+    const { bridge, exec } = rig();
+    bridge.player.isOutside = false;
+    // E has 3 clear (step <= 2), SW has 2.5 (step 1.5), W has 9 but a zombie 3 squares off, NW has 9 and the nearest zombie is 6 off
+    bridge.cerebellum.sectorData = sectorsOf([1, 1, 3, 1, 1, 2.5, 9, 9], { 6: { count: 1, nearest: 3 }, 7: { count: 1, nearest: 6 } });
+    exec.load(quick("tidy_home"));
+    await until(() => inDmn(exec, "顺手整理"), 2_000, "the tidy to start");
+    await until(() => adopted(bridge, "head").length >= 4, 8_000, "the pacing");
+    const clear: Record<string, number> = { N: 1, NE: 1, E: 3, SE: 1, S: 1, SW: 2.5, W: 9, NW: 9 };
+    for (const order of adopted(bridge, "head")) {
+      const anchor = order.anchor as { dir: string; dist: number };
+      expect(["E", "SW", "NW"]).toContain(anchor.dir); // never N / NE / SE / S (a wall), never W (a zombie 3 squares off)
+      expect(clear[anchor.dir]! >= 2.5).toBe(true);
+      expect(anchor.dist).toBeLessThanOrEqual(clear[anchor.dir]! - 1);
+      expect(anchor.dist).toBeGreaterThanOrEqual(1.2);
+    }
+  });
   test("sit_rest sits down; stand_still does nothing at all", async () => {
     const sit = rig();
     sit.bridge.player.endurance = 0.2; // only a truly winded character sits

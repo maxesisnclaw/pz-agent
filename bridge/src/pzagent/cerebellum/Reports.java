@@ -572,6 +572,107 @@ final class Reports {
         return out;
     }
 
+    /**
+     * GET /debug/edges?radius=10 (dev, 0.7.2): every orthogonal step between two standable squares of the character's floor within the
+     * radius, the planner's reading against the engine's own collision verdict ({@link Edges#engineBlocks}). {@code flagMiss} = the edge
+     * carries none of the flags {@link Edges#edgeFlagged} tests, yet the engine blocks it (what a flag-only planner would have called open,
+     * with the objects of both squares); {@code plannerOpenEngineBlocked} = the planner's final kind is passable on foot and the engine
+     * blocks (a closed door that can be pushed open is expected there, anything else is a bug); {@code plannerBlockedEngineOpen} = the
+     * planner refuses what the engine would let through (a wall kind, not a door / window / low fence).
+     */
+    static Map<String, Object> edges(IsoPlayer player, int radius) {
+        IsoCell cell = IsoWorld.instance.currentCell;
+        IsoGridSquare origin = player.getCurrentSquare();
+        if (origin == null) {
+            throw new ApiException(409, "player_unloaded", "the player's square is not loaded");
+        }
+        int z = origin.getZ();
+        int pairs = 0;
+        int flagMissCount = 0;
+        int openBlockedCount = 0;
+        int blockedOpenCount = 0;
+        int staleMatrixCount = 0;
+        List<Object> flagMiss = new ArrayList<>();
+        List<Object> openBlocked = new ArrayList<>();
+        List<Object> blockedOpen = new ArrayList<>();
+        Map<String, Object> kinds = new LinkedHashMap<>();
+        int[] dxs = {1, -1, 0, 0};
+        int[] dys = {0, 0, 1, -1};
+        for (int x = origin.getX() - radius; x <= origin.getX() + radius; x++) {
+            for (int y = origin.getY() - radius; y <= origin.getY() + radius; y++) {
+                IsoGridSquare a = cell.getGridSquare(x, y, z);
+                if (!Edges.standable(a)) {
+                    continue;
+                }
+                for (int d = 0; d < 4; d++) {
+                    IsoGridSquare b = cell.getGridSquare(x + dxs[d], y + dys[d], z);
+                    if (!Edges.standable(b)) {
+                        continue;
+                    }
+                    pairs++;
+                    int kind = Edges.classify(a, b, player);
+                    boolean planner = Edges.isPassableKind(kind);
+                    boolean engine = Edges.engineBlocks(a, b);
+                    boolean matrix = a.getCollideMatrix(dxs[d], dys[d], 0);
+                    String name = Edges.name(kind) + (engine ? "/engine_blocked" : "/engine_open");
+                    kinds.merge(name, 1, (p, q) -> ((Number) p).intValue() + ((Number) q).intValue());
+                    if (matrix != a.CalculateCollide(b, false, false, false)) {
+                        staleMatrixCount++;
+                    }
+                    IsoGridSquare owner = dys[d] < 0 || dxs[d] < 0 ? a : b;
+                    boolean north = dys[d] != 0;
+                    boolean flagged = Edges.edgeFlagged(owner, north);
+                    Map<String, Object> row = Json.obj("from", x + "," + y, "to", (x + dxs[d]) + "," + (y + dys[d]), "kind", Edges.name(kind),
+                            "engineBlocked", engine, "matrixBit", matrix, "flagged", flagged);
+                    if (!flagged && engine) {
+                        flagMissCount++;
+                        if (flagMiss.size() < 40) {
+                            row.put("objectsFrom", objectNames(a));
+                            row.put("objectsTo", objectNames(b));
+                            flagMiss.add(row);
+                        }
+                    }
+                    if (planner && engine && kind != Edges.DOOR_OPENABLE) {
+                        openBlockedCount++;
+                        if (openBlocked.size() < 40) {
+                            openBlocked.add(row);
+                        }
+                    }
+                    if (!planner && !engine && kind != Edges.DOOR_LOCKED && kind != Edges.DOOR_BLOCKED && kind != Edges.WINDOW_BLOCKED
+                            && kind != Edges.WINDOW_CLIMB && kind != Edges.HOP_LOW && kind != Edges.SQUARE_BLOCKED) {
+                        blockedOpenCount++;
+                        if (blockedOpen.size() < 40) {
+                            blockedOpen.add(row);
+                        }
+                    }
+                }
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("origin", Json.obj("x", origin.getX(), "y", origin.getY(), "z", z));
+        out.put("radius", radius);
+        out.put("pairs", pairs);
+        out.put("kinds", kinds);
+        out.put("flagMissCount", flagMissCount);
+        out.put("plannerOpenEngineBlockedCount", openBlockedCount);
+        out.put("plannerBlockedEngineOpenCount", blockedOpenCount);
+        out.put("staleMatrixCount", staleMatrixCount);
+        out.put("flagMiss", flagMiss);
+        out.put("plannerOpenEngineBlocked", openBlocked);
+        out.put("plannerBlockedEngineOpen", blockedOpen);
+        return out;
+    }
+
+    private static List<Object> objectNames(IsoGridSquare s) {
+        List<Object> names = new ArrayList<>();
+        List<IsoObject> objects = s.getObjects();
+        for (int i = 0; i < Math.min(8, objects.size()); i++) {
+            IsoObject o = objects.get(i);
+            names.add(o.getClass().getSimpleName() + ":" + o.getSpriteName());
+        }
+        return names;
+    }
+
     /** GET /debug/stairs?radius=12: every flight within the radius (all floors -2..7), tile by tile, with what the engine says about each square. */
     static Map<String, Object> stairs(IsoPlayer player, int radius) {
         IsoCell cell = IsoWorld.instance.currentCell;

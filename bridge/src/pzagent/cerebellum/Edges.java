@@ -102,9 +102,23 @@ final class Edges {
             north = false;
         }
         if (!edgeFlagged(owner, north)) {
-            return OPEN;
+            // no flag on the edge: open ground unless the engine's own collision test says otherwise (0.7.2)
+            return engineBlocks(a, b) ? WALL : OPEN;
         }
         return classifyFlagged(a, b, actor);
+    }
+
+    /**
+     * Bridge 0.7.2: what the engine itself answers for the step a -> b, the very two questions {@code IsoMovingObject.DoCollide} puts
+     * ({@code IsoGridSquare.testCollideAdjacent}): the square's collision rule {@code CalculateCollide(b, false, false, false)} (what
+     * fills {@code collideMatrix}: wall / solid / solidtrans / hoppable / stairs / sloped-surface rules, diagonals included) and the
+     * special objects (thumpable walls and solids, doors) found by {@code testCollideSpecialObjects}. Asked only where the flag
+     * tests above found the edge open, so a door, a window, a low fence or a flight is still read by the object API and a closed
+     * door that can be pushed open stays passable: this never turns a flagged edge into anything. The planner must not call an
+     * edge open that the body cannot walk (the leg it blacklists afterwards is the symptom, not the cause).
+     */
+    static boolean engineBlocks(IsoGridSquare a, IsoGridSquare b) {
+        return a.CalculateCollide(b, false, false, false) || a.testCollideSpecialObjects(b) != null;
     }
 
     /** Door / window / low-fence flags on one edge: the only edges worth the (slow) object API. A flag-only wall is just a wall. */
@@ -161,7 +175,7 @@ final class Edges {
             object = hop;
             return HOP_LOW;
         }
-        if (a.isWallTo(b) || a.isBlockedTo(b)) {
+        if (a.isWallTo(b) || a.isBlockedTo(b) || engineBlocks(a, b)) {
             return WALL;
         }
         return OPEN;

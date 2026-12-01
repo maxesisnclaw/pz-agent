@@ -34,6 +34,9 @@ public final class PureLogicTest {
         doorCourtesyInnerAndOuter();
         doorCourtesyNeverTwice();
         doorCourtesyZombieAtTheFrame();
+        stuckWatchWall();
+        stuckWatchHolds();
+        stuckWatchStallAndBusy();
         System.out.println(checks + " checks, " + failures + " failures");
         if (failures > 0) {
             System.exit(1);
@@ -413,4 +416,58 @@ public final class PureLogicTest {
         check(!Tactics.peelApproaching(7.9f, 8.0f), "0.1 tiles closer is noise");
         check(!Tactics.peelApproaching(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY), "nobody there: nothing approaches");
     }
-}
+
+    private static final long MS = 1_000_000L;
+
+    /** Live 2026-12-01 15:54 / 15:56: a body that did not move for 5 s on a leg the planner called open. 0.7.2: 0.7 s windows, third strike gives up, 2.1 s. */
+    private static void stuckWatchWall() {
+        check(StuckWatch.worstCaseNs() == 2_100 * MS, "the worst case of a body that never moves is three 0.7 s windows: 2.1 s");
+        StuckWatch w = new StuckWatch();
+        long idxSince = 0L;
+        w.restart(0L, 10f, 20f);
+        check(w.check(699 * MS, idxSince, 10f, 20f, false) == StuckWatch.Verdict.OK, "0.699 s: the window has not ended");
+        check(w.check(700 * MS, idxSince, 10.05f, 20f, false) == StuckWatch.Verdict.STUCK, "0.7 s, 0.05 tiles: a strike (limit 0.10)");
+        idxSince = 700 * MS;
+        check(w.check(1_399 * MS, idxSince, 10.05f, 20f, false) == StuckWatch.Verdict.OK, "the next window runs from the check");
+        check(w.check(1_400 * MS, idxSince, 10.05f, 20f, false) == StuckWatch.Verdict.STUCK, "1.4 s: second strike, replan again");
+        check(w.strikes() == 2, "two strikes");
+        check(w.check(2_100 * MS, idxSince, 10.05f, 20f, false) == StuckWatch.Verdict.GIVE_UP_STUCK, "2.1 s: the third strike gives up (0.7.1: 5 s)");
+        StuckWatch ok = new StuckWatch();
+        ok.restart(0L, 0f, 0f);
+        check(ok.check(700 * MS, 0L, 0.10f, 0f, false) == StuckWatch.Verdict.OK, "0.10 tiles in a window is walking");
+        check(ok.check(1_400 * MS, 700 * MS, 0.12f, 0f, false) == StuckWatch.Verdict.STUCK, "0.02 tiles in the next window: one strike");
+        check(ok.check(2_100 * MS, 1_400 * MS, 0.30f, 0f, false) == StuckWatch.Verdict.OK, "...and walking again clears the strikes");
+        check(ok.strikes() == 0, "no strikes left");
+    }
+
+    /** A door swinging open or a window climb is the navigator holding the body: the wait is never a stuck body once the walk resumes. */
+    private static void stuckWatchHolds() {
+        StuckWatch w = new StuckWatch();
+        w.restart(0L, 5f, 5f);
+        // 3 s of holding at a door (restart every frame), then the walk resumes from the same spot
+        for (long t = 0; t < 3_000; t += 16) {
+            w.restart(t * MS, 5f, 5f);
+        }
+        w.restart(3_000 * MS, 5f, 5f);
+        check(w.check(3_000 * MS, 3_000 * MS, 5f, 5f, false) == StuckWatch.Verdict.OK, "the first look right after a 3 s door wait is no strike");
+        check(w.check(3_699 * MS, 3_000 * MS, 5f, 5f, false) == StuckWatch.Verdict.OK, "...and the window is a full 0.7 s");
+        check(w.check(3_700 * MS, 3_000 * MS, 5f, 5f, false) == StuckWatch.Verdict.STUCK, "only a body that then stays put is stuck");
+    }
+
+    /** The waypoint clock (orbiting body) and the engine's own refusal of movement (hit reaction, getting up, a window worked). */
+    private static void stuckWatchStallAndBusy() {
+        StuckWatch w = new StuckWatch();
+        w.restart(0L, 0f, 0f);
+        check(w.check(2_499 * MS, 0L, 5f, 5f, false) == StuckWatch.Verdict.OK, "a waypoint 2.499 s the target while the body moves: not yet a stall");
+        w.restart(2_400 * MS, 5f, 5f);
+        check(w.check(2_501 * MS, 0L, 5.3f, 5f, false) == StuckWatch.Verdict.STALL, "2.5 s on one waypoint (0.7.1: 6 s): a stall, a strike");
+        StuckWatch busy = new StuckWatch();
+        busy.restart(0L, 0f, 0f);
+        check(busy.check(100 * MS, 0L, 0f, 0f, true) == StuckWatch.Verdict.HOLD, "the engine refuses input: wait, no strike");
+        check(busy.check(1_599 * MS, 1_500 * MS, 0f, 0f, true) == StuckWatch.Verdict.HOLD, "...for up to 1.5 s");
+        check(busy.check(1_700 * MS, 1_650 * MS, 0f, 0f, true) != StuckWatch.Verdict.HOLD, "a body the engine refuses for longer is stuck like any other");
+        StuckWatch free = new StuckWatch();
+        free.restart(0L, 0f, 0f);
+        free.check(100 * MS, 0L, 0f, 0f, true);
+        check(free.check(900 * MS, 0L, 0f, 0f, false) == StuckWatch.Verdict.STUCK, "once the engine takes input again the normal window rules apply");
+    }}

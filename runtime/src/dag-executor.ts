@@ -140,6 +140,10 @@ const DMN_LOOT_WEIGHT_STOP = 0.7;
 const DMN_STORE_FROM_RATIO = 0.55;
 /** DMN watch walk: how far from where the idle spell began it goes before it turns back. */
 const DMN_PACE_LEASH = 4;
+/** DMN watch walk (bridge 0.7.2): the `/sectors` range asked for, the least clear distance of a direction worth a step, the nearest zombie (squares) that rules a direction out. */
+const DMN_PACE_SECTOR_RANGE = 8;
+const DMN_PACE_MIN_CLEAR = 2.5;
+const DMN_PACE_ZOMBIE_NEAR = 4;
 const DMN_DOOR_RADIUS = 6;
 const DMN_CONTAINER_RADIUS = 5;
 const DMN_SIT_CHUNK_MS = 1_000;
@@ -979,8 +983,29 @@ export class DagExecutor {
 
 
   /**
+   * The heading of one watch-walk round, read off `/sectors` instead of turned blindly (bridge 0.7.2): from the compass order that turns
+   * 135° every round, the first direction that is clear for at least `DMN_PACE_MIN_CLEAR` squares and has no zombie within
+   * `DMN_PACE_ZOMBIE_NEAR` of the character. The step is the wanted one, never more than `clearDist − 1` (the goal stays a square
+   * away from the wall or the window) and never under 1.2. Null = no such direction (a small bedroom: every way is a corner), or the
+   * report did not come: the round is skipped instead of walking at a wall.
+   */
+  private async dmnPaceHeading(wanted: number): Promise<{ dir: (typeof DIRECTIONS)[number]; dist: number } | null> {
+    const reply = await this.bridge.sectors(DMN_PACE_SECTOR_RANGE).catch(() => null);
+    if (!reply) return null;
+    for (let k = 0; k < COMPASS_STEPS.length; k++) {
+      const dir = COMPASS_STEPS[(this.dmnPaceRound * 3 + k) % COMPASS_STEPS.length]!;
+      const sector = reply.sectors.find((entry) => entry.dir === dir);
+      if (!sector || sector.clearDist < DMN_PACE_MIN_CLEAR) continue;
+      if (sector.zombies > 0 && (sector.nearestZombie ?? Infinity) <= DMN_PACE_ZOMBIE_NEAR) continue;
+      return { dir, dist: Math.min(wanted, Math.max(1.2, sector.clearDist - 1.0)) };
+    }
+    return null;
+  }
+
+  /**
    * A small, slow watch walk for the idle seconds when nothing else is to be done: a few tiles out on a compass heading that turns
-   * 135° every round (so the character faces a different way each time, like looking around), a short look, then back towards
+   * 135° every round (so the character faces a different way each time, like looking around) among the directions the sector report
+   * calls clear (see `dmnPaceHeading`: no head-first walks into the corner of a small room), a short look, then back towards
    * where the idle time began — never a run, never far from that spot. A walk that fails (a wall in the way) is not
    * retried here: the next round simply picks the next heading.
    */
@@ -994,10 +1019,20 @@ export class DagExecutor {
     this.dmnPaceRound += 1;
     const fromAnchor = Math.hypot(state.x - anchor.x, state.y - anchor.y);
     const back = fromAnchor >= DMN_PACE_LEASH;
+    if (!back) {
+      const heading = await this.dmnPaceHeading(options.steps[this.dmnPaceRound % 2]!);
+      if (!heading) {
+        // every way from here is a wall within 2.5 squares: nothing to pace, the pilot asks again after its beat
+        this.log("plan_dmn_action", { action: "pace_skip", round: this.dmnPaceRound, reason: "no_clear_sector" });
+        return false;
+      }
+      this.log("plan_dmn_action", { action: "pace", round: this.dmnPaceRound, back, dir: heading.dir, dist: heading.dist });
+      const walked = await this.navigate("head", { dir: heading.dir, dist: heading.dist }, { run: false, timeoutMs: 10_000 }, signal, { arrived: "绕着看了看", what: "四下看看" });
+      if (walked.ok) await this.clock.sleep(options.lookMs, signal).catch(() => undefined);
+      return walked.ok;
+    }
     this.log("plan_dmn_action", { action: "pace", round: this.dmnPaceRound, back });
-    const walked = back
-      ? await this.navigate("goto", { x: Math.floor(anchor.x), y: Math.floor(anchor.y) }, { run: false, arrivalRadius: 0.8, timeoutMs: 10_000 }, signal, { arrived: "走回了原地", what: "回到原地" })
-      : await this.navigate("head", { dir: COMPASS_STEPS[(this.dmnPaceRound * 3) % COMPASS_STEPS.length]!, dist: options.steps[this.dmnPaceRound % 2] }, { run: false, timeoutMs: 10_000 }, signal, { arrived: "绕着看了看", what: "四下看看" });
+    const walked = await this.navigate("goto", { x: Math.floor(anchor.x), y: Math.floor(anchor.y) }, { run: false, arrivalRadius: 0.8, timeoutMs: 10_000 }, signal, { arrived: "走回了原地", what: "回到原地" });
     if (walked.ok) await this.clock.sleep(options.lookMs, signal).catch(() => undefined);
     return walked.ok;
   }

@@ -138,10 +138,8 @@ final class Navigator {
     private long idxSinceNs;
     private int toggles;
     private long climbUntilNs;
-    private long stuckCheckNs;
-    private float stuckX;
-    private float stuckY;
-    private int stuckStrikes;
+    /** 0.7.2: the stuck / stall rules (see StuckWatch). */
+    private final StuckWatch watch = new StuckWatch();
     float distanceRemaining;
     private boolean phase2;
     private float headShortfall;
@@ -238,7 +236,7 @@ final class Navigator {
         startedNs = nowNs;
         replans = 0;
         toggles = 0;
-        stuckStrikes = 0;
+        watch.resetStrikes();
         blackCount = 0;
         phase2 = false;
         headShortfall = 0;
@@ -364,7 +362,7 @@ final class Navigator {
         startedNs = nowNs;
         replans = 0;
         toggles = 0;
-        stuckStrikes = 0;
+        watch.resetStrikes();
         blackCount = 0;
         phase2 = false;
         headShortfall = 0;
@@ -401,7 +399,7 @@ final class Navigator {
         startedNs = nowNs;
         replans = 0;
         toggles = 0;
-        stuckStrikes = 0;
+        watch.resetStrikes();
         blackCount = 0;
         phase2 = false;
         headShortfall = 0;
@@ -993,6 +991,10 @@ final class Navigator {
                     if (cost >= INF) {
                         continue;
                     }
+                    // 0.7.2: a diagonal leg that was blacklisted (it is what a stuck body most often reports) is honoured
+                    if (blacklisted(cx, cy, cz, nx, ny, cz, sNowNs)) {
+                        continue;
+                    }
                 }
                 if (avoidN > 0 && goalKind == GOAL_OUTSIDE) {
                     cost += avoidCost(nx, ny);
@@ -1101,9 +1103,7 @@ final class Navigator {
         status = MOVING;
         idx = pathLen > 1 ? 1 : 0;
         idxSinceNs = nowNs;
-        stuckCheckNs = nowNs;
-        stuckX = player.getX();
-        stuckY = player.getY();
+        watch.restart(nowNs, player.getX(), player.getY());
     }
     private float diagonalCost(IsoCell cell, IsoGridSquare a, IsoGridSquare b, int x, int y, int dx, int dy, IsoPlayer player) {
         if (!Edges.standable(b)) {
@@ -1116,6 +1116,10 @@ final class Navigator {
         }
         if (Edges.classify(a, s1, player) != Edges.OPEN || Edges.classify(s1, b, player) != Edges.OPEN
                 || Edges.classify(a, s2, player) != Edges.OPEN || Edges.classify(s2, b, player) != Edges.OPEN) {
+            return INF;
+        }
+        // the engine's verdict for the corner itself (a diagonal step across a wall's end, a thumpable or a solid beside it)
+        if (Edges.engineBlocks(a, b)) {
             return INF;
         }
         return 1.4142f;
@@ -1152,6 +1156,8 @@ final class Navigator {
             trailNs = nowNs;
         }
         if (nowNs < climbUntilNs) {
+            // the climb animation moves the body on its own terms: neither a stall nor a stuck window runs through it (0.7.2)
+            holdStuckWindow(player, nowNs);
             hand.move = false;
             return;
         }
@@ -1226,8 +1232,9 @@ final class Navigator {
                         lastToggleNs = nowNs;
                         telemetry.event(frame, "door_toggle", "at " + pathX[idx - 1] + "," + pathY[idx - 1] + "->" + pathX[idx] + "," + pathY[idx]);
                     }
-                    // hold just in front of the door while it swings open
+                    // hold just in front of the door while it swings open (not a stuck body: the windows restart afterwards)
                     if (dm < 0.9f) {
+                        holdStuckWindow(player, nowNs);
                         hand.move = false;
                         return;
                     }
@@ -1236,6 +1243,7 @@ final class Navigator {
                 }
             } else if ((kind == Edges.WINDOW_CLIMB || kind == Edges.HOP_LOW) && obj != null && dm <= 0.85f) {
                 startClimb(player, kind, obj, pathX[idx - 1], pathY[idx - 1], pathX[idx], pathY[idx], nowNs, telemetry, frame);
+                holdStuckWindow(player, nowNs);
                 hand.move = false;
                 return;
             }
@@ -1408,41 +1416,94 @@ final class Navigator {
         telemetry.event(frame, "climb", Edges.name(kind) + " " + ax + "," + ay + "->" + bx + "," + by);
     }
 
-    private void stuckCheck(IsoPlayer player, long nowNs, long frame, Telemetry telemetry) {
-        if (nowNs - idxSinceNs > 6_000_000_000L && idx > 0 && idx < pathLen) {
-            // moving, but not getting any closer to the waypoint (orbiting): treat it as stuck
-            idxSinceNs = nowNs;
-            stuckStrikes++;
-            blacklistLeg(idx, nowNs);
-            telemetry.event(frame, "nav_stall", "waypoint " + pathX[idx] + "," + pathY[idx] + " not reached for 6 s");
-            if (stuckStrikes >= 3) {
-                finish(FAILED, "stalled");
-                return;
+    /**
+     * The stuck / stall windows start over from here: used while the navigator itself holds the body (a door swinging open, a window
+     * climb) so that the wait is never read as a body that cannot walk once the walk resumes.
+     */
+    private void holdStuckWindow(IsoPlayer player, long nowNs) {
+        watch.restart(nowNs, player.getX(), player.getY());
+        idxSinceNs = nowNs;
+    }
+
+    /** True while the engine itself refuses movement input (IsoPlayer.updateMovementFromInput returns at once): not a wall, not an edge. */
+    private static boolean engineRefusesMovement(IsoPlayer player) {
+        return player.getIgnoreMovement() || player.isBlockMovement() || player.isAsleep() || player.isSitOnGround()
+                || player.isSittingOnFurniture() || player.isClimbing();
+    }
+
+    /** What the engine says about the body at the moment a stuck window ends (collision flags, movement lock, state), for the telemetry text. */
+    private static String engineNote(IsoPlayer player) {
+        IsoGridSquare cur = player.getCurrentSquare();
+        StringBuilder text = new StringBuilder(" | engine: state=").append(player.getCurrentStateName())
+                .append(" ignoreMove=").append(player.getIgnoreMovement()).append(" blockMove=").append(player.isBlockMovement())
+                .append(" collided=").append(player.isCollidedN() ? "N" : "").append(player.isCollidedS() ? "S" : "")
+                .append(player.isCollidedE() ? "E" : "").append(player.isCollidedW() ? "W" : "")
+                .append(" actions=").append(player.getCharacterActions().size()).append(" square=")
+                .append(cur == null ? "null" : cur.getX() + "," + cur.getY() + "," + cur.getZ());
+        if (player.getCollidedObject() != null) {
+            text.append(" collidedObj=").append(player.getCollidedObject().getClass().getSimpleName());
+        }
+        return text.toString();
+    }
+
+    /**
+     * Blacklists what a stuck body was really attempting: the reported leg path[idx-1] -> path[idx], and the steps from the square the
+     * body actually stands on to those two waypoints (the capture radius grows while the body waits, so the waypoint index can run
+     * ahead of a body that never left its first square; blacklisting only the reported leg would let the replan pick the same first
+     * step again).
+     */
+    private void blacklistStuck(IsoPlayer player, long nowNs) {
+        if (idx <= 0 || idx >= pathLen) {
+            return;
+        }
+        blacklistLeg(idx, nowNs);
+        int bx = (int) Math.floor(player.getX());
+        int by = (int) Math.floor(player.getY());
+        for (int k = idx - 1; k <= idx; k++) {
+            int ddx = Math.abs(pathX[k] - bx);
+            int ddy = Math.abs(pathY[k] - by);
+            if (pathKind[k] == Edges.STAIRS || pathZ[k] != pathZ[idx] || ddx > 1 || ddy > 1 || ddx + ddy == 0) {
+                continue;
             }
-            replanOrFail(player, nowNs, frame, telemetry, "stall");
-            return;
+            blacklist(bx, by, pathZ[k], pathX[k], pathY[k], pathZ[k], nowNs);
         }
-        if (nowNs - stuckCheckNs < 2_500_000_000L) {
-            return;
+    }
+
+    private void stuckCheck(IsoPlayer player, long nowNs, long frame, Telemetry telemetry) {
+        boolean onLeg = idx > 0 && idx < pathLen;
+        StuckWatch.Verdict verdict = watch.check(nowNs, onLeg ? idxSinceNs : nowNs, player.getX(), player.getY(), engineRefusesMovement(player));
+        switch (verdict) {
+            case OK:
+                return;
+            case HOLD:
+                // the engine is not taking the input (hit reaction, getting up, a window worked): wait it out for a moment
+                idxSinceNs = nowNs;
+                return;
+            case STALL:
+            case GIVE_UP_STALL:
+                // moving, but not getting any closer to the waypoint (orbiting): treat it as stuck
+                idxSinceNs = nowNs;
+                blacklistStuck(player, nowNs);
+                telemetry.event(frame, "nav_stall", "waypoint " + pathX[idx] + "," + pathY[idx] + " not reached for 2.5 s" + engineNote(player));
+                if (verdict == StuckWatch.Verdict.GIVE_UP_STALL) {
+                    finish(FAILED, "stalled");
+                    return;
+                }
+                replanOrFail(player, nowNs, frame, telemetry, "stall");
+                return;
+            default:
+                break;
         }
-        float moved = (float) Math.hypot(player.getX() - stuckX, player.getY() - stuckY);
-        stuckCheckNs = nowNs;
-        stuckX = player.getX();
-        stuckY = player.getY();
-        if (moved >= 0.15f) {
-            stuckStrikes = 0;
-            return;
-        }
-        stuckStrikes++;
-        if (idx > 0 && idx < pathLen) {
-            blacklistLeg(idx, nowNs);
+        if (onLeg) {
+            blacklistStuck(player, nowNs);
             telemetry.event(frame, "nav_stuck_at", "player " + Math.round(player.getX() * 100) / 100.0 + "," + Math.round(player.getY() * 100) / 100.0
                     + " leg " + pathX[idx - 1] + "," + pathY[idx - 1] + "->" + pathX[idx] + "," + pathY[idx] + " kind=" + Edges.name(pathKind[idx])
-                    + " target square: " + describeSquare(IsoWorld.instance.currentCell.getGridSquare(pathX[idx], pathY[idx], pathZ[idx])));
+                    + " strike " + watch.strikes() + " target square: " + describeSquare(IsoWorld.instance.currentCell.getGridSquare(pathX[idx], pathY[idx], pathZ[idx]))
+                    + engineNote(player));
         }
-        if (stuckStrikes >= 2) {
+        if (verdict == StuckWatch.Verdict.GIVE_UP_STUCK) {
             finish(FAILED, "stuck");
-            telemetry.event(frame, "nav_stuck", "no progress for 5 s");
+            telemetry.event(frame, "nav_stuck", "no progress for 2.1 s");
             return;
         }
         replanOrFail(player, nowNs, frame, telemetry, "stuck");

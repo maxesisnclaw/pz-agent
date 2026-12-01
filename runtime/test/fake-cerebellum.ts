@@ -398,7 +398,7 @@ export class FakeCerebellum {
     const standing = pocket.filter((zombie) => zombie.knockedDown !== true);
     return structuredClone({
       ok: true as const,
-      version: "0.7.1",
+      version: "0.7.2",
       installed: true,
       armed: this.intent !== null,
       faulted: this.faulted,
