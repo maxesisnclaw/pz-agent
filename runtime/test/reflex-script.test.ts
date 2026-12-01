@@ -531,6 +531,36 @@ describe("the engine driving the real executor", () => {
     expect(wakes.filter((wake) => wake.source === "live")).toHaveLength(0);
   });
 
+  test("the plan's own interactive dressing (tear a garment into rags through the game menu) is not cut by the script's bandage answer", async () => {
+    const { bridge, exec, wakes, logs } = rig();
+    const RIP = "ISInventoryPaneContextMenu.onRipClothing";
+    bridge.inventoryItems = [dressing()];
+    bridge.player.injuries = bleeding;
+    bridge.interactMenus.set("item:91", [{ path: [1], label: "撕成碎布条", fn: RIP, class: "direct", available: true, reason: null, children: [] }]);
+    bridge.interactQueues.set(RIP, { type: "ISRipClothing", ms: 400 });
+    bridge.interactEffects.set(RIP, () => { bridge.player.injuries = []; });
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "interact", target: { itemId: 91 }, path: [1], fn: RIP, label: "撕成碎布条" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    await until(() => logs.some((entry) => entry.event === "plan_node_done" && entry.data?.id === "n2"), 3_000, "the second step");
+    expect(wakes.filter((wake) => wake.source === "live")).toHaveLength(0);
+    expect(logs.find((entry) => entry.event === "plan_node_done" && entry.data?.id === "n1")?.data).toMatchObject({ event: "ok", source: "result" });
+    expect(bridge.player.injuries.every((injury) => !injury.bleeding)).toBe(true);
+  });
+
+  test("isDressingStep: the bandage / rip menu entries and the rip recipe count, looting or eating does not", async () => {
+    const { isDressingStep } = await import("../src/dag-executor");
+    const interact = (fn: string, label?: string) => ({ type: "interact", target: { kind: "item", itemId: 1 }, path: [1], fn, ...(label !== undefined ? { label } : {}) }) as never;
+    expect(isDressingStep(interact("ISInventoryPaneContextMenu.onRipClothing", "撕成碎布条"))).toBe(true);
+    expect(isDressingStep(interact("ISHealthPanel.onApplyBandage"))).toBe(true);
+    expect(isDressingStep(interact("X.unknown", "包扎左手"))).toBe(true);
+    expect(isDressingStep(interact("X.unknown", "Rip clothing"))).toBe(true);
+    expect(isDressingStep({ type: "craft", recipe: "RipClothing" } as never)).toBe(true);
+    expect(isDressingStep(interact("ISInventoryPaneContextMenu.onEatItems", "吃"))).toBe(false);
+    expect(isDressingStep(interact("ISInventoryPaneContextMenu.onGrabItems", "拿取绷带"))).toBe(false);
+    expect(isDressingStep(interact("ISWorldObjectContextMenu.onTakeWater", "灌满水瓶"))).toBe(false);
+    expect(isDressingStep({ type: "craft", recipe: "MakeSplint" } as never)).toBe(false);
+    expect(isDressingStep({ type: "loot_nearby" })).toBe(false);
+  });
+
   test("the idle spell outdoors: one long smooth leg along the most open heading, and the next leg keeps the heading (no short steps, no zig-zag)", async () => {
     const { bridge, exec } = rig();
     bridge.player.isOutside = true;

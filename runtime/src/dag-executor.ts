@@ -113,6 +113,20 @@ interface ActionOutcome {
   event?: DagEvent;
 }
 
+/**
+ * The plan's own interactive dressing: the game menu entry that applies a bandage or tears a garment into rags (`interact` with
+ * `onRipClothing` / a bandage function, or the `RipClothing` craft recipe) answers bleeding like a `bandage` step does. Matched on the
+ * game function; the label is the model's own words, so it counts only when it STARTS with the verb (taking a bandage out of a
+ * cupboard or looting a shirt is not a dressing).
+ */
+const DRESSING_FN = /RipClothing|RipSheets|ApplyBandage|Bandage/i;
+const DRESSING_LABEL = /^\s*(包扎|撕|拆布|Apply Bandage|Bandage\b|Rip\b)/i;
+export function isDressingStep(step: DagAction): boolean {
+  if (step.type === "interact") return DRESSING_FN.test(step.fn) || (step.label !== undefined && DRESSING_LABEL.test(step.label));
+  if (step.type === "craft") return /^Rip(Clothing|Sheets)/i.test(step.recipe) || (step.label !== undefined && DRESSING_LABEL.test(step.label));
+  return false;
+}
+
 const CARRIED = "inventory";
 /** A dressing or a garment this close is taken when the character bleeds with nothing to dress with (the loot panel's own reach is about two tiles). */
 const NEARBY_SUPPLY_RADIUS = 2;
@@ -911,7 +925,8 @@ export class DagExecutor {
   private reflexAddressedBy(step: DagAction, action: ReflexAction): boolean {
     // a fight step puts the best carried weapon in the hands itself before it starts
     if (action.type === "equip_spare") return step.type === "combat";
-    if (action.type === "bandage") return step.type === "bandage";
+    // the plan's own interactive dressing (the menu entry that applies a bandage / tears a garment into rags) is a dressing too
+    if (action.type === "bandage") return step.type === "bandage" || isDressingStep(step);
     if (action.type === "combat") return step.type === "combat" && step.stance === action.stance && (step.stance !== "peel_retreat" || action.dir === undefined);
     return false;
   }
