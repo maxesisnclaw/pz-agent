@@ -2,6 +2,8 @@ package pzagent.cerebellum;
 
 import zombie.ai.states.ClimbOverFenceState;
 import zombie.ai.states.ClimbThroughWindowState;
+import zombie.ai.states.StaggerBackState;
+import zombie.ai.states.ZombieHitReactionState;
 import zombie.characters.IsoPlayer;
 import zombie.characters.IsoZombie;
 import zombie.iso.IsoGridSquare;
@@ -27,6 +29,7 @@ final class Threats {
     private static final byte LOS_OPEN = (byte) Tactics.LOS_OPEN;
     private static final byte LOS_DOOR = (byte) Tactics.LOS_DOOR;
     private static final byte LOS_WALL = (byte) Tactics.LOS_WALL;
+    private static final byte LOS_WINDOW = (byte) Tactics.LOS_WINDOW;
 
     int n;
     final IsoZombie[] zombie = new IsoZombie[MAX];
@@ -44,6 +47,13 @@ final class Threats {
     final boolean[] steppedOn = new boolean[MAX];
     /** Standing, and either within {@link Tactics#LIVE_NEAR} or closing in: the zombies a fight is actually about. */
     final boolean[] live = new boolean[MAX];
+    /** Standing and in a hit reaction / stagger (stunned where it stands: a blow now only re-stuns it for next to no damage). */
+    final boolean[] reeling = new boolean[MAX];
+    /** The line to this zombie runs through a window (seen, in the pocket, but it cannot walk through unless it climbs). */
+    final boolean[] window = new boolean[MAX];
+    private boolean lastWindow;
+    /** Engine health of the zombie (the progress meter of a fight: a fight that takes none off anybody is going nowhere). */
+    final float[] health = new float[MAX];
 
     /** Standing zombies the character can be reached by (walled-off ones are not counted). */
     int standingCount;
@@ -54,10 +64,18 @@ final class Threats {
     /** Zombies inside the scan range with no open line to the character (solid wall / shut door), left out of the arrays. */
     int walledCount;
     int liveCount;
+    /** Live zombies that are reeling (see {@link #reeling}). */
+    int liveReelingCount;
     float nearestLive = Float.POSITIVE_INFINITY;
     int nearestLiveIdx = -1;
     /** Fallen zombies within {@link Tactics#WORK_RANGE}. */
     int proneNear;
+    /** Nearest reachable zombie of any kind (standing, crawling or fallen: a fallen one gets up), or +inf. */
+    float nearestAny = Float.POSITIVE_INFINITY;
+    /** Sum of the engine health of the reachable zombies within {@link Tactics#WORK_RANGE}. */
+    float healthSum;
+    /** Closing speed (tiles/s) of the fastest-closing standing zombie within 12 tiles (0 when none closes). */
+    float maxClosing;
 
     private final int[] trkId = new int[TRACKERS];
     private final float[] trkX = new float[TRACKERS];
@@ -80,9 +98,13 @@ final class Threats {
         nearestProneIdx = -1;
         walledCount = 0;
         liveCount = 0;
+        liveReelingCount = 0;
         nearestLive = Float.POSITIVE_INFINITY;
         nearestLiveIdx = -1;
         proneNear = 0;
+        nearestAny = Float.POSITIVE_INFINITY;
+        healthSum = 0f;
+        maxClosing = 0f;
         if (IsoWorld.instance == null || IsoWorld.instance.currentCell == null) {
             return;
         }
@@ -121,6 +143,7 @@ final class Threats {
                 walledCount++;
                 continue;
             }
+            window[m] = lastWindow;
             zombie[m] = z;
             dist[m] = d;
             id[m] = zid;
@@ -133,6 +156,15 @@ final class Threats {
             boolean down = z.isOnFloor() || z.isKnockedDown();
             prone[m] = down && !crawling[m];
             live[m] = false;
+            reeling[m] = false;
+            float hp = z.getHealth();
+            health[m] = hp;
+            if (d < nearestAny) {
+                nearestAny = d;
+            }
+            if (d <= Tactics.WORK_RANGE) {
+                healthSum += hp;
+            }
             if (prone[m]) {
                 proneCount++;
                 steppedOn[m] = z.isBeingSteppedOn();
@@ -150,9 +182,17 @@ final class Threats {
                     nearestStandingIdx = m;
                 }
                 float closing = d > 1e-3f ? -(tvx * (zx - px) + tvy * (zy - py)) / d : 0f;
+                reeling[m] = !crawling[m] && (z.isStaggerBack() || z.isCurrentState(ZombieHitReactionState.instance())
+                        || z.isCurrentState(StaggerBackState.instance()));
+                if (d <= 12f && closing > maxClosing) {
+                    maxClosing = closing;
+                }
                 if (Tactics.live(true, d, climbing[m], closing)) {
                     live[m] = true;
                     liveCount++;
+                    if (reeling[m]) {
+                        liveReelingCount++;
+                    }
                     if (d < nearestLive) {
                         nearestLive = d;
                         nearestLiveIdx = m;
@@ -208,11 +248,13 @@ final class Threats {
                 LosUtil.TestResults result = LosUtil.lineClear(IsoWorld.instance.currentCell, own.getX(), own.getY(), own.getZ(),
                         theirs.getX(), theirs.getY(), theirs.getZ(), false);
                 los = result == LosUtil.TestResults.Blocked ? LOS_WALL
-                        : result == LosUtil.TestResults.ClearThroughClosedDoor ? LOS_DOOR : LOS_OPEN;
+                        : result == LosUtil.TestResults.ClearThroughClosedDoor ? LOS_DOOR
+                        : result == LosUtil.TestResults.ClearThroughWindow ? LOS_WINDOW : LOS_OPEN;
             }
             trkLos[slot] = los;
             trkLosFrame[slot] = frame;
         }
+        lastWindow = los == LOS_WINDOW;
         return Tactics.walledOff(los, d);
     }
 

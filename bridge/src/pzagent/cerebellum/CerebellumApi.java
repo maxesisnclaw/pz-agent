@@ -62,6 +62,13 @@ public final class CerebellumApi {
         server.post("/debug/spawn_zombies", request -> GameThread.call(() -> spawn(request)));
         server.post("/debug/teleport", request -> GameThread.call(() -> teleport(request)));
         server.post("/debug/clear_zombies", request -> GameThread.call(CerebellumApi::clearZombies));
+        server.get("/debug/zombies", request -> GameThread.call(() -> zombiesDump(request.queryDouble("radius", 8))));
+        server.post("/debug/zombie", request -> GameThread.call(() -> zombieOp(request)));
+        server.post("/debug/wound", request -> GameThread.call(() -> wound(request)));
+        server.post("/debug/heal", request -> GameThread.call(() -> {
+            GameSession.requirePlayer().getBodyDamage().RestoreToFullHealth();
+            return Json.obj("healed", true);
+        }));
         // moves the clock inside the current day (the date and the nights counter are left alone, so the state stays a natural one when the
         // jump does not cross 07:00 backwards): lets a run reach midnight / the early morning without waiting 15 game hours
         server.post("/debug/set_time", request -> GameThread.call(() -> {
@@ -173,6 +180,106 @@ public final class CerebellumApi {
         return Json.obj("x", x, "y", y, "z", z);
     }
 
+    private static Map<String, Object> zombiesDump(double radius) {
+        IsoPlayer player = GameSession.requirePlayer();
+        List<Object> out = new ArrayList<>();
+        for (IsoZombie z : new ArrayList<>(IsoWorld.instance.currentCell.getZombieList())) {
+            if (z == null || z.isDead()) {
+                continue;
+            }
+            double d = Math.hypot(z.getX() - player.getX(), z.getY() - player.getY());
+            if (d > radius) {
+                continue;
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", z.getID());
+            m.put("x", Round.two(z.getX()));
+            m.put("y", Round.two(z.getY()));
+            m.put("z", Round.two(z.getZ()));
+            m.put("dist", Round.two(d));
+            m.put("health", Round.two(z.getHealth()));
+            m.put("onFloor", z.isOnFloor());
+            m.put("knockedDown", z.isKnockedDown());
+            m.put("crawling", z.isCrawling());
+            m.put("fakeDead", z.isFakeDead());
+            m.put("staggerBack", z.isStaggerBack());
+            m.put("hitReaction", z.getHitReaction());
+            m.put("steppedOn", z.isBeingSteppedOn());
+            m.put("hitHeadOnFloor", z.getHitHeadWhileOnFloor());
+            m.put("fallOnFront", z.isFallOnFront());
+            m.put("hitFromBehind", z.isHitFromBehind());
+            m.put("fwdX", Round.two(z.getForwardDirectionX()));
+            m.put("fwdY", Round.two(z.getForwardDirectionY()));
+            m.put("animAngle", Round.two(z.getAnimAngle()));
+            m.put("attacking", z.isAttacking());
+            m.put("state", z.getCurrentState() == null ? null : z.getCurrentState().getClass().getSimpleName());
+            m.put("targetsPlayer", z.getTarget() == player);
+            m.put("speedType", z.speedType);
+            out.add(m);
+        }
+        return Json.obj("zombies", out, "playerX", Round.two(player.getX()), "playerY", Round.two(player.getY()));
+    }
+
+    /** Development: put a zombie somewhere / knock it down / set its health or crawl state (vanilla calls only). */
+    private static Map<String, Object> zombieOp(Request request) {
+        GameSession.requirePlayer();
+        int id = (int) request.requireNumber("id");
+        for (IsoZombie z : new ArrayList<>(IsoWorld.instance.currentCell.getZombieList())) {
+            if (z == null || z.getID() != id) {
+                continue;
+            }
+            if (request.has("x") && request.has("y")) {
+                float x = (float) request.requireNumber("x");
+                float y = (float) request.requireNumber("y");
+                z.setX(x);
+                z.setY(y);
+                z.setLastX(x);
+                z.setLastY(y);
+                z.setNextX(x);
+                z.setNextY(y);
+            }
+            if (request.has("health")) {
+                z.setHealth((float) request.requireNumber("health"));
+            }
+            if (request.has("idle")) {
+                // an idle zombie stands where it is (no walking, no target): a fixed obstacle for the scene
+                boolean idle = request.flag("idle", false);
+                z.setUseless(idle);
+                z.setCanWalk(!idle);
+                if (idle) {
+                    z.setTarget(null);
+                }
+            }
+            if (request.flag("crawl", false)) {
+                z.setCrawler(true);
+                z.setBecomeCrawler(true);
+            }
+            if (request.flag("knockdown", false)) {
+                z.knockDown(request.flag("behind", false));
+            }
+            return Json.obj("ok", true, "id", id);
+        }
+        throw ApiException.badRequest("no zombie " + id);
+    }
+
+    /** Development: put a wound on the character (part = BodyPartType name, kind = scratch | cut | bite | bleed). */
+    private static Map<String, Object> wound(Request request) {
+        IsoPlayer player = GameSession.requirePlayer();
+        zombie.characters.BodyDamage.BodyPartType type = zombie.characters.BodyDamage.BodyPartType.valueOf(request.string("part", "Neck"));
+        zombie.characters.BodyDamage.BodyPart part = player.getBodyDamage().getBodyPart(type);
+        String kind = request.string("kind", "scratch");
+        switch (kind) {
+            case "bite" -> part.SetBitten(true);
+            case "cut" -> part.setCut(true);
+            default -> part.setScratched(true, true);
+        }
+        part.setBleeding(true);
+        part.setBleedingTime((float) request.number("bleedingTime", 60));
+        if (request.has("damage")) {
+            player.getBodyDamage().AddDamage(type, (float) request.requireNumber("damage"));
+        }
+        return Json.obj("ok", true, "part", type.name(), "kind", kind, "bleeding", part.bleeding());
+    }
     private static Map<String, Object> clearZombies() {
         IsoCell cell = IsoWorld.instance.currentCell;
         int removed = 0;

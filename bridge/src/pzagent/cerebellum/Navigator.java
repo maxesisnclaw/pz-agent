@@ -163,6 +163,40 @@ final class Navigator {
         pathLen = 0;
     }
 
+    /** The guard of the order (bleeding, zombies ahead) ends the walk: status failed, {@code why} is the reason the thinking layer reads. */
+    void interrupt(String why) {
+        status = FAILED;
+        reason = why;
+        pathLen = 0;
+    }
+
+    /** Unit direction of the leg being walked (the waypoint, else the goal); (0, 0) when none is known yet. */
+    float headingX(float px, float py) {
+        return headingOf(px, py, true);
+    }
+
+    float headingY(float px, float py) {
+        return headingOf(px, py, false);
+    }
+
+    private float headingOf(float px, float py, boolean xAxis) {
+        float tx = goalX;
+        float ty = goalY;
+        if (MOVING.equals(status) && idx < pathLen) {
+            tx = pathX[idx] + 0.5f;
+            ty = pathY[idx] + 0.5f;
+        } else if (goalKind != GOAL_POINT && goalKind != GOAL_HEAD && goalKind != GOAL_APPROACH && goalKind != GOAL_ROOM) {
+            return 0f;
+        }
+        float dx = tx - px;
+        float dy = ty - py;
+        float len = (float) Math.sqrt(dx * dx + dy * dy);
+        if (len < 1e-3f) {
+            return 0f;
+        }
+        return (xAxis ? dx : dy) / len;
+    }
+
     void reset() {
         status = IDLE;
         reason = "";

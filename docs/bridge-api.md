@@ -877,11 +877,13 @@ Combat stances (all frames on the main thread, no allocation in the hot path):
 * **fuses** (emitted as `fuse` events, `combat.fused` / `combat.fuseReason` in `/ctl/state`, and the stance turns into a running disengage that releases
   with `fuse_cleared` after 2 s without a standing zombie within 8 tiles): `stamina` (endurance below `staminaFloor`), `bleeding` (a new bleeding/bitten part), `too_many:<n>`
   (more than `maxEngaged` standing zombies within 5 tiles), `retreat_blocked` (no retreat arc for 0.5 s with a zombie inside 1.5 tiles), `trapped_indoors` (see peel_retreat).
-  `peel_retreat` ends itself with
-  `peeled` (25 tiles or 1.5 s calm after 3 tiles).
+  `no_progress` (soak-v2-final: a stalled fight, see below). `peel_retreat` ends itself with
+  `peeled` (`distance` tiles travelled, or 1.5 s of *calm* after 3 tiles, calm being: every reachable zombie - standing, crawling or **fallen** - farther than
+  6.5 tiles (7.5 when the character is bleeding, 6 indoors while bleeding; walled-off zombies are not in the pocket), and none of them has come 0.35 tiles
+  closer since the calm began).
 * **release reasons** (`lastRelease.reason` in `/ctl/state`, the way a runtime tells how an order ended — an order that finished by itself has `intent: null`):
   `nav_arrived` (navigator `reason` `entered_building` / `reached` / `blocked_short`), `nav_failed` (navigator `reason` `no_entrance`, `unreachable`, `no_building`, `no_room`,
-  `no_target`, `goal_not_standable`, `player_unloaded`, `timeout`, `aborted_zombie`, `stalled`, `stuck`), `peeled`, `fuse_cleared`, `lease_expired`, `human_takeover`,
+  `no_target`, `goal_not_standable`, `player_unloaded`, `timeout`, `aborted_zombie`, `stalled`, `stuck`, and the two guards of a navigation order: `bleed_new`, `blocked_by_zombies`), `peeled`, `fuse_cleared`, `lease_expired`, `human_takeover`,
   `paused`, `dead`, `release_requested`, `uninstall`.
 
 Planning: the A* runs in slices of 0.8 ms per frame (status `planning` -> `moving`), so a failed search over 4000 nodes (~11 ms in
@@ -899,6 +901,36 @@ human_takeover via release, door_toggle, climb, nav_*, fence_*`). `GET /ctl/trac
 and prone counts, health, endurance, kills, vetoes, leads); flag bits: 1 aim, 2 melee, 4 attack, 8 floor, 16 move, 32 swinging,
 64 stepped-on, 128 veto, 256 retreat, 512 suppress, 1024 snap, 2048 fused, 4096 climb target, 8192 can-attack, 16384 lead. `GET /ctl/plan`
 returns the last navigation plan and the walked trail.
+
+### The last three fatal defects of the 70-minute soak (bridge 0.7.0, B42.22.2 `pz-verify-fixes2`)
+
+*Defect 1 - 45 s and 30 s of swings, not one kill (soak-v2-final 06:53:29, 07:00:09: `swingF` 1919 / 1227, `kills` 0).* The character held a crowbar (reach 1.25, aim error
+0-0.3 deg: the blows were aimed, `hitsObserved` 20 and 19 - every one reacted) and pressed `attack` at a *standing* zombie 1.2-1.26 tiles off, `manualFloorAtk` + `attack` at the fallen one under
+its feet. Reproduced with `/debug/zombie` (verify-fixes2): a blow that lands 1.04-1.06 tiles from the zombie's centre takes **0.10-0.14** health off and leaves it in a hit
+reaction (`ZombieHitReactionState`, 3-4 s) that holds it at the edge of reach while the next blow re-stuns it; one that lands at 0.64 takes 1.4 and a floor blow at 0.77 takes 1.8-2.5. The
+window (`de - lead <= reach - 0.08`, `de = d - 0.2`) opens at 1.37 tiles and `shoveBelow` 0.95 turns every blow closer than that into a shove, so the weapon is mostly swung at
+the graze distance. And because the standing branch owns the frame while *any* standing zombie is live (inside 2.2 tiles), the fallen one under foot (the high-damage target) waited: the order
+`stepF` 1,300 / `swingF` 17 / `chops` 3 in 38 s. Fixes: a **reeling** standing
+zombie (`Threats.reeling`: hit reaction / stagger) is *not* skipped (its blows build up: 0.05, 0.1, 0.17 ... 1.4 and a knockdown after about eleven; skipping them was tried and made fights slower), but when every live zombie is stunned and >= 1.0 tiles off the fallen come first
+(`Tactics.harvestFirst`/`liveAllStunned`); a crawler (`isCrawling`) is hit with the floor channel from 0.95 tiles; and the **no-progress guard** (`ProgressWatch`): a window of 8 s
+with no kill, no zombie fewer and under 0.3 engine health taken off the zombies within 4.5 tiles (`Threats.healthSum`, the engine health of each) is a stalled one: the first turns the fight
+round for 8 s (event `no_progress` level 1: the fallen first, weapon blows only from `strikeDist` 0.85 + lead (param; the normal window is not narrowed: measured, a permanently narrower window made 3-zombie fights slower), close in to arm's length, shoves under 0.95), the second blows the fuse `no_progress` (reported to the runtime as a
+blocked fight instead of 45 s of swings after 16 s). `/ctl/state` `combat.noProgressStalls`.
+
+*Defect 2 - bleeding.* A `navigate` order now watches the character: **fresh bleeding / a new bitten part, or 4 health lost since the order began, ends the walk at once** (event `bleed_new`,
+release `nav_failed`, navigator `reason` `bleed_new`; param `bleedGuard: false` turns it off). gen 30 walked 11 s with a bitten neck at 3.7 hp/s. `peel_retreat` is over only at
+`Tactics.peelCalmDistance` (6.5 tiles; 7.5 bleeding; 6 bleeding indoors) from the nearest *reachable* zombie of any kind: gen 32 was "peeled" two tiles after two zombies went down and
+bled to death. A bleeding retreat also never reports `peeled` while a fallen zombie lies within that distance (they get up).
+
+*Defect 3 - walking into a pack.* A `navigate` order (`head`, `enter_building`, `go_room`, `approach`, `goto`) is ended every frame by `NavGuard`: two standing zombies within 4 tiles that are
+ahead of the walk (cos >= 0.2 with the leg's direction) or closing in (>= 0.25 tiles/s), or one within 2.2 tiles, end it as `blocked_by_zombies` (event `nav_interrupted_threat`, release
+`nav_failed`, navigator `reason` `blocked_by_zombies`; param `threatGuard: false` turns it off). Only zombies in the pocket count: other floors, walled-off ones and zombies on the far side
+of a window (`Threats.window`, `LosUtil` ClearThroughWindow, unless already climbing) never trip it, so a pack pounding on the safehouse's windows does not stop a `go_room` inside; fallen zombies
+do not count and a crawler only within 1.5 tiles. The scan range grew from 12 to 15 tiles, and the direction scoring of a retreat (`peel_retreat` / a fuse) now weighs the standing zombies
+6-15 tiles ahead in each candidate direction (`crowd`, weight 1.8) so it picks open ground. `/ctl/state` `navGuard` = `{ bleed, threat, interrupts }`.
+
+Development helpers added for this work (vanilla calls only; `POST` unless noted): `GET /debug/zombies?radius=8` (id, position, health, onFloor, knockedDown, crawling, state, hitReaction, fwd, ...),
+`/debug/zombie {id, x?, y?, health?, knockdown?, behind?, crawl?, idle?}`, `/debug/wound {part, kind: scratch|cut|bite, bleedingTime?, damage?}`, `/debug/heal`.
 
 ### Navigation: edge-semantic A*
 

@@ -1,4 +1,4 @@
-# Game-free unit tests of the bridge's decision rules (Tactics, SpinWatch, CalendarDay): no game jar needed.
+# Game-free unit tests of the bridge's decision rules (Tactics, SpinWatch, ProgressWatch, NavGuard, CalendarDay): no game jar needed.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'env.ps1')
 $out = Join-Path $BridgeRoot 'build\test-classes'
@@ -7,6 +7,8 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $src = @(
     (Join-Path $BridgeRoot 'src\pzagent\cerebellum\Tactics.java'),
     (Join-Path $BridgeRoot 'src\pzagent\cerebellum\SpinWatch.java'),
+    (Join-Path $BridgeRoot 'src\pzagent\cerebellum\ProgressWatch.java'),
+    (Join-Path $BridgeRoot 'src\pzagent\cerebellum\NavGuard.java'),
     (Join-Path $BridgeRoot 'src\pzagent\perception\CalendarDay.java'),
     (Join-Path $BridgeRoot 'test\pzagent\cerebellum\PureLogicTest.java')
 )

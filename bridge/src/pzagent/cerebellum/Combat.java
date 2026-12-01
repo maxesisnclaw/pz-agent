@@ -84,6 +84,14 @@ final class Combat {
     float dangerGap = 1.15f;
     float finishSafe = 3.5f;
     float standDist = 0.85f;
+    /**
+     * While a fight is stalled (see {@link ProgressWatch}) a weapon blow at a standing zombie is struck from this close (zombie centre, tiles) or
+     * nearer. Measured on B42.22.2 with a crowbar (reach 1.25): a blow that lands at 1.04-1.06 tiles takes 0.10-0.14 health off and leaves the
+     * zombie in a 3 s hit reaction that holds it at the edge of reach, one that lands at 0.64 takes 1.4, a floor blow at 0.77 takes 1.8. The
+     * normal window (opens at 1.37 for a crowbar) is left alone outside a stall: narrowing it for good made multi-zombie fights slower
+     * (3 of 3 clear_pocket orders vs three zombies: 0 kills in 17-26 s, against 3 kills in 28-59 s with the old window).
+     */
+    float strikeDist = 0.85f;
     float flank = 0.0f;
     float peelDistance = 25f;
     float holdLeash = 1.6f;
@@ -127,6 +135,17 @@ final class Combat {
     int trapped;
     int harvestOverrides;
 
+    // ---- the no-progress guard (soak-v2-final: 45 s and 30 s of swings, no kill) ----
+    private final ProgressWatch watch = new ProgressWatch();
+    /** After a first stalled window the fallen are finished first, a standing target is closed in on and shoved, until this frame. */
+    private long groundFirstUntil;
+    int stalls;
+    private boolean bleedingNow;
+    private float calmRef;
+    /** A crawler is struck by a floor blow from this close. */
+    private static final float CRAWLER_STRIKE = 0.95f;
+    /** Set while a retreat (a peel or a fuse) picks its direction: the packs farther out count too. */
+    private boolean crowdAvoid;
     // ---- per-order state ----
     boolean fused;
     String fuseReason = "";
@@ -223,6 +242,7 @@ final class Combat {
         dangerGap = (float) Intent.num(p, "dangerGap", 1.15);
         finishSafe = (float) Intent.num(p, "finishSafe", 3.5);
         standDist = (float) Intent.num(p, "standDist", 0.85);
+        strikeDist = (float) Intent.num(p, "strikeDist", 0.85);
         flank = (float) Intent.num(p, "flank", 0.0);
         peelDistance = (float) Intent.num(p, "distance", 25);
         holdLeash = (float) Intent.num(p, "leash", 1.6);
@@ -333,10 +353,15 @@ final class Combat {
         exitRoutes = 0;
         trapped = 0;
         harvestOverrides = 0;
+        watch.reset();
+        groundFirstUntil = 0;
+        stalls = 0;
+        bleedingNow = bleedAtStart > 0;
+        calmRef = 0f;
         peelDone = false;
     }
 
-    private static int bleedingParts(IsoPlayer player) {
+    static int bleedingParts(IsoPlayer player) {
         ArrayList<BodyPart> parts = player.getBodyDamage().getBodyParts();
         int count = 0;
         for (int i = 0, n = parts.size(); i < n; i++) {
@@ -377,6 +402,7 @@ final class Combat {
         if (frame % 6 == 0) {
             lastEndurance = p.getStats().get(CharacterStat.ENDURANCE);
             int bleeding = bleedingParts(p);
+            bleedingNow = bleeding > 0;
             if (bleeding > bleedAtStart) {
                 bleedEvents++;
                 bleedAtStart = bleeding;
@@ -417,6 +443,7 @@ final class Combat {
             exitFails = 0;
             tel.event(frame, "brawl_end", "close defence over: back to the way out");
         }
+        crowdAvoid = stance == PEEL || fused;
         if ((stance == PEEL || fused) && !brawl) {
             phase = P_PEEL;
             flags |= peel(brain, p, h, t, nowNs, frame, tel);
@@ -465,11 +492,27 @@ final class Combat {
             tel.event(frame, "harvest_override", "stood on a fallen zombie for " + Tactics.SUPPRESS_CAP_FRAMES / 60 + " s+ with nothing live within " + Tactics.SUPPRESS_REACH + " tiles: finishing it");
         }
         boolean suppressTimedOut = frame <= harvestHoldUntil && t.nearestLive > Tactics.SUPPRESS_REACH;
-        if (Tactics.harvestFirst(standIdx >= 0, proneIdx >= 0, t.liveCount, suppressTimedOut)) {
+        // the no-progress guard: a first stalled window turns the fight round (fallen first, close in, shove), a second one reports it
+        boolean groundFirst = frame <= groundFirstUntil;
+        boolean allStunned = Tactics.liveAllStunned(t.liveCount, t.liveReelingCount, t.nearestLive);
+        if (Tactics.harvestFirst(standIdx >= 0, proneIdx >= 0, t.liveCount, suppressTimedOut || (groundFirst && t.nearestLive >= Tactics.REEL_SAFE), allStunned)) {
             standIdx = -1;
             harvestOverrides++;
         }
         boolean engaged = standIdx >= 0 || proneIdx >= 0;
+        int stall = watch.update(frame, !fused && (t.liveCount > 0 || t.proneNear > 0), p.getZombieKills(), t.healthSum, t.n);
+        if (stall == 1) {
+            stalls++;
+            groundFirstUntil = frame + ProgressWatch.WINDOW_FRAMES;
+            tel.event(frame, "no_progress", ProgressWatch.WINDOW_FRAMES / 60 + " s of fighting took nothing off the pocket (no kill, under " + ProgressWatch.MIN_DAMAGE
+                    + " health off): the fallen first, closing in on the standing, shoves; " + t.liveCount + " live, " + t.proneNear + " fallen, health "
+                    + round2(t.healthSum));
+        } else if (stall >= 2) {
+            stalls++;
+            tel.event(frame, "no_progress", 2 * ProgressWatch.WINDOW_FRAMES / 60 + " s without progress: reporting it instead of swinging on (" + t.liveCount + " live, " + t.proneNear
+                    + " fallen, health " + round2(t.healthSum) + ")");
+            fuse(tel, frame, "no_progress");
+        }
         boolean attackReady = !stunned && attackReady(p);
         if (attackReady) {
             flags |= F_CAN;
@@ -582,12 +625,34 @@ final class Combat {
             aimY = zy;
             float de = d - boneOffset;
             float closing = closing(t, ti, px, py);
-            boolean wantShove = bare || !useWeapon || d < shoveBelow || de < minRangeW;
+            // (a zombie stuck in its hit reaction at the edge of reach takes 0.05-0.3 per blow, but the blows build on each other: 0.05, 0.1, 0.17,
+            // ... 1.4 and a knockdown after about eleven. Skipping them was tried and made the fights slower: the blows are kept, the fallen
+            // ones are only finished meanwhile when every live zombie is stunned)
+            boolean reelingTarget = t.reeling[ti];
+            // after a stalled window the weapon gives way to the shove (it knocks the zombie down, where a floor blow can finish it)
+            boolean wantShove = bare || !useWeapon || d < shoveBelow || de < minRangeW || (groundFirst && !reelingTarget && d < 0.95f);
             float windup = wantShove ? windupShove : windupWeapon;
             float lead = predict ? Math.min(leadMax, Math.max(0f, closing * windup)) : 0f;
             float reach = wantShove ? reachS : reachW;
             boolean inWindow = de - lead <= reach - swingMargin;
             boolean rawWindow = de <= reach - swingMargin;
+            if (!wantShove && groundFirst) {
+                // a stalled fight swings from close range only (the edge of reach is a graze)
+                inWindow = inWindow && d - lead <= strikeDist;
+                rawWindow = rawWindow && d <= strikeDist;
+            }
+            // a crawler lies on the floor: a standing-height swing passes over it, only the floor channel (the stomp swing) reaches it,
+            // and only from about arm's length (it bites from 1.5 tiles: IsoZombie.CRAWLER_DAMAGE_RANGE)
+            boolean floorTarget = t.crawling[ti] && !bare && useWeapon;
+            if (floorTarget) {
+                wantShove = false;
+                inWindow = d <= CRAWLER_STRIKE;
+                rawWindow = inWindow;
+                h.manualFloorAtk = d < 1.6f;
+                if (h.manualFloorAtk) {
+                    flags |= F_FLOOR;
+                }
+            }
             if (inWindow && attackReady) {
                 // face first: the cone is measured against the animation angle, not the logical forward vector
                 float dot = p.getDotWithForwardDirection(zx, zy);
@@ -676,6 +741,14 @@ final class Combat {
                     }
                 } else {
                     phase = P_HOLD;
+                    if ((groundFirst || floorTarget) && !reelingTarget && d > (floorTarget ? CRAWLER_STRIKE : strikeDist + 0.05f) && d < 3.0f && stance != HOLD) {
+                        // a stalled fight swings at the very edge of reach (1.2 tiles with a crowbar), and a crawler wants a floor blow from
+                        // arm's length: close in first
+                        phase = P_ENGAGE;
+                        wantMove = true;
+                        wantMoveX = zx - px;
+                        wantMoveY = zy - py;
+                    }
                     // too boxed in to stand and wait: drift to open ground while the zombie is still far
                     if (stance == POCKET && d > 2.8f && frame - lastRetreatEvalFrame >= 0) {
                         retreatDir(p, t, frame, px, py, true);
@@ -696,7 +769,8 @@ final class Combat {
             aimX = t.x[gi];
             aimY = t.y[gi];
             float d = t.dist[gi];
-            boolean safe = t.liveCount == 0 || t.nearestLive > finishSafe || suppressTimedOut;
+            boolean safe = t.liveCount == 0 || t.nearestLive > finishSafe || suppressTimedOut || allStunned
+                    || (groundFirst && t.nearestLive >= Tactics.REEL_SAFE);
             if (predict && safe && t.liveCount > 0 && !suppressTimedOut) {
                 safe = !dangerAfter(t, -1, px, py, lockWeapon + 0.6f);
             }
@@ -1009,21 +1083,28 @@ final class Combat {
             float away = dx * ax + dy * ay;
             float openness = steps / (float) LOOK_STEPS;
             float sector = 0f;
+            float crowd = 0f;
             for (int i = 0; i < t.n; i++) {
-                if (t.prone[i] || t.dist[i] > 6f) {
+                if (t.prone[i]) {
                     continue;
                 }
                 float rx = t.x[i] - px;
                 float ry = t.y[i] - py;
                 float rl = (float) Math.sqrt(rx * rx + ry * ry) + 1e-3f;
                 float cosA = (rx * dx + ry * dy) / rl;
-                if (cosA > 0.7f) {
-                    sector += cosA / (rl + 0.5f);
+                if (rl <= 6f) {
+                    if (cosA > 0.7f) {
+                        sector += cosA / (rl + 0.5f);
+                    }
+                } else if (crowdAvoid && rl <= 15f && cosA > 0.5f) {
+                    // soak-v2-final gen 31: the retreat ran into the next pack. Zombies standing 6-15 tiles ahead in this direction
+                    // weigh heavily (a pack of four straight ahead outweighs every other term), so the retreat picks open ground
+                    crowd += cosA * (1f - (rl - 6f) / 12f);
                 }
             }
             float inertia = (moveDirX != 0f || moveDirY != 0f) ? (dx * moveDirX + dy * moveDirY) : 0f;
             float peelBias = peelHasDir ? (dx * peelDirX + dy * peelDirY) : 0f;
-            float score = 1.6f * away + 1.2f * openness - 1.4f * sector + 0.25f * inertia + 0.9f * peelBias;
+            float score = 1.6f * away + 1.2f * openness - 1.4f * sector - 1.8f * crowd + 0.25f * inertia + 0.9f * peelBias;
             if (score > bestScore) {
                 bestScore = score;
                 best = c;
@@ -1070,7 +1151,11 @@ final class Combat {
         IsoGridSquare own = p.getCurrentSquare();
         boolean indoors = own != null && own.getRoom() != null;
         // Indoors the fallen are not "gone": they get up within seconds, so the way out goes on while any lies within reach
-        boolean calm = (t.standingCount == 0 || t.nearestStanding > 8f) && (!indoors || t.proneNear == 0);
+        // Far enough means every reachable zombie, the fallen ones too (they get up within seconds), is farther than the calm distance
+        // (6.5 tiles; 7.5 for a bleeding character, who needs the 4-5 s of a dressing; 6 indoors behind walls: soak-v2-final gen 32 was
+        // called "peeled" 2 tiles after two zombies went down, then died of the bleeding the retreat was meant to make time for)
+        float calmDist = Tactics.peelCalmDistance(bleedingNow, indoors);
+        boolean calm = Tactics.peelCalm(t.nearestAny, calmDist);
 
         // going nowhere (running round a closed room, pushing at a wall with zombies in the way): close defence instead ---------
         float net = spin.record(frame, px, py);
@@ -1182,13 +1267,21 @@ final class Combat {
             }
         }
         float travelled = (float) Math.hypot(px - peelStartX, py - peelStartY);
-        calmSince = calm ? calmSince + 1f / 60f : 0f;
-        if (stance == PEEL && (travelled > peelDistance || (calmSince > 1.5f && travelled > 3f))) {
+        if (calm) {
+            if (calmSince == 0f) {
+                calmRef = t.nearestAny;
+            }
+            // a zombie that keeps coming closer is not a calm: the 1.5 s start over
+            calmSince = Tactics.peelApproaching(t.nearestAny, calmRef) ? 0f : calmSince + 1f / 60f;
+        } else {
+            calmSince = 0f;
+        }
+        if (stance == PEEL && (travelled > peelDistance || (calmSince > Tactics.PEEL_CALM_SECONDS && travelled > 3f))) {
             h.clear();
             tel.event(frame, "peeled", "travelled " + round2(travelled) + " tiles, calm " + round2(calmSince) + " s");
             peelDone = true;
         } else if (fused && stance != PEEL && calmSince > 2.0f) {
-            tel.event(frame, "fuse_cleared", fuseReason + ": no standing zombie within 8 tiles for 2 s");
+            tel.event(frame, "fuse_cleared", fuseReason + ": no reachable zombie within " + round2(calmDist) + " tiles for 2 s");
             peelDone = true;
         }
         return flags;
@@ -1357,6 +1450,7 @@ final class Combat {
         out.put("trapped", trapped);
         out.put("brawl", brawl);
         out.put("harvestOverrideFrames", harvestOverrides);
+        out.put("noProgressStalls", stalls);
         out.put("damageEvents", damageEvents);
         out.put("newBleedEvents", bleedEvents);
         out.put("weaponReach", round2(reachW));

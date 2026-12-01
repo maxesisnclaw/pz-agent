@@ -871,7 +871,7 @@ export function implicitWhileFor(event: DagEvent, defaultWhileThinking: WhileThi
 
 const EVENT_LABEL_FOR_NOTE: Partial<Record<DagEvent, string>> = { zombie_2plus: "两只以上僵尸贴脸", bleeding: "流血" };
 /** What the note says an unwritten exit turned into, in words. */
-const IMPLICIT_NOTE: Partial<Record<DagEvent, string>> = { bleeding: "有敷料或碎布就先原地止血，没有也不干等" };
+const IMPLICIT_NOTE: Partial<Record<DagEvent, string>> = { bleeding: "有敷料或碎布就先拉开到 7 格外、再把流血的伤口全包上，没有也不干等" };
 
 export function compilePlan(raw: unknown, context: CompileContext = {}): CompileResult {
   const fail = (error: string, issues: string[], hint: string): CompileResult => ({ ok: false, error, issues: issues.slice(0, MAX_ISSUES), hint });
@@ -974,7 +974,7 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
         guardNoted.add(event);
         notes.push(
           event === "bleeding"
-            ? `没写 bleeding 的出口：身上流血时自动按 ask_l2:bandage_now 处理（${IMPLICIT_NOTE.bleeding}；僵尸贴脸就先拉开再包）；想换做法就显式写 on.bleeding`
+            ? `没写 bleeding 的出口：身上流血时自动按 ask_l2:bandage_now 处理（${IMPLICIT_NOTE.bleeding}；僵尸贴脸就先拉开再包；流血没止住时 combat 的战斗步骤也会先止血再开打）；想换做法就显式写 on.bleeding`
             : `没写 ${event} 的出口，而 default_while_thinking 是 ${defaultWhileThinking}：${EVENT_LABEL_FOR_NOTE[event] ?? event}时不会原地硬刚，自动按 ask_l2:${implicitWhileFor(event, defaultWhileThinking)} 处理（真想硬刚就显式写 on.${event}: "ask_l2:${defaultWhileThinking}"）`,
         );
       }

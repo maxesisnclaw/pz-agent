@@ -23,6 +23,10 @@ public final class PureLogicTest {
         hardship3Pocket();
         hardship1Peel();
         hardship4CalendarDay();
+        finalSoakStunLock();
+        finalSoakProgressWatch();
+        finalSoakNavGuard();
+        finalSoakPeelCalm();
         System.out.println(checks + " checks, " + failures + " failures");
         if (failures > 0) {
             System.exit(1);
@@ -138,5 +142,181 @@ public final class PureLogicTest {
         check(CalendarDay.of(47.98) == 3, "11 July 06:59 is day 3");
         check(CalendarDay.of(48.0) == 3, "11 July 07:00 is day 3");
         check(CalendarDay.of(65.0) == 4, "12 July 00:00 is day 4");
+    }
+
+    // ------------------------------------------------------------------------------------------------------------------------------
+    // soak-v2-final (70 min, HEAD 1811f44): the last three fatal defects
+    // ------------------------------------------------------------------------------------------------------------------------------
+
+    /**
+     * 06:53:29 and 07:00:09: 1,919 and 1,227 swing frames, no kill. Reproduced on B42.22.2 (verify-fixes2): a zombie stuck in its hit reaction
+     * 1.26 tiles off took 0.05-0.3 health per crowbar blow and was re-stunned by each one for 10 s and more, while the fallen zombie under the
+     * character's feet (0.3-2.5 per floor blow) waited because the standing branch owned every frame.
+     */
+    private static void finalSoakStunLock() {
+        check(Tactics.liveAllStunned(1, 1, 1.26f), "the only live zombie is stunned 1.26 tiles off: the fallen can be finished meanwhile");
+        check(!Tactics.liveAllStunned(2, 1, 1.26f), "one of two live zombies is not stunned: the standing branch keeps the frame");
+        check(!Tactics.liveAllStunned(1, 1, 0.8f), "a stunned zombie already inside 1 tile is next to the character: no turning away");
+        check(!Tactics.liveAllStunned(0, 0, Float.POSITIVE_INFINITY), "no live zombie: nothing is stunned");
+        check(Tactics.harvestFirst(true, true, 1, false, true), "stunned standing target + a fallen one under foot: the fallen one comes first (old rule: never)");
+        check(!Tactics.harvestFirst(true, true, 1, false, false), "an active standing zombie still comes before the fallen one");
+        check(!Tactics.harvestFirst(true, false, 1, false, true), "nothing fallen: nothing to finish");
+    }
+
+    /** The guard: a window with no kill, no zombie fewer and under 0.6 health taken off is a stalled one; the second in a row is reported. */
+    private static void finalSoakProgressWatch() {
+        ProgressWatch w = new ProgressWatch();
+        int answer = 0;
+        long f = 0;
+        // 06:53:29: two zombies (health 6 and 5), 45 s of presses that take 0.2 off in total
+        for (; f < 30; f++) {
+            answer = w.update(f, true, 4, 11f, 2);
+        }
+        check(answer == 0, "nothing is flagged in the first half second");
+        int firstStall = 0;
+        int secondStall = 0;
+        float health = 11f;
+        for (; f < 45 * 60; f++) {
+            if (f % 80 == 0) {
+                health -= 0.01f;
+            }
+            int r = w.update(f, true, 4, health, 2);
+            if (r == 1 && firstStall == 0) {
+                firstStall = (int) f;
+            }
+            if (r == 2 && secondStall == 0) {
+                secondStall = (int) f;
+            }
+        }
+        check(firstStall > 0 && firstStall <= 30 + ProgressWatch.WINDOW_FRAMES, "the first stalled window is flagged after 7 s (frame " + firstStall + ")");
+        check(secondStall > firstStall && secondStall <= 30 + 2 * ProgressWatch.WINDOW_FRAMES, "the second one is flagged after 14 s (frame " + secondStall + "): reported, not 45 s of swings");
+
+        ProgressWatch hurt = new ProgressWatch();
+        int flagged = 0;
+        float hp = 6f;
+        int killed = 4;
+        for (long g = 0; g < 40 * 60; g++) {
+            if (g % 84 == 0) {
+                hp -= 0.9f; // a blow that takes 0.9 off every 1.4 s: slow but real
+            }
+            if (hp <= 0f) {
+                killed++; // it dies after seven blows; the next one steps up
+                hp = 6f;
+            }
+            flagged += hurt.update(g, true, killed, hp, 1) > 0 ? 1 : 0;
+        }
+        check(flagged == 0, "a fight that really takes health off (0.9 per blow) is never flagged");
+
+        ProgressWatch killing = new ProgressWatch();
+        int kills = 4;
+        int flaggedKill = 0;
+        for (long g = 0; g < 30 * 60; g++) {
+            if (g % 400 == 399) {
+                kills++;
+            }
+            flaggedKill += killing.update(g, true, kills, 8f, 2) > 0 ? 1 : 0;
+        }
+        check(flaggedKill == 0, "a kill every 6.7 s keeps the guard quiet");
+
+        ProgressWatch idle = new ProgressWatch();
+        int idleFlags = 0;
+        for (long g = 0; g < 30 * 60; g++) {
+            idleFlags += idle.update(g, false, 4, 9f, 2) > 0 ? 1 : 0;
+        }
+        check(idleFlags == 0, "nothing engaged (a pocket of idle zombies) is not a stalled fight");
+
+        ProgressWatch arrivals = new ProgressWatch();
+        int arrivalFlags = 0;
+        float h2 = 5f;
+        int n2 = 1;
+        for (long g = 0; g < 8 * 60; g++) {
+            if (g == 200) {
+                h2 += 6f; // two more arrive: the bar they are taken down from goes up
+                n2 = 3;
+            }
+            arrivalFlags += arrivals.update(g, true, 4, h2, n2) > 0 ? 1 : 0;
+        }
+        check(arrivalFlags <= 1, "late arrivals do not count as progress made (and the first 7 s after them are a fresh window)");
+        w.reset();
+        check(w.stage() == 0, "reset clears the stage");
+    }
+
+    /** gen 31, 07:13:23-07:13:47: a head order walked into 4, 5, then 5-7 zombies with nothing stopping it; gen 30 walked bleeding. */
+    private static void finalSoakNavGuard() {
+        float[] dist = new float[24];
+        float[] cos = new float[24];
+        float[] closing = new float[24];
+        boolean[] prone = new boolean[24];
+        boolean[] crawling = new boolean[24];
+        boolean[] window = new boolean[24];
+        boolean[] climbing = new boolean[24];
+        // nobody
+        check(NavGuard.verdict(0, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.CLEAR, "no zombie: the walk goes on");
+        // four zombies dead ahead at 8 tiles: not yet
+        for (int i = 0; i < 4; i++) {
+            dist[i] = 8f;
+            cos[i] = 0.9f;
+        }
+        check(NavGuard.verdict(4, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.CLEAR, "four zombies 8 tiles ahead: still walking (the guard is for 4 tiles)");
+        // ...at 3.9 tiles ahead: stop
+        for (int i = 0; i < 4; i++) {
+            dist[i] = 3.9f;
+        }
+        check(NavGuard.verdict(4, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.PAIR_CLOSE, "four zombies 3.9 tiles ahead stop the walk (gen 31 walked on into seven)");
+        // one at 3.9 ahead is not enough, one at 2.1 is
+        check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.CLEAR, "a single zombie 3.9 tiles ahead: keep walking");
+        dist[0] = 2.1f;
+        check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.ONE_CLOSE, "a single zombie 2.1 tiles off stops the walk");
+        dist[0] = 2.3f;
+        check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.CLEAR, "a single zombie 2.3 tiles off does not");
+        // behind us, not closing: two at 3 tiles do not count; closing in they do
+        for (int i = 0; i < 2; i++) {
+            dist[i] = 3f;
+            cos[i] = -0.8f;
+            closing[i] = 0f;
+        }
+        check(NavGuard.verdict(2, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.CLEAR, "two zombies 3 tiles behind and not closing: not ahead, not coming");
+        closing[0] = 0.6f;
+        closing[1] = 0.5f;
+        check(NavGuard.verdict(2, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.PAIR_CLOSE, "the same two closing in at 0.5 tiles/s stop the walk");
+        // fallen, crawling, behind a window: do not count
+        prone[0] = true;
+        prone[1] = true;
+        check(NavGuard.verdict(2, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.CLEAR, "fallen zombies are no threat to a walk");
+        prone[0] = false;
+        prone[1] = false;
+        dist[0] = 1.0f;
+        window[0] = true;
+        check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.CLEAR, "a zombie 1 tile away on the far side of a window of the safehouse never trips the guard");
+        climbing[0] = true;
+        check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.ONE_CLOSE, "...unless it is already climbing in");
+        climbing[0] = false;
+        window[0] = false;
+        crawling[0] = true;
+        dist[0] = 2.0f;
+        check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.CLEAR, "a crawler 2 tiles off is slow: no stop");
+        dist[0] = 1.4f;
+        check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.ONE_CLOSE, "a crawler within its 1.5 bite range stops the walk");
+
+        // bleeding: gen 30 07:00:56 walked eleven seconds with a bitten neck
+        check(NavGuard.hurt(2, 1, 99f, 100f), "a new bleeding part during the walk ends it");
+        check(!NavGuard.hurt(1, 1, 99f, 100f), "the same wounds as at the start: no new reason");
+        check(NavGuard.hurt(1, 1, 90f, 100f), "ten health lost since the start ends the walk even without a new wound");
+        check(!NavGuard.hurt(0, 0, 100f, 100f), "a healthy walk is left alone");
+    }
+
+    /** gen 32, 07:19:04-07:19:06: two zombies pushed over, two tiles of retreat, "peeled", then the character bled to death. gen 31: peeled after 2 tiles, turned back. */
+    private static void finalSoakPeelCalm() {
+        check(Tactics.peelCalmDistance(false, false) == 6.5f, "an unhurt retreat is over at 6.5 tiles");
+        check(Tactics.peelCalmDistance(true, false) == 7.5f, "a bleeding one needs 7.5 tiles outdoors (the 4-5 s of a dressing)");
+        check(Tactics.peelCalmDistance(true, true) == 6.0f, "...6 indoors, where walls and shut doors have already taken the rest out");
+        check(!Tactics.peelCalm(2.1f, Tactics.peelCalmDistance(true, false)), "a fallen zombie 2.1 tiles away (it gets up) is not a calm");
+        check(!Tactics.peelCalm(7.4f, Tactics.peelCalmDistance(true, false)), "7.4 tiles is not enough for a bleeding character");
+        check(Tactics.peelCalm(7.6f, Tactics.peelCalmDistance(true, false)), "7.6 tiles is");
+        check(!Tactics.peelCalm(6.4f, Tactics.peelCalmDistance(false, false)), "6.4 tiles is not enough for an unhurt one");
+        check(Tactics.peelCalm(Float.POSITIVE_INFINITY, Tactics.peelCalmDistance(true, false)), "nobody reachable at all is a calm");
+        check(Tactics.peelApproaching(7.0f, 8.0f), "the nearest zombie that came a tile closer since the calm began starts it over");
+        check(!Tactics.peelApproaching(7.9f, 8.0f), "0.1 tiles closer is noise");
+        check(!Tactics.peelApproaching(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY), "nobody there: nothing approaches");
     }
 }

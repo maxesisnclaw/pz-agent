@@ -51,7 +51,7 @@ import { chooseFence, pickOpenDirection } from "./terrain";
 import { shortFn } from "./interact-view";
 import { containerFreeWeight, isFluidContainer, isFloorContainer, isUsableBandage, isVehicleContainer } from "./items";
 import { LiveMonitor, PAIR_RADIUS, SIGHT_RADIUS, snapshotOf, type LiveEvent } from "./live-monitor";
-import { bleedingParts, huntersWithin, inSafehouse, isWalledOff, untreatedWounds, zombiesWithin } from "./world";
+import { bleedingParts, huntersWithin, inSafehouse, isShutOut, isWalledOff, untreatedWounds, zombiesWithin } from "./world";
 
 export const DEFAULT_PLAN_POLL_MS = 250;
 
@@ -167,6 +167,8 @@ const NAV_FAIL_WORDS: Record<string, string> = {
   player_unloaded: "脚下的地图还没加载",
   timeout: "走了很久还没走到",
   aborted_zombie: "旁边有僵尸太近，走路中止了",
+  bleed_new: "走路时身上新添了伤、开始流血，已经停下，要先脱身止血",
+  blocked_by_zombies: "前面（或身边）有僵尸逼近，已经停下，没往尸群里走",
   stalled: "半路被卡在一个路点上过不去",
   stuck: "原地没挪动，前面多半被堵死了",
 };
@@ -185,10 +187,21 @@ const LOST_WORDS: Record<string, string> = {
   not_installed: "小脑还没装上",
   cerebellum_faulted: "小脑组件出错退出了",
 };
-/** A bandage while thinking is only done with nothing standing within this reach of the character (a bite lands inside it). */
-export const BANDAGE_SAFE_RADIUS = 2.5;
+/**
+ * A bandage while thinking is only done with nothing standing this close (soak-v2-final gen 32: "dressed" with a hunter at 2.5 tiles, or
+ * deferred four times in a row because a zombie stood at hand, and the character bled out). A dressing takes 4-5 s and a walker closes 4-5
+ * tiles in that time, so the bleeding character is first pulled away to this distance (the bridge's peel_retreat for a bleeding character
+ * ends at 7.5), and only then are all the wounds dressed.
+ */
+export const BANDAGE_SAFE_RADIUS = 7;
+/** ...unless the hunters keep up through `BLEED_PEEL_ROUNDS` retreats: then nothing within bite reach is enough (a dressing at 3 tiles beats bleeding out). */
+export const BANDAGE_REACH_RADIUS = 2.5;
+const BLEED_PEEL_ROUNDS = 3;
+/** Bleeding with a dressing in the pack ahead of a fight: how many retreat / dress rounds and how long before the fight goes ahead anyway. */
+const BLEED_FIRST_ROUNDS = 8;
+const BLEED_FIRST_MS = 60_000;
 /** A dressing under way is dropped (and the body backs off) the moment a standing zombie is this close: a bite lands there, and a dressing takes seconds. */
-export const BANDAGE_ABORT_RADIUS = 1.6;
+export const BANDAGE_ABORT_RADIUS = 2.4;
 /** How long a window a step opened stays up after the step's own work is done, so a viewer can read it. */
 export const PANEL_DWELL_MS = 2_000;
 /** What one step may wait for a queued menu action or a craft to run out. */
@@ -348,6 +361,9 @@ export class DagExecutor {
   private currentNodeId: string | null = null;
   private hitEvent: DagEvent | null = null;
   private thinking = false;
+  private bleedPeelRounds = 0;
+  /** The last dressing round found nothing to dress with: the thinking gap stops waiting for the wound to close. */
+  private dressingFailed = false;
   private whileThinking: WhileThinkingAction | null = null;
   private triggerNote: string | null = null;
   /** Bumped by every load/stop: any loop or action holding an older number is stale and must fall silent. */
@@ -424,6 +440,7 @@ export class DagExecutor {
   /** Take over with a fresh plan: whatever the body was doing is stopped, and the first step starts at once. */
   load(plan: CompiledPlan): void {
     this.generation += 1;
+    this.bleedPeelRounds = 0;
     this.nodeAbort?.abort();
     this.whileAbort?.abort();
     // The body keeps its hand across a plan swap when the new plan's first step walks or fights too (it replaces the order in
@@ -632,7 +649,11 @@ export class DagExecutor {
         // path, nothing to flee from) waits a beat so the loop never spins on the bridge.
         // A dressing in the gap is held to the same rule (soak-v2 gen 20: the deferred dressing sprinted for one second, the next
         // bite ended that, and the body stood bitten for twelve seconds until the plan came); bandageNow decides each round.
-        while ((whileThinking === "kite_away" || whileThinking === "kite_sprint" || whileThinking === "bandage_now") && !abort.signal.aborted && generation === this.generation && (await this.stillHunted())) {
+        // A bleeding character is not let go either while the wound is still open and a dressing is in the pack, hunters in sight or not: the
+        // retreat that got it clear is the first half of bandage_now, the dressing is the second (the soak-v2-final gen 32 loop ended with the
+        // pack out of sight and the wound undressed).
+        this.dressingFailed = false;
+        while ((whileThinking === "kite_away" || whileThinking === "kite_sprint" || whileThinking === "bandage_now") && !abort.signal.aborted && generation === this.generation && ((await this.stillHunted()) || (whileThinking === "bandage_now" && (await this.stillBleeding())))) {
           const roundStart = this.clock.now();
           await this.runWhileThinking(whileThinking, abort.signal);
           if (this.clock.now() - roundStart < KITE_MIN_ROUND_MS) await this.clock.sleep(KITE_MIN_ROUND_MS, abort.signal).catch(() => undefined);
@@ -667,16 +688,21 @@ export class DagExecutor {
       while (!over && !abort.signal.aborted && generation === this.generation) {
         await this.clock.sleep(this.pollMs, abort.signal).catch(() => undefined);
         if (over || abort.signal.aborted || generation !== this.generation) break;
-        if (!(await this.stillHunted())) continue;
+        const hunted = await this.stillHunted();
+        // A wound that opens while the body waits for the plan (a bite on the way out of a fight, glass) is not left to bleed for the
+        // model's 10-20 s either: with a dressing in the pack the wait is the bandage_now protocol (pull away, then dress).
+        const bleeding = !hunted && (await this.stillBleeding());
+        if (!hunted && !bleeding) continue;
+        const roundAction: WhileThinkingAction = hunted ? action : "bandage_now";
         const roundStart = this.clock.now();
-        this.log("plan_guard", { action });
-        this.whileThinking = action;
+        this.log("plan_guard", { action: roundAction });
+        this.whileThinking = roundAction;
         try {
-          await this.runWhileThinking(action, abort.signal);
+          await this.runWhileThinking(roundAction, abort.signal);
         } catch {
           // the answer failing changes nothing: the next poll looks again
         }
-        if (this.whileThinking === action) this.whileThinking = null;
+        if (this.whileThinking === roundAction) this.whileThinking = null;
         if (this.clock.now() - roundStart < KITE_MIN_ROUND_MS) await this.clock.sleep(KITE_MIN_ROUND_MS, abort.signal).catch(() => undefined);
       }
     } finally {
@@ -1146,47 +1172,134 @@ export class DagExecutor {
    */
   private async bandageNow(signal: AbortSignal): Promise<void> {
     const state = await this.state(signal);
-    if (this.standingInReach(state, BANDAGE_SAFE_RADIUS)) {
+    const bleeding = bleedingParts(state).length > 0;
+    // Stopping the blood outranks everything (soak-v2-final gen 32: bandage_now was deferred four times in a row "because a zombie stood
+    // at hand" and the character bled out at 3.2 hp/s). With a dressing in the pack the body is first pulled away from every walker to the
+    // safe dressing distance - the bridge's retreat for a bleeding character is over only at 7.5 tiles - and only then are all the wounds
+    // dressed in one go. A hunter that keeps up through BLEED_PEEL_ROUNDS retreats no longer holds it back unless it is within bite reach.
+    if (bleeding && this.standingInReach(state, BANDAGE_SAFE_RADIUS) && (await this.carriesDressing())) {
+      const close = this.standingInReach(state, BANDAGE_REACH_RADIUS);
+      if (close || this.bleedPeelRounds < BLEED_PEEL_ROUNDS) {
+        this.bleedPeelRounds += 1;
+        this.log("plan_bandage_now_deferred", { reason: "hunter within the safe dressing distance: pull away first", round: this.bleedPeelRounds, close });
+        await this.kite(KITE_SPRINT_DISTANCE, signal);
+        return;
+      }
+    } else if (bleeding && this.standingInReach(state, BANDAGE_REACH_RADIUS)) {
+      // nothing to dress with: no use in standing still next to a zombie either
       this.log("plan_bandage_now_deferred", { reason: "zombie within reach" });
       await this.kite(KITE_SPRINT_DISTANCE, signal);
       return;
     }
-    await this.releaseBody("while_bandage");
-    if (bleedingParts(state).length === 0) {
-      // nothing left to dress: whatever is still coming for the character is what the body answers (suspend calls this again)
-      if (await this.stillHunted()) await this.kite(KITE_DISTANCE, signal);
+    const result = await this.dressWounds(signal);
+    if (result === "bite") {
+      await this.kite(KITE_SPRINT_DISTANCE, signal);
       return;
     }
-    let dressed = false;
-    for (let attempt = 0; attempt < 2 && !dressed; attempt++) {
-      try {
-        await this.bridge.bandage();
-        dressed = true;
-      } catch (error) {
-        if (notInGame(error)) throw new AbortedError();
-        if (httpCode(error) !== "missing_supplies" || attempt > 0) break;
-        // a spare garment in the pack can be torn in a second; nothing worn or lying around is touched here
-        const ripped = await this.ripClothing(undefined, signal, { allowEquipped: false }).catch(() => null);
-        if (!ripped?.ok) break;
-      }
-    }
-    if (dressed) {
-      const waited = await this.waitDressing(signal, 8_000).catch(() => "done" as const);
-      if (waited === "bite") {
-        this.log("plan_bandage_now_interrupted", {});
-        await this.kite(KITE_SPRINT_DISTANCE, signal);
-        return;
-      }
-      this.log("plan_bandage_now_done", {});
-    } else {
-      this.log("plan_bandage_now_none", {});
+    if (result === "none" || result === "clean") {
+      // nothing left to dress (or nothing to dress with): whatever is still coming for the character is what the body answers (suspend calls this again)
       if (await this.stillHunted()) await this.kite(KITE_DISTANCE, signal);
     }
   }
 
-  /** A standing zombie that can bite from where it is, within `radius` of the character (one on the ground, or behind a wall, does not count). */
+  /**
+   * Dresses every bleeding wound with what the character carries, one `/action/bandage` after the other until none is left bleeding
+   * (it queues a dressing for each wound it has a bandage for; the wounds without one are torn rags for next). Returns `clean` when nothing
+   * bled to begin with, `done` when the wounds are dressed, `bite` when a standing zombie came inside bite reach and the dressing was dropped,
+   * `none` when there was nothing to dress with.
+   */
+  private async dressWounds(signal: AbortSignal): Promise<"clean" | "done" | "bite" | "none"> {
+    await this.releaseBody("while_bandage");
+    let any = false;
+    for (let round = 0; round < 3; round++) {
+      const state = await this.state(signal);
+      if (bleedingParts(state).length === 0) return any ? "done" : "clean";
+      if (this.standingInReach(state, BANDAGE_ABORT_RADIUS)) return "bite";
+      let dressed = false;
+      for (let attempt = 0; attempt < 2 && !dressed; attempt++) {
+        try {
+          await this.bridge.bandage();
+          dressed = true;
+        } catch (error) {
+          if (notInGame(error)) throw new AbortedError();
+          if (httpCode(error) !== "missing_supplies" || attempt > 0) break;
+          // a spare garment in the pack can be torn in a second; nothing worn or lying around is touched here
+          const ripped = await this.ripClothing(undefined, signal, { allowEquipped: false }).catch(() => null);
+          if (!ripped?.ok) break;
+        }
+      }
+      if (!dressed) {
+        this.log("plan_bandage_now_none", {});
+        this.dressingFailed = true;
+        return any ? "done" : "none";
+      }
+      const waited = await this.waitDressing(signal, 8_000).catch(() => "done" as const);
+      if (waited === "bite") {
+        this.log("plan_bandage_now_interrupted", {});
+        return "bite";
+      }
+      any = true;
+    }
+    this.log("plan_bandage_now_done", {});
+    this.bleedPeelRounds = 0;
+    return "done";
+  }
+
+  /** The wound is still open and there is something to dress it with (and the last round did not find otherwise). */
+  private async stillBleeding(): Promise<boolean> {
+    if (this.dressingFailed) return false;
+    try {
+      return bleedingParts(await this.bridge.state()).length > 0 && (await this.carriesDressing());
+    } catch {
+      return false;
+    }
+  }
+
+  /** A bandage, a clean rag or a spare garment that can be torn into rags is in the pack (equipped clothing does not count). */
+  private async carriesDressing(): Promise<boolean> {
+    const inventory = await this.bridge.inventory().catch(() => null);
+    return inventory !== null && inventory.items.some((item) => isUsableBandage(item) || (!item.equipped && item.rippable !== undefined));
+  }
+
+  /**
+   * Ahead of a fight order (clear_pocket, lure_to_fence, hold_doorway): a character that bleeds and has a dressing stops the blood first -
+   * pulled away to the safe dressing distance, then every wound dressed - instead of fighting on bleeding (soak-v2-final gen 32: a new plan
+   * went straight to lure_to_fence with 3.2 hp/s going out). Returns the words to put in front of the step's own note ("" = nothing
+   * bled, or there was nothing to stop it with and the fight goes ahead as it always did).
+   */
+  private async stanchBeforeFight(stance: string, signal: AbortSignal): Promise<string> {
+    const first = await this.state(signal);
+    if (bleedingParts(first).length === 0 || !(await this.carriesDressing())) return "";
+    this.log("plan_bleed_first", { stance, bleeding: bleedingParts(first).length });
+    const startedAt = this.clock.now();
+    let peels = 0;
+    for (let round = 0; round < BLEED_FIRST_ROUNDS && this.clock.now() - startedAt < BLEED_FIRST_MS; round++) {
+      const state = await this.state(signal);
+      if (bleedingParts(state).length === 0) break;
+      if (this.standingInReach(state, BANDAGE_SAFE_RADIUS) && (peels < BLEED_PEEL_ROUNDS || this.standingInReach(state, BANDAGE_REACH_RADIUS))) {
+        peels += 1;
+        await this.kite(KITE_SPRINT_DISTANCE, signal);
+        continue;
+      }
+      const result = await this.dressWounds(signal);
+      if (result === "bite") {
+        await this.kite(KITE_SPRINT_DISTANCE, signal);
+        continue;
+      }
+      if (result === "none") break;
+    }
+    await this.releaseBody("bleed_first_done");
+    const left = bleedingParts(await this.state(signal)).length;
+    return left === 0 ? "（身上在流血，已经先拉开、把伤口包好了才动手）" : `（身上在流血，已经先拉开并尽力包扎过一轮，还有 ${left} 处没止住，才动手）`;
+  }
+
+  /**
+   * A standing zombie that can come at the character from within `radius`: one that hunts it (or is closer than 3.5 tiles whatever it is doing),
+   * is not on the ground and is not shut out behind a wall or a shut door. (`meleeReachable` is not the test: it only says a blow at the zombie's
+   * square would land, which is inside the weapon's 1.25 tiles - a hunter 6 tiles off is the one a dressing has to be done away from.)
+   */
   private standingInReach(state: PlayerState, radius: number): boolean {
-    return zombiesWithin(state, radius).some((zombie) => zombie.knockedDown !== true && (zombie.meleeReachable ?? (state.isOutside || zombie.sameBuilding !== false)));
+    return zombiesWithin(state, radius).some((zombie) => zombie.knockedDown !== true && !isShutOut(state, zombie) && (zombie.targetsPlayer === true || zombie.distance < 3.5));
   }
 
   /** `waitIdle` for a dressing in the thinking gap: ends early, the queued action stopped, when a standing zombie comes within bite reach. */
@@ -1555,6 +1668,12 @@ export class DagExecutor {
         return { ok: true, note: `${words.arrived}${tail}` };
       }
       case "failed": {
+        // the walk was stopped by the cerebellum's own guard (bridge 0.7.0): they are the plan's own events, not a broken route
+        if (end.reason === "bleed_new") return { ok: false, event: "bleeding", code: "nav_bleed_new", note: `${words.what}走到半路身上新添了伤、开始流血，已经停下（没有顶着流血接着走）：先脱身再止血` };
+        if (end.reason === "blocked_by_zombies") {
+          const near = end.state.pocket?.live ?? end.state.pocket?.standing ?? 2;
+          return { ok: false, event: near >= 2 ? "zombie_2plus" : "zombie_1", code: "nav_blocked_by_zombies", note: `${words.what}走到半路前面（或身边）有 ${near >= 2 ? "两只以上" : "一只"}僵尸逼近，已经停下（没往里闯）：换个方向，或先拉开、关门` };
+        }
         const text = NAV_FAIL_WORDS[end.reason] ?? "走路没成";
         return { ok: false, event: "blocked", code: NAV_BLOCKED_CODES.has(end.reason) ? end.reason : `nav_${end.reason}`, note: `${words.what}没走成：${text}` };
       }
@@ -1583,6 +1702,8 @@ export class DagExecutor {
         return { ok: false, event: "zombie_2plus", code: "fuse_crowd", note: `围上来的僵尸太多（${end.reason.replace(/^too_many:?/, "") || "多"} 只贴脸），小脑已经开始脱战，别硬接` };
       case "blocked":
         return { ok: false, event: "blocked", code: "fuse_blocked", note: "被围在原地退不开了，小脑在拼着推开，快换办法" };
+      case "stalled":
+        return { ok: false, event: "blocked", code: "fuse_no_progress", note: "打了十几秒，一只也没倒、也没扣掉多少血（僵尸血厚扣不动，或被反复打晕在原地），小脑已经停手脱战，别在原地空耗耐力：换武器、换位置，或拉开走人" };
       case "trapped":
         return { ok: false, event: "blocked", code: "fuse_trapped", note: "在屋里被僵尸堵住、3 秒没挪动几步，小脑已经改成近身推开清缺口，别再让它绕圈；换办法（打倒挡路的、翻窗、关门挡）" };
     }
@@ -1750,6 +1871,12 @@ export class DagExecutor {
    * around for a moment, when a retreat is clear, or when a fuse blows — and the plan's own branch answers the fuse.
    */
   private async combat(action: Extract<DagAction, { type: "combat" }>, signal: AbortSignal): Promise<ActionOutcome> {
+    const first = action.stance === "peel_retreat" ? "" : await this.stanchBeforeFight(action.stance, signal);
+    const outcome = await this.combatRun(action, signal);
+    return first ? { ...outcome, note: `${first}${outcome.note}` } : outcome;
+  }
+
+  private async combatRun(action: Extract<DagAction, { type: "combat" }>, signal: AbortSignal): Promise<ActionOutcome> {
     const order = await this.combatOrder(action);
     if ("blocked" in order) return order.blocked;
     if (action.stance !== "peel_retreat") await this.ensureWeapon(signal);

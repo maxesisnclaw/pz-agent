@@ -312,14 +312,14 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
     expect(bridge.player.injuries.some((injury) => injury.bleeding)).toBe(true);
   });
 
-  test("a hunter in sight but out of reach while the wound is dressed: the dressing is done first, then the body backs off for as long as it still hunts", async () => {
+  test("a hunter in sight beyond the safe dressing distance while the wound is dressed: the dressing is done first, then the body backs off for as long as it still hunts", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [dressing()];
     bridge.cerebellum.peelLeavesZombies = false;
     exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
     await sleep(20);
     bridge.player.injuries = bleeding;
-    bridge.setZombies([{ id: 9, distance: BANDAGE_SAFE_RADIUS + 3, targetsPlayer: true, meleeReachable: true }]);
+    bridge.setZombies([{ id: 9, distance: BANDAGE_SAFE_RADIUS + 1, targetsPlayer: true, meleeReachable: true }]);
     await until(() => wakes.length > 0, 1_500, "the wake");
     await until(() => bridge.player.injuries.every((injury) => !injury.bleeding), 1_500, "the wound dressed");
     await until(() => bridge.cerebellum.adopted.filter((order) => order.stance === "peel_retreat").length >= 2, 3_000, "the body backing off after the dressing");

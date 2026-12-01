@@ -402,6 +402,23 @@ bridge 0.7.0   Cerebellum: BridgeInputComponent each rendered frame · edge-sema
   `/overlay` shows `.cl-card` in the danmaku card's slot (right above the AI card, 760 px, right-aligned): up for the first 25 s after the daemon started and for 20 s of every 15 minutes, never while a danmaku reply is showing;
   `?preview=1&changelog=1` holds it for a screenshot.
 
+### Bleeding outranks fighting, and a walk the body ended is an event (soak-v2-final gens 30-32)
+
+* **`bandage_now` is "pull away, then dress everything"** (`dag-executor.ts`: `bandageNow`, `dressWounds`, `stanchBeforeFight`). With a dressing in the pack (a bandage, a clean rag, or a
+  spare garment that can be torn: `carriesDressing`) and a hunter - standing, hunting the character or closer than 3.5 tiles, not shut out behind a wall - within
+  `BANDAGE_SAFE_RADIUS` (7 tiles), the round is a `peel_retreat` (the bridge ends a bleeding character's retreat only at 7.5 tiles from every reachable zombie, fallen ones
+  included), and only the next round dresses: `/action/bandage` queues a dressing for every bleeding wound it has a bandage for, rags are torn for the rest, up to three rounds
+  until nothing bleeds. A hunter that keeps up through `BLEED_PEEL_ROUNDS` (3) retreats no longer holds the dressing back unless it is within `BANDAGE_REACH_RADIUS` (2.5); a dressing
+  under way is dropped when a hunter comes within `BANDAGE_ABORT_RADIUS` (2.4). The thinking gap keeps going while the wound is open and a dressing is in the pack, hunters in sight or
+  not (`stillBleeding`), so the retreat is never the last thing a bleeding character does.
+* **A fight step is held back for it**: a `combat` step of any stance but `peel_retreat` first runs the same protocol when the character bleeds and carries a dressing, and the
+  step's note starts with what was done ("身上在流血，已经先拉开、把伤口包好了才动手"): the model that wrote `lure_to_fence` on a bleeding character hears about it in the result (event `plan_bleed_first`).
+* **`body.ts`**: a `peel_retreat` order is never reported as a fuse, except `trapped_indoors`: the bridge's `combat.fused` flag stays set until the next order is configured, so every re-posted
+  retreat of a bleeding character used to "fuse" at once (four deferrals in a second) and never got anywhere. `no_progress` (the bridge's stalled-fight fuse) is the fuse kind `stalled`: the step is
+  `blocked` with `fuse_no_progress`.
+* **Navigation guards reach the plan as events** (`navOutcome`): `bleed_new` (a new bleeding wound or 4 health lost during a walk) -> `bleeding` (the default answer is `bandage_now`), `blocked_by_zombies`
+  (two standing zombies within 4 tiles ahead or closing, or one within 2.2) -> `zombie_2plus` / `zombie_1` by the pocket's live count - never a plain `blocked`.
+
 ## Control surface (`0.0.0.0:18899`, `Authorization: Bearer <PZ_CONTROL_TOKEN>`)
 
 | route | effect |

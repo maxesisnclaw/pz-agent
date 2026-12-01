@@ -11,6 +11,8 @@ final class Tactics {
     static final int LOS_OPEN = 0;
     static final int LOS_DOOR = 1;
     static final int LOS_WALL = 2;
+    /** A (closed) window between the two: the zombie is seen and in the pocket, but it cannot walk through (the navigation guard ignores it). */
+    static final int LOS_WINDOW = 3;
 
     /** A shut door between the two squares hides a zombie from the pocket only beyond this distance (zombies open doors). */
     static final float DOOR_KEEP = 1.8f;
@@ -81,5 +83,50 @@ final class Tactics {
      */
     static boolean harvestFirst(boolean hasStanding, boolean hasProne, int liveCount, boolean waitExpired) {
         return hasStanding && hasProne && (liveCount == 0 || waitExpired);
+    }
+
+    // ---- soak-v2-final 06:53:29 / 07:00:09: the stun-lock at the edge of reach ----------------------------------------------
+
+    /** A standing zombie in a hit reaction this far off (or farther) cannot bite before it recovers. */
+    static final float REEL_SAFE = 1.0f;
+
+    /** Every live zombie is stunned in its hit reaction and out of bite reach: the fallen ones can be finished meanwhile. */
+    static boolean liveAllStunned(int liveCount, int liveReeling, float nearestLive) {
+        return liveCount > 0 && liveReeling == liveCount && nearestLive >= REEL_SAFE;
+    }
+
+    /**
+     * {@link #harvestFirst(boolean, boolean, int, boolean)} plus the stunned case. Found live (verify-fixes2, B42.22.2): a zombie
+     * 1.26 tiles off stayed in its hit reaction for 10 s and more while every crowbar swing took 0.05-0.3 health off it and
+     * kept it stunned; the fallen zombie under the character's feet, which a floor blow takes 0.3-2.5 off, waited the whole time because the
+     * standing branch owns the frame.
+     */
+    static boolean harvestFirst(boolean hasStanding, boolean hasProne, int liveCount, boolean waitExpired, boolean allStunned) {
+        return hasStanding && hasProne && (liveCount == 0 || waitExpired || allStunned);
+    }
+
+    // ---- peel_retreat: how far is far enough (soak-v2-final gens 31 and 32) ---------------------------------------------------
+
+    /** Every reachable zombie (standing, crawling or fallen: a fallen one gets up) must be farther than this for a retreat to call itself over. */
+    static final float PEEL_CALM_DIST = 6.5f;
+    /** ...a bleeding character needs the whole window of a dressing (4-5 s): farther. */
+    static final float PEEL_CALM_DIST_BLEEDING = 7.5f;
+    /** ...unless it is inside a building and no reachable zombie is within this (walls and shut doors already took the rest out). */
+    static final float PEEL_CALM_DIST_BLEEDING_INDOORS = 6.0f;
+    /** The nearest zombie that comes this much closer than when the calm began starts the calm over. */
+    static final float PEEL_CALM_APPROACH = 0.35f;
+    /** How long it has to stay that way (seconds). */
+    static final float PEEL_CALM_SECONDS = 1.5f;
+
+    static float peelCalmDistance(boolean bleeding, boolean indoors) {
+        return bleeding ? (indoors ? PEEL_CALM_DIST_BLEEDING_INDOORS : PEEL_CALM_DIST_BLEEDING) : PEEL_CALM_DIST;
+    }
+
+    static boolean peelCalm(float nearestAny, float calmDist) {
+        return nearestAny > calmDist;
+    }
+
+    static boolean peelApproaching(float nearestAny, float referenceDist) {
+        return nearestAny < referenceDist - PEEL_CALM_APPROACH;
     }
 }

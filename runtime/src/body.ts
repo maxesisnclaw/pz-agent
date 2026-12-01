@@ -36,8 +36,8 @@ export interface BodyTiming {
 
 export const DEFAULT_BODY_TIMING: BodyTiming = { ttlMs: 12_000, renewMs: 4_000, pollMs: 250, pendingMs: 4_000, calmMs: 1_500, emptyMs: 900, idleMs: 4_000 };
 
-/** The cerebellum's own fuses, in the words the plan's events use: stamina → low_endurance, crowd → zombie_2plus, bleeding → bleeding. */
-export type FuseKind = "stamina" | "crowd" | "bleeding" | "blocked" | "trapped";
+/** The cerebellum's own fuses, in the words the plan's events use: stamina → low_endurance, crowd → zombie_2plus, bleeding → bleeding, no_progress → a blocked fight. */
+export type FuseKind = "stamina" | "crowd" | "bleeding" | "blocked" | "trapped" | "stalled";
 
 export function fuseKindOf(reason: string): FuseKind | null {
   if (reason === "stamina") return "stamina";
@@ -45,6 +45,7 @@ export function fuseKindOf(reason: string): FuseKind | null {
   if (reason.startsWith("too_many")) return "crowd";
   if (reason === "retreat_blocked") return "blocked";
   if (reason === "trapped_indoors") return "trapped";
+  if (reason === "no_progress") return "stalled";
   return reason ? "blocked" : null;
 }
 
@@ -219,7 +220,11 @@ export class BodyLink {
         check();
       }
       if (intent.kind === "combat") {
-        const fuse = state.combat?.fused === true && (seen || released) ? state.combat.fuseReason : "";
+        let fuse = state.combat?.fused === true && (seen || released) ? state.combat.fuseReason : "";
+        // A retreat is the answer to a fuse, never its victim (soak-v2-final gen 32: the fuse flag of a bleeding retreat stays set until the
+        // next order is configured, so every re-posted peel_retreat "fused" again at once, four times in a second, and the body never
+        // got far enough away to dress the wound). Only the one thing a retreat cannot do by itself is still news: trapped indoors.
+        if (fuse && intent.stance === "peel_retreat" && fuseKindOf(fuse) !== "trapped") fuse = "";
         if (fuse) {
           const kind = fuseKindOf(fuse) ?? "blocked";
           this.log("body_fuse", { fuse: kind, reason: fuse });

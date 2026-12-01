@@ -88,6 +88,15 @@ public final class Cerebellum {
     private long humanTakeovers;
     private String navAnnounced = "";
 
+    // ---- navigation guards (soak-v2-final gens 30 and 31) ----
+    private boolean navBleedGuard = true;
+    private boolean navThreatGuard = true;
+    private int navBleedBase;
+    private float navHealthBase;
+    private final float[] navCos = new float[Threats.MAX];
+    private final float[] navClosing = new float[Threats.MAX];
+    private int navInterrupts;
+
     private Cerebellum() { }
 
     public void setLegacyStopper(Runnable stopper) {
@@ -367,7 +376,7 @@ public final class Cerebellum {
             return;
         }
 
-        threats.scan(player, t0, frame, 12f);
+        threats.scan(player, t0, frame, 15f);
         long c0 = System.nanoTime();
         int flags = 0;
         long navSlice = 0;
@@ -383,7 +392,12 @@ public final class Cerebellum {
             }
             case Intent.NAVIGATE -> {
                 h.clear();
-                nav.step(player, h, threats, t0, tel, frame);
+                String stop = navGuard(player, frame);
+                if (stop != null) {
+                    nav.interrupt(stop);
+                } else {
+                    nav.step(player, h, threats, t0, tel, frame);
+                }
                 navSlice = System.nanoTime() - c0;
                 if (!nav.active()) {
                     tel.event(frame, "nav_" + nav.status, nav.verb + ": " + nav.reason + " " + Json.stringify(nav.describe()));
@@ -404,6 +418,50 @@ public final class Cerebellum {
             combat.degraded = true;
             tel.event(frame, "degraded", "frameStep over 3 ms for 30 frames: retreat look-ahead slowed down");
         }
+    }
+
+    /**
+     * The two guards of a navigation order, run before every step of it. Fresh bleeding (or a real loss of health) since the order was
+     * adopted ends the walk at once as {@code bleed_new}: gen 30 walked eleven seconds into a house with a bitten neck losing 3.7 hp/s.
+     * Two standing zombies within 4 tiles (ahead of the walk or closing in), or one within 2.2, end it as {@code blocked_by_zombies}:
+     * gen 31 walked into a pack of seven with 4, 5 and 5-7 of them in view on the way. Only zombies the character can be reached by
+     * are in {@link Threats} (walled-off ones and other floors are not), so a zombie behind the wall of the safehouse never trips it.
+     * Returns the reason, or null.
+     */
+    private String navGuard(IsoPlayer player, long frame) {
+        if (navBleedGuard && frame % 3 == 0) {
+            int bleeding = Combat.bleedingParts(player);
+            float hp = player.getBodyDamage().getOverallBodyHealth();
+            if (NavGuard.hurt(bleeding, navBleedBase, hp, navHealthBase)) {
+                navInterrupts++;
+                tel.event(frame, "bleed_new", "navigate/" + intent.stance + ": bleeding/bitten parts " + navBleedBase + " -> " + bleeding
+                        + ", health " + Math.round(navHealthBase) + " -> " + Math.round(hp) + ": walk interrupted");
+                return "bleed_new";
+            }
+        }
+        if (navThreatGuard && threats.n > 0 && nav.active()) {
+            float px = player.getX();
+            float py = player.getY();
+            float hx = nav.headingX(px, py);
+            float hy = nav.headingY(px, py);
+            for (int i = 0; i < threats.n; i++) {
+                float d = Math.max(0.05f, threats.dist[i]);
+                float rx = threats.x[i] - px;
+                float ry = threats.y[i] - py;
+                navCos[i] = (hx != 0f || hy != 0f) ? (rx * hx + ry * hy) / d : 0f;
+                navClosing[i] = -(threats.vx[i] * rx + threats.vy[i] * ry) / d;
+            }
+            int verdict = NavGuard.verdict(threats.n, threats.dist, navCos, navClosing, threats.prone, threats.crawling, threats.window, threats.climbing);
+            if (verdict != NavGuard.CLEAR) {
+                navInterrupts++;
+                tel.event(frame, "nav_interrupted_threat", "navigate/" + intent.stance + ": " + (verdict == NavGuard.ONE_CLOSE
+                        ? "a standing zombie within " + NavGuard.ONE_DIST + " tiles (nearest " + Math.round(threats.nearestStanding * 100f) / 100f + ")"
+                        : "two or more standing zombies within " + NavGuard.PAIR_DIST + " tiles ahead or closing") + ": walk interrupted ("
+                        + threats.standingCount + " standing, " + threats.liveCount + " live)");
+                return "blocked_by_zombies";
+            }
+        }
+        return null;
     }
 
     private boolean humanActive() {
@@ -453,6 +511,10 @@ public final class Cerebellum {
                 tel.event(frame, "intent", "combat/" + in.stance + " ttl " + in.ttlMs + " ms");
             }
             case Intent.NAVIGATE -> {
+                navBleedGuard = Intent.flag(in.params, "bleedGuard", true);
+                navThreatGuard = Intent.flag(in.params, "threatGuard", true);
+                navBleedBase = Combat.bleedingParts(player);
+                navHealthBase = player.getBodyDamage().getOverallBodyHealth();
                 boolean ok = nav.begin(player, in, nowNs);
                 tel.event(frame, "intent", "navigate/" + in.stance + " plan=" + (ok ? "started" : nav.reason));
                 if (!ok) {
@@ -654,6 +716,7 @@ public final class Cerebellum {
         out.put("pocket", pocket);
         out.put("combat", combat.stats());
         out.put("navigator", nav.describe());
+        out.put("navGuard", Json.obj("bleed", navBleedGuard, "threat", navThreatGuard, "interrupts", navInterrupts));
         out.put("aimErrDeg", Math.round(aimErrDeg * 10.0) / 10.0);
         out.put("events", tel.eventsSince(Math.max(0, tel.eventSeq() - 24), 24));
         out.put("eventSeq", tel.eventSeq());

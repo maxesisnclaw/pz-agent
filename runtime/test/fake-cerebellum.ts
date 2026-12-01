@@ -88,6 +88,10 @@ export class FakeCerebellum {
   autoFuse = true;
   /** Zombies a peel leaves behind (out of sight) instead of keeping on the character's heels. */
   peelLeavesZombies = true;
+  /** How far behind the character the zombies that keep up stand after a peel (peelLeavesZombies = false). */
+  keepUpDistance = 1.5;
+  /** A fuse flag that stays set on the combat state of a peel order (the real bridge clears `fused` only when the next order is configured). */
+  stickyFuse: string | null = null;
   /** Per-order override of the walk's result; null = it arrives. */
   navPlan: ((intent: CtlIntentView) => NavPlan | null) | null = null;
   /** Buildings with no way in: `enter_building` answers `no_entrance`. */
@@ -208,8 +212,9 @@ export class FakeCerebellum {
     this.navigator = { ...this.navigator, status: "moving", reason: "" };
     this.navTimer = setTimeout(() => {
       if (this.intent !== view) return;
+      // what the walk changed is in the world when it ends, whichever way it ends (a walk stopped by a guard has moved the character too)
+      plan.effect?.();
       if (plan.status === "arrived") {
-        plan.effect?.();
         this.world.refreshDistances();
         this.world.bump();
       }
@@ -364,9 +369,9 @@ export class FakeCerebellum {
     } else {
       // the zombies keep up: they stand on the character's heels again wherever the retreat went
       for (const zombie of player.nearestZombies) {
-        zombie.x = player.x + 1.5;
+        zombie.x = player.x + this.keepUpDistance;
         zombie.y = player.y;
-        zombie.distance = 1.5;
+        zombie.distance = this.keepUpDistance;
       }
     }
     this.world.refreshDistances();
@@ -417,7 +422,7 @@ export class FakeCerebellum {
         nearestStanding: standing.length > 0 ? Math.min(...standing.map((zombie) => zombie.distance)) : null,
         zombies: pocket.slice(0, 6).map((zombie, index) => ({ id: zombie.id ?? index, x: zombie.x, y: zombie.y, dist: zombie.distance, prone: zombie.knockedDown === true })),
       },
-      combat: this.combat,
+      combat: this.stickyFuse !== null && this.intent?.stance === "peel_retreat" ? { ...this.combat, fused: true, fuseReason: this.stickyFuse } : this.combat,
       navigator: this.navigator,
       aimErrDeg: 0,
       events: this.events.slice(-24),
