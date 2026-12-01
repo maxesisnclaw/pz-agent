@@ -80,6 +80,18 @@ export function isUsableBandage(item: GameItem): boolean {
   return item.medical?.canBandage === true && !/Dirty/i.test(item.fullType);
 }
 
+/**
+ * Whether the character can stop a bleeding wound with this item, exactly as `dressWounds` goes about it: a clean dressing it carries
+ * (`/action/bandage`), a carried garment or sheet that is not a favourite (torn first), or - when nothing else is left and the
+ * character is bleeding - a worn garment the bridge would take off and tear (`rippableWorn`, never shoes / bags / hats / favourites).
+ * The script's `hasBandage` is this and nothing else.
+ */
+export function canDressWith(item: GameItem): boolean {
+  if (isUsableBandage(item)) return true;
+  if (item.favorite) return false;
+  return item.equipped ? item.rippableWorn !== undefined : item.rippable !== undefined;
+}
+
 export function containerFreeWeight(container: Pick<WorldContainer, "capacity" | "items">): number {
   const used = container.items.reduce((sum, item) => sum + item.weight, 0);
   return container.capacity - used;

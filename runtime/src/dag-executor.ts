@@ -1275,8 +1275,11 @@ export class DagExecutor {
         } catch (error) {
           if (notInGame(error)) throw new AbortedError();
           if (httpCode(error) !== "missing_supplies" || attempt > 0) break;
-          // a spare garment in the pack can be torn in a second; nothing worn or lying around is touched here
-          const ripped = await this.ripClothing(undefined, signal, { allowEquipped: false }).catch(() => null);
+          // a spare garment in the pack can be torn in a second; failing that, still bleeding with nothing to dress with, the least
+          // valuable garment on the body is taken off and torn (found live 2026-12-01 14:16: a neck wound bled out seconds later with
+          // socks and clothes on, `plan_bandage_now_none` - staying dressed is not worth the life)
+          let ripped = await this.ripClothing(undefined, signal, { allowEquipped: false }).catch(() => null);
+          if (!ripped?.ok && bleedingParts(await this.state(signal)).length > 0) ripped = await this.ripClothing(undefined, signal, { allowEquipped: true }).catch(() => null);
           if (!ripped?.ok) break;
         }
       }
@@ -2252,7 +2255,15 @@ export class DagExecutor {
     // `maxEngaged` itself: those are not news, they are the job. A crowd that is too big, an empty stamina bar or fresh bleeding
     // reach the plan as the cerebellum's own fuse (the step ends with that event), so the plan's branch still decides.
     if (action.type === "combat" && action.stance !== "peel_retreat") return event === "zombie_1" || event === "zombie_2plus" || event === "spotted" || event === "zombie_unaware";
-    if (action.type === "bandage") return event === "bleeding";
+    // A dressing (the `bandage` step, or the plan's own interactive apply-bandage / tear-garment) is not cut by a zombie that has only
+    // been noticed: `spotted` / `zombie_unaware` fire for anything inside 9 tiles (found live 2026-12-01 14:16:44: a formal bandage with the
+    // nearest zombie 8.4 tiles off was cut 1.2 s in by a far `spotted` and the character bled out). A zombie on the character
+    // (`zombie_1` / `zombie_2plus`) still cuts it, and so does any standing one that has come inside `BANDAGE_ABORT_RADIUS`.
+    // Only when the plan left the event on the default hand-over; a branch that jumps to a later step is the author's call.
+    if (action.type === "bandage" || isDressingStep(action)) {
+      if (event === "bleeding" && action.type === "bandage") return true;
+      if ((event === "spotted" || event === "zombie_unaware") && (target === undefined || isAskTarget(target))) return !(this.lastState && this.standingInReach(this.lastState, BANDAGE_ABORT_RADIUS));
+    }
     return false;
   }
 

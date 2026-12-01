@@ -208,13 +208,15 @@ describe("a fight order never starts on a bleeding character that can stop the b
     expect(stances(bridge)).not.toContain("lure_to_fence");
   });
 
-  test("bleeding with nothing to dress with: the fight goes ahead as it always did; a retreat is never held back; nothing bleeding: no detour", async () => {
+  test("bleeding with nothing to dress with: the script pulls away instead of fighting; a retreat is never held back; nothing bleeding: the fight goes ahead", async () => {
     const a = rig();
     a.bridge.player.injuries = bleeding;
     a.bridge.setZombies([hunter(9, 6)]);
     a.exec.load(fightPlan());
     await until(() => stances(a.bridge).length > 0, 2_000, "the order");
-    expect(stances(a.bridge)[0]).toBe("clear_pocket");
+    // 2026-12-01 14:16: with nothing to dress with a fight order met the bridge's bleeding fuse again and again, so the script pulls away instead
+    expect(stances(a.bridge)[0]).toBe("peel_retreat");
+    expect(stances(a.bridge)).not.toContain("clear_pocket");
     expect(a.bridge.called("bandage")).toHaveLength(0);
 
     const b = rig();

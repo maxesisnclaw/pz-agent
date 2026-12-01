@@ -116,6 +116,9 @@ function reflex(snap, mem) {
     return peel(snap, mem, threats);
   }
 
+  // 1b. 流血但没有敷料、也没有能撕的布：身边有威胁就只能脱身（桥端对流血角色会熔断 clear_pocket，绝不落到清口袋那几条）
+  if (snap.bleeding > 0 && !snap.hasBandage && threats.length > 0) return peel(snap, mem, threats);
+
   // 2. 武器坏了且有备用近战武器：趁怪都倒地或拉开距离的空档换上（没有威胁时，计划自己的战斗步骤开打前会换，不用抢占）
   if (snap.weaponBroken && snap.hasSpareWeapon && (threats.length > 0 || snap.planKind === "waiting_plan" || snap.planKind === "idle")) {
     if (threats.length === 0 || near >= 6 || (stand.length === 0 && near >= 2.5) || ((mem.peels || 0) >= 3 && near >= 2.5)) return { type: "equip_spare" };
@@ -149,7 +152,7 @@ function reflex(snap, mem) {
     for (var j = 0; j < threats.length; j++) if (!threats[j].down && !threats[j].crawling && (threats[j].dist <= 9)) live.push(threats[j]);
     var fallenNear = threats.length > live.length && near < 3;
     if (live.length > 0 || fallenNear) {
-      if (live.length <= 2 && healthy && armed) return { type: "combat", stance: "clear_pocket" };
+      if (live.length <= 2 && healthy && armed && snap.bleeding === 0) return { type: "combat", stance: "clear_pocket" };
       return peel(snap, mem, threats);
     }
   }

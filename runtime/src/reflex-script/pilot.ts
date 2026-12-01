@@ -11,7 +11,7 @@
 import { BridgeError } from "../bridge-client";
 import type { BridgeApi, PlayerState } from "../bridge-types";
 import { AbortedError, type Clock, type LogFn } from "../infra";
-import { isUsableBandage } from "../items";
+import { canDressWith } from "../items";
 import { bestMeleeWeapon } from "../skills/combat";
 import type { ReflexRuntime } from "./runtime";
 import { buildSnapshot, type PlanContext, type PreviousTick } from "./snapshot";
@@ -193,7 +193,7 @@ export class ReflexPilot {
     const inventory = await this.options.bridge.inventory().catch(() => null);
     if (!inventory) return this.bag ?? { hasBandage: false, hasSpare: false };
     const spare = bestMeleeWeapon(inventory.items.filter((item) => !item.equipped));
-    this.bag = { at: now, hasBandage: inventory.items.some((item) => isUsableBandage(item) || (!item.equipped && item.rippable !== undefined)), hasSpare: spare !== null };
+    this.bag = { at: now, hasBandage: inventory.items.some(canDressWith), hasSpare: spare !== null };
     return this.bag;
   }
 

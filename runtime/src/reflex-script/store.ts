@@ -129,8 +129,15 @@ export class ReflexStore {
         // a damaged meta file starts over from the factory version (the history files are still there)
       }
     }
+    // The builtin `v0` follows the code: an upgrade that fixed the factory script must not leave the old text on disk as `v0.js`
+    // (the copy a rollback falls back to) or as `active.js` while `v0` is the live version. An evolved `v1+` is never touched.
+    const builtinZero = this.record(0)?.source === "builtin";
+    if (builtinZero && readFileSync(v0, "utf8") !== DEFAULT_SCRIPT_V0) writeAtomic(v0, DEFAULT_SCRIPT_V0);
     const activeFile = join(dir, "active.js");
-    if (existsSync(activeFile)) this.activeText = readFileSync(activeFile, "utf8");
+    if (builtinZero && this.data.activeVersion === 0) {
+      this.activeText = DEFAULT_SCRIPT_V0;
+      if (!existsSync(activeFile) || readFileSync(activeFile, "utf8") !== DEFAULT_SCRIPT_V0) writeAtomic(activeFile, DEFAULT_SCRIPT_V0);
+    } else if (existsSync(activeFile)) this.activeText = readFileSync(activeFile, "utf8");
     else {
       this.activeText = this.sourceOf(this.data.activeVersion) ?? DEFAULT_SCRIPT_V0;
       writeAtomic(activeFile, this.activeText);
