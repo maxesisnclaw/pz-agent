@@ -102,6 +102,8 @@ export class FakeBridge implements BridgeApi {
   seq = 1;
   containerOptionsSeen: ContainersOptions[] = [];
   actionMs = 4;
+  /** > 0: `equipWeapon` is a timed queued action of this length (the real game); 0 = the swap is instant. */
+  equipMs = 0;
   walkMs = 12;
   /** Transfers into these container keys fail the way a full box does. */
   lockedContainers = new Set<string>();
@@ -794,9 +796,15 @@ export class FakeBridge implements BridgeApi {
     const item = this.inventoryItems.find((entry) => entry.id === itemId);
     if (!item) this.http("/action/equip_weapon", "item_not_found", 404);
     if (!item.weapon) this.http("/action/equip_weapon", "not_a_weapon");
-    this.player.equippedWeapon = { id: item.id, name: item.name, fullType: item.fullType, maxDamage: item.weapon.maxDamage ?? 0, maxRange: item.weapon.maxRange ?? 1, condition: item.weapon.condition ?? 100, conditionMax: item.weapon.conditionMax ?? 100, twoHanded: item.weapon.twoHanded ?? false, ranged: item.weapon.ranged ?? false };
-    // the game's melee reach follows the weapon in the hands (`getMaxRange() * getRangeMod()`)
-    this.player.meleeReach = item.weapon.maxRange ?? this.player.meleeReach;
+    const weapon = item.weapon;
+    const swap = (): void => {
+      this.player.equippedWeapon = { id: item.id, name: item.name, fullType: item.fullType, maxDamage: weapon.maxDamage ?? 0, maxRange: weapon.maxRange ?? 1, condition: weapon.condition ?? 100, conditionMax: weapon.conditionMax ?? 100, twoHanded: weapon.twoHanded ?? false, ranged: weapon.ranged ?? false };
+      // the game's melee reach follows the weapon in the hands (`getMaxRange() * getRangeMod()`)
+      this.player.meleeReach = weapon.maxRange ?? this.player.meleeReach;
+    };
+    // `equipMs` > 0: the real game's timed ISEquipWeaponAction (a queued action, `busy` for its length); 0: instant
+    if (this.equipMs > 0) this.queue("ISEquipWeaponAction", swap, this.equipMs);
+    else swap();
     this.bump();
     return { ok: true, accepted: true, itemId, name: item.name, fullType: item.fullType, twoHanded: item.weapon.twoHanded ?? false, ranged: item.weapon.ranged ?? false };
   }

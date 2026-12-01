@@ -93,6 +93,12 @@ export class ReflexDriver {
     const key = actionKey(action);
     const live = this.current && !this.current.ended ? this.current : null;
     if (live && live.key === key) return;
+    // the idle script never takes the body from a reflex answer that is still under way. A timed reflex action (a dressing, a weapon swap)
+    // makes `busy` true, `reflex()` is silent for the length of it, and `dmn()` answers at once: replacing the action then cancels it and
+    // stops the game's queue, so the very next tick the reflex asks for it again and the two flip every 250 ms with the action never
+    // finishing (real game, first 4 Hz soak: 25 flips in 12 s, a weapon swap that never happened). A reflex answer ends by itself; only
+    // `reflex()` may replace it.
+    if (live && live.source === "reflex" && source === "dmn") return;
     // the same answer again after it ended: wait out the retry gap (a plan step that fails at once is not hammered)
     if (!live && key === this.lastKey && now - this.lastEndedAt < (this.lastDidNothing ? REFLEX_RETRY_MS : 0)) return;
     if (live) await this.cancel();

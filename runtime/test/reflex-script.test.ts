@@ -7,6 +7,7 @@ import { DagExecutor, type PlanWake } from "../src/dag-executor";
 import { evolutionPrompt, EVOLVER_SYSTEM, parseReply, ReflexEvolver, type ReflexLlm, type ReflexLlmRequest } from "../src/reflex-script/evolver";
 import { gateSummary, HOLDOUT_SCENARIOS, holdoutFeedback, publicFeedback, PUBLIC_SCENARIOS, runGate, runScenario } from "../src/reflex-script/gate";
 import { DEFAULT_SCRIPT_V0 } from "../src/reflex-script/default-script";
+import { ReflexDriver, type BodyPrimitives } from "../src/reflex-script/pilot";
 import { ReflexRuntime } from "../src/reflex-script/runtime";
 import { checkScriptStatic, MAX_MEM_CHARS, SandboxLoadError, ScriptSandbox, stripComments } from "../src/reflex-script/sandbox";
 import { buildSnapshot } from "../src/reflex-script/snapshot";
@@ -852,5 +853,69 @@ describe("the control surface: status, GET /control/reflex, POST /control/reflex
     const rig = makeRig();
     const handle = createControlHandler({ token: "tok", engine: rig.engine, brain: { status: () => ({}) as never, kick: () => undefined, requestCompactWhenSafe: () => ({}) as never }, policy: rig.policy, events: rig.events, alerts: new AlertLog() });
     expect((await handle(new Request("http://x/control/reflex"))).status).toBe(401);
+  });
+});
+
+describe("the idle script never takes the body from a reflex answer that is still under way (first real 4 Hz soak: 25 flips in 12 s, the spare weapon never in the hands)", () => {
+  const driver = () => {
+    const started: string[] = [];
+    const aborted: string[] = [];
+    let halts = 0;
+    const prims: BodyPrimitives = {
+      run: (action, source, signal) =>
+        new Promise<boolean>((resolve) => {
+          const name = `${source}:${actionKey(action)}`;
+          started.push(name);
+          signal.addEventListener("abort", () => {
+            aborted.push(name);
+            resolve(true);
+          });
+        }),
+      haltQueue: async () => {
+        halts += 1;
+      },
+      standStill: async () => undefined,
+    };
+    const abort = new AbortController();
+    const clock = { now: () => Date.now(), sleep: async () => undefined };
+    return { drv: new ReflexDriver(prims, clock as never, () => undefined, abort.signal), started, aborted, halts: () => halts, abort };
+  };
+
+  test("a dmn answer does not replace a live reflex answer (the swap is not cancelled and the game's queue is not stopped), a reflex answer still does", async () => {
+    const { drv, started, aborted, halts, abort } = driver();
+    await drv.apply({ type: "equip_spare" }, "reflex");
+    await drv.apply({ type: "dmn_loot" }, "dmn");
+    await drv.apply({ type: "navigate", mode: "head", dir: "N", dist: 3, run: false }, "dmn");
+    expect(started).toEqual(["reflex:" + actionKey({ type: "equip_spare" })]);
+    expect(aborted).toHaveLength(0);
+    expect(halts()).toBe(0);
+    // reflex() itself can still change its mind: a bandage replaces the swap
+    await drv.apply({ type: "bandage" }, "reflex");
+    expect(started).toHaveLength(2);
+    expect(aborted).toHaveLength(1);
+    abort.abort();
+  });
+
+  test("dmn replaces dmn as before", async () => {
+    const { drv, started, aborted, abort } = driver();
+    await drv.apply({ type: "dmn_loot" }, "dmn");
+    await drv.apply({ type: "dmn_tidy" }, "dmn");
+    expect(started).toHaveLength(2);
+    expect(aborted).toHaveLength(1);
+    abort.abort();
+  });
+
+  test("on the executor: bare hands, a crowbar in the pack, a timed 400 ms equip (busy) while the thinking layer is still writing - the swap happens once, nothing cancels it", async () => {
+    const { bridge, exec, logs } = rig();
+    bridge.player.equippedWeapon = null;
+    bridge.player.isOutside = false;
+    bridge.equipMs = 400;
+    bridge.inventoryItems = [item(1, "Crowbar", "Crowbar", "Weapon", 1.5, { weapon: { maxDamage: 1.1, minDamage: 0.4, maxRange: 1.3, condition: 8, conditionMax: 10, twoHanded: false, ranged: false } })];
+    exec.load(plan({ title: "找点东西", dmn: "loot_more", nodes: [{ id: "n1", action: { type: "move_to", x: HOME.x, y: HOME.y + 1 } }] }));
+    await until(() => bridge.player.equippedWeapon !== null, 2_500, "the crowbar in the hands");
+    expect(bridge.called("equipWeapon")).toHaveLength(1);
+    expect(logs.filter((entry) => entry.event === "reflex_action" && entry.data?.action === "equip_spare")).toHaveLength(1);
+    await until(() => logs.some((entry) => entry.event === "plan_equip_verified"), 2_000, "the swap to be verified");
+    expect(bridge.called("equipWeapon")).toHaveLength(1);
   });
 });
