@@ -230,7 +230,7 @@ describe("BilibiliDanmaku client", () => {
   });
 
   test("logged in: signed getDanmuInfo with referer and cookie, the socket joins with the real uid, receipt + heartbeat + frames of every kind", async () => {
-    const rig = clientRig();
+    const rig = clientRig({}, { heartbeatMs: 60 });
     rig.client.start();
     await until(() => rig.sockets.length === 1, 2_000, "socket");
     const socket = rig.sockets[0]!;
@@ -257,12 +257,14 @@ describe("BilibiliDanmaku client", () => {
 
     socket.deliver(frame({ code: 0 }, OP.AUTH_REPLY, 1));
     expect(rig.client.status()).toMatchObject({ connected: true, authenticated: true, loggedIn: true, lastError: null });
-    // a heartbeat goes out at once on authentication and then on the interval
-    await until(() => socket.sent.filter((packet) => decodePackets(packet)[0]!.op === OP.HEARTBEAT).length >= 3, 2_000, "heartbeats");
+    const countHeartbeats = () => socket.sent.filter((packet) => decodePackets(packet)[0]!.op === OP.HEARTBEAT).length;
+    expect(countHeartbeats()).toBe(1);
     const popularity = Buffer.alloc(4);
     popularity.writeUInt32BE(77);
     socket.deliver(encodePacket(OP.HEARTBEAT_REPLY, popularity, 1));
     expect(rig.client.status().popularity).toBe(77);
+    // verify the interval heartbeat after replying so slow CI runners never race the 3-beat silence cutoff
+    await until(() => countHeartbeats() >= 2, 2_000, "heartbeats");
 
     const batch = Buffer.concat([frame(danmuPayload("第一条", 10, "甲")), frame(danmuPayload("第二条", 11, "乙")), frame({ cmd: "INTERACT_WORD", data: {} })]);
     socket.deliver(encodePacket(OP.MESSAGE, brotliCompressSync(batch), 3));
