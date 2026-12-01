@@ -69,7 +69,7 @@ const ACTION_GRAMMAR = [
   "loot_nearby{containerKey?,take?,maxItems?} 翻箱子或地上那堆，take 是物品编号数组；",
   "store_loot{containerKey?} 把身上不用的东西放进箱子；",
   "bandage{} 只管止血：身上流血时用，没有绷带它会自己凑敷料（先撕备用布，再拿脚边两格内的现成敷料/尸体和箱子里的衣服，再没有就脱下身上最不要紧的棉布衣服撕了包）；吃喝、穿脱、拿武器、开关灯拉窗帘、开罐、灌水、看电视这些都走 interact；",
-  "sleep{bedKey?} 上床睡觉；wait{seconds?,sit?} 原地等，sit=坐下。",
+  "sleep{bedKey?} 上床睡觉；wait{seconds?,sit?} 原地等；sit=true 仅在耐力见底（<25%）喘不过气时短坐回气 10–20 秒，不要连写多个 wait 干等，室内空档用 loot_more / tidy_home 保持活跃。",
   "interact{ref,label?,placeAt?,inputText?,oven?} 做游戏右键菜单里的某一项：ref 直接抄 [现场] 里那件东西/设施后面的短编号（例如 \"#3\"，编号只在这一轮有效），label 写这一步的中文短句；[现场] 没有的才用 discover_interactions 查，再写 {target:{itemId}|{x,y,z?}, path, fn} 原样照抄；要鼠标放置的写 placeAt:{x,y,z?}（物品放到那一格地上），要打字的写 inputText，烤箱面板 oven:{toggle?,want?:\"on\"|\"off\",temp?,timer?}（不写就是点一下开关）；",
   "craft{recipe,keyItemId?,label?} 做一个 B42 制作配方：recipe 抄 [现场]“可做配方”里前面的名字（不够再用 list_craft_recipes 查），label 写游戏里的中文名。",
 ].join("\n");
@@ -79,7 +79,7 @@ export const SUBMIT_PLAN_DESCRIPTION = [
   "把你这一轮的决定整张交上去：1 到 6 步、按顺序执行的一张图。",
   "每一步是一个玩家级动作或一道交给 60Hz 小脑的指令（语义导航/战术姿态/开门/翻窗/翻箱/止血/睡觉/等），生活类的事（穿脱衣服、拿武器、吃喝、开罐、开灯、拉窗帘、灌水、做饭、看电视、读书、做手工）一律写 interact 抄 [现场] 里的 #编号，或 craft；可以给某一步挂分支：遇到什么情况就跳到后面的哪一步，或者 ask_l2:<空档动作> 交回给你、身体同时先做着应急动作。",
   "只能往后跳（不能指自己或更早的步骤）；不写的分支自动补：正常做完走下一步，突发默认交给 ask_l2。",
-  "dmn 是图走完之后、你想下一张图的那几秒身体顺手做的事（loot_more / tidy_home / cautious_drift / sit_rest / stand_still），别让角色在原地干站着。",
+  "dmn 是图走完之后、你想下一张图的那几秒身体顺手做的事（loot_more / tidy_home / cautious_drift / sit_rest / stand_still），别让角色在原地干站着；sit_rest 只在耐力见底时用。",
   "只能引用现场清单里给出的门窗 key、容器 key、物品编号和 #编号；编出来的会被当场拒绝并列出可用的。",
   ACTION_GRAMMAR,
 ].join("\n");
@@ -106,7 +106,7 @@ export const SUBMIT_PLAN_PARAMETERS = Type.Object({
   dmn: Type.Optional(
     Type.String({
       description:
-        "这张图走完后、等你下一张图的那几秒，身体顺手做什么（不填=按所在位置自动：室内 tidy_home，室外 cautious_drift）：loot_more 在室内顺手继续翻身边没翻过的容器、把缺的衣鞋和更好的背包穿上 / tidy_home 在室内顺手关上敞开的门窗、在安全屋把多余战利品归箱 / cautious_drift 在室外贴边远离最近的僵尸慢步戒备（别在街心罚站）/ sit_rest 在室内坐下回耐力 / stand_still 原地警戒。新图一到立刻停手；僵尸贴身或流血会自动打断。",
+        "这张图走完后、等你下一张图的那几秒，身体顺手做什么（不填=按所在位置自动：室内 tidy_home，室外 cautious_drift）：loot_more 在室内顺手继续翻身边没翻过的容器、把缺的衣鞋和更好的背包穿上 / tidy_home 在室内顺手关上敞开的门窗、在安全屋把多余战利品归箱 / cautious_drift 在室外贴边远离最近的僵尸慢步戒备（别在街心罚站）/ sit_rest 仅在耐力见底跑不动时短坐回气（平时室内空档选 tidy_home 或 loot_more 保持活跃）/ stand_still 原地警戒。新图一到立刻停手；僵尸贴身或流血会自动打断。",
     }),
   ),
   danmaku_reply: Type.Optional(DANMAKU_REPLY_SCHEMA),

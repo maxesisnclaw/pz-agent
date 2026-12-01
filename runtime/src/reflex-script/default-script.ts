@@ -164,7 +164,7 @@ function dmn(snap, mem) {
   var hint = snap.dmnHint;
   if (hint === "stand_still") return { type: "idle" };
   if (snap.indoors) {
-    if (hint === "sit_rest" || snap.hp < 60 || snap.endurance < 0.4) return { type: "dmn_rest" };
+    if (snap.endurance < 0.25 || (hint === "sit_rest" && snap.endurance < 0.35)) return { type: "dmn_rest" };
     if (hint === "loot_more") return { type: "dmn_loot" };
     return { type: "dmn_tidy" };
   }

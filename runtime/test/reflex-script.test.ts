@@ -580,8 +580,10 @@ describe("the engine driving the real executor", () => {
   test("a switch between kinds of action gives the hand back first: a sit is stood up from when a hunter arrives and the fight begins", async () => {
     const { bridge, exec, wakes } = rig();
     arm(bridge);
+    bridge.player.endurance = 0.2; // only a winded character sits
     exec.load(plan({ title: "歇", dmn: "sit_rest", default_while_thinking: "shove_or_fight", nodes: [{ id: "n1", action: { type: "move_to", x: HOME.x, y: HOME.y + 1 } }] }));
     await until(() => bridge.called("sitRest").length > 0, 2_000, "the sit");
+    bridge.player.endurance = 1; // breath back: the fight is on
     bridge.setZombies([hunter(7, 1.2)]);
     await until(() => adopted(bridge, "clear_pocket").length > 0, 2_000, "the fight");
     expect(bridge.called("sitRest").some((call) => call.args === false)).toBe(true);

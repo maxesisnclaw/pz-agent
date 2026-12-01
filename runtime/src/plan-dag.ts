@@ -51,7 +51,7 @@ export const DMN_LABELS: Record<DmnAction, string> = {
   loot_more: "顺手翻找",
   tidy_home: "顺手整理",
   cautious_drift: "戒备移动",
-  sit_rest: "坐下歇口气",
+  sit_rest: "喘口气回耐力",
   stand_still: "原地警戒",
 };
 
@@ -431,7 +431,7 @@ export function actionLabel(action: DagAction): string {
     case "sleep":
       return "睡觉";
     case "wait":
-      return action.sit ? "坐下缓一缓" : "原地等一会";
+      return action.sit ? "喘口气回耐力" : "原地等一会";
     case "interact":
       return trimLabel(action.label) ?? "动手操作一下";
     case "craft": {
@@ -714,7 +714,7 @@ export function parseAction(raw: unknown, step: number, context: CompileContext 
       const action: DagAction = { type: "wait" };
       const seconds = num("seconds");
       if (seconds !== null) {
-        if (seconds < 0.05 || seconds > 600) return { action: null, issues: [`${at}的 wait.seconds 要在 0.05 到 600 秒之间（想坐下歇几分钟就写几百秒，出事会自动被打断）`], notes };
+        if (seconds < 0.05 || seconds > 600) return { action: null, issues: [`${at}的 wait.seconds 要在 0.05 到 600 秒之间（出事会自动被打断；别用长 wait 干等）`], notes };
         action.seconds = seconds;
       }
       const sit = bool("sit");

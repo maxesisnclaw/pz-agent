@@ -226,10 +226,11 @@ describe("dmn: what the body does when the plan ends well", () => {
   });
   test("sit_rest sits down; stand_still does nothing at all", async () => {
     const sit = rig();
+    sit.bridge.player.endurance = 0.2; // only a truly winded character sits
     sit.exec.load(quick("sit_rest"));
     await until(() => sit.bridge.called("sitRest").length > 0, 2_000, "the sit");
     expect(sit.bridge.called("sitRest")[0]!.args).toBe(true);
-    expect(sit.exec.planView?.dmnLabel).toBe("坐下歇口气");
+    expect(sit.exec.planView?.dmnLabel).toBe("喘口气回耐力");
 
     const still = rig();
     still.exec.load(quick("stand_still"));
@@ -280,6 +281,7 @@ describe("dmn: what the body does when the plan ends well", () => {
 describe("dmn: a new plan takes over at once", () => {
   test("the new plan stops the running default-mode action and starts its first step in well under a second", async () => {
     const { bridge, exec, wakes } = rig();
+    bridge.player.endurance = 0.2;
     exec.load(quick("sit_rest"));
     await until(() => bridge.called("sitRest").length > 0, 2_000, "the sit");
     bridge.doorList = [door("door:front", "door", HOME.x + 1, HOME.y, { open: true })];
@@ -317,12 +319,14 @@ describe("dmn: the emergency floor holds while it runs", () => {
   test("a zombie on the character ends it: the plan's while-thinking action runs and the thinking layer is told again", async () => {
     const { bridge, exec, wakes } = rig();
     arm(bridge); // the factory script fights an armed, healthy character
+    bridge.player.endurance = 0.2;
     exec.load(quick("sit_rest", { default_while_thinking: "shove_or_fight" }));
     await until(() => bridge.called("sitRest").length > 0, 2_000, "the sit");
+    bridge.player.endurance = 1; // breath back: the fight is on
     bridge.setZombies([hunter(7, 1.2)]);
     await until(() => wakes.length > 1, 2_000, "the second wake");
     expect(wakes[1]).toMatchObject({ event: "zombie_1", source: "live", whileThinking: "shove_or_fight" });
-    expect(wakes[1]!.note).toContain("坐下歇口气");
+    expect(wakes[1]!.note).toContain("喘口气回耐力");
     await until(() => adopted(bridge, "clear_pocket").length > 0, 2_000, "the body to fight");
     expect(exec.planView?.dmnLabel ?? null).toBeNull();
     expect(bridge.called("sitRest").some((call) => call.args === false)).toBe(true);
