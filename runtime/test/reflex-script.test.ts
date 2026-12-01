@@ -886,6 +886,8 @@ describe("the idle script never takes the body from a reflex answer that is stil
     await drv.apply({ type: "equip_spare" }, "reflex");
     await drv.apply({ type: "dmn_loot" }, "dmn");
     await drv.apply({ type: "navigate", mode: "head", dir: "N", dist: 3, run: false }, "dmn");
+    // `idle` (the plan asks to stand still) is a dmn answer too: it must not cancel the swap either (second flip-flop of the same soak: equip_spare / idle, 17 flips in 8 s)
+    await drv.apply({ type: "idle" }, "dmn");
     expect(started).toEqual(["reflex:" + actionKey({ type: "equip_spare" })]);
     expect(aborted).toHaveLength(0);
     expect(halts()).toBe(0);
@@ -896,12 +898,14 @@ describe("the idle script never takes the body from a reflex answer that is stil
     abort.abort();
   });
 
-  test("dmn replaces dmn as before", async () => {
+  test("dmn replaces dmn as before (idle included)", async () => {
     const { drv, started, aborted, abort } = driver();
     await drv.apply({ type: "dmn_loot" }, "dmn");
     await drv.apply({ type: "dmn_tidy" }, "dmn");
     expect(started).toHaveLength(2);
     expect(aborted).toHaveLength(1);
+    await drv.apply({ type: "idle" }, "dmn");
+    expect(aborted).toHaveLength(2);
     abort.abort();
   });
 
@@ -917,5 +921,18 @@ describe("the idle script never takes the body from a reflex answer that is stil
     expect(logs.filter((entry) => entry.event === "reflex_action" && entry.data?.action === "equip_spare")).toHaveLength(1);
     await until(() => logs.some((entry) => entry.event === "plan_equip_verified"), 2_000, "the swap to be verified");
     expect(bridge.called("equipWeapon")).toHaveLength(1);
+  });
+
+  test("the same on the executor when the plan asks the body to stand still while thinking (dmn answers idle): one swap, no flips", async () => {
+    const { bridge, exec, logs } = rig();
+    bridge.player.equippedWeapon = null;
+    bridge.player.isOutside = false;
+    bridge.equipMs = 400;
+    bridge.inventoryItems = [item(1, "Crowbar", "Crowbar", "Weapon", 1.5, { weapon: { maxDamage: 1.1, minDamage: 0.4, maxRange: 1.3, condition: 8, conditionMax: 10, twoHanded: false, ranged: false } })];
+    exec.load(plan({ title: "站着等", dmn: "stand_still", nodes: [{ id: "n1", action: { type: "move_to", x: HOME.x, y: HOME.y + 1 } }] }));
+    await until(() => bridge.player.equippedWeapon !== null, 2_500, "the crowbar in the hands");
+    await until(() => logs.some((entry) => entry.event === "plan_equip_verified"), 2_000, "the swap to be verified");
+    expect(bridge.called("equipWeapon")).toHaveLength(1);
+    expect(logs.filter((entry) => entry.event === "reflex_action" && entry.data?.action === "equip_spare")).toHaveLength(1);
   });
 });
