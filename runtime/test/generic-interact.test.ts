@@ -95,7 +95,7 @@ describe("interact / craft steps in a plan", () => {
 
   test("bandage_now is a while-thinking word with the label 先原地止血, spoken by its aliases, and the screen says 先 once", () => {
     expect(WHILE_THINKING_LABELS.bandage_now).toBe("先原地止血");
-    const compiled = plan({ title: "守门", nodes: [{ id: "n1", action: { type: "wait", seconds: 5 }, on: { bleeding: "ask_l2:bandage_now", zombie_1: "ask_l2:bandage" } }, { id: "n2", action: { type: "wait", seconds: 1 } }] });
+    const compiled = plan({ title: "守门", nodes: [{ id: "n1", action: { type: "wait", seconds: 5 }, on: { bleeding: "ask_l2:bandage_now", zombie_1: "ask_l2:bandage" } }, { id: "n2", action: { type: "sleep" } }] });
     expect(compiled.nodes[0]!.on).toEqual({ bleeding: "ask_l2:bandage_now", zombie_1: "ask_l2:bandage_now" });
     const view = planView(compiled, { currentNodeId: "n1" });
     expect(view.activeBranches.map((branch) => branch.targetLabel)).toEqual(["先原地止血再决定", "先原地止血再决定"]);
@@ -158,7 +158,7 @@ describe("running interact and craft steps", () => {
     world(bridge);
     bridge.interactQueues.set(INSPECT, { type: "ISInspectAction", ms: 600 });
     bridge.openWindows.push({ className: "ISRadioWindow", title: "电视", token: null });
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "interact", target: { kind: "item", itemId: 41 }, path: [2], fn: INSPECT, label: "检查衣服" }, on: { zombie_1: "ask_l2:stand_still" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "interact", target: { kind: "item", itemId: 41 }, path: [2], fn: INSPECT, label: "检查衣服" }, on: { zombie_1: "ask_l2:stand_still" } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => bridge.openWindows.some((window) => window.className === "ISGarmentUI"), 1_000, "the panel");
     bridge.setZombies([{ id: 5, distance: 1.2, x: HOME.x + 1.2, y: HOME.y, targetsPlayer: true, meleeReachable: true }]);
     await until(() => wakes.length > 0, 2_000, "the wake");
@@ -246,7 +246,7 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
   test("nothing standing within reach and a dressing in the pack: the wound is dressed at once, without waiting for the model", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [dressing()];
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "sleep" } }] }));
     await sleep(20);
     bridge.player.injuries = bleeding;
     await until(() => wakes.length > 0, 1_500, "the wake");
@@ -260,7 +260,7 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
   test("a standing zombie inside two and a half tiles: no dressing, a short sprint away first", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [dressing()];
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:bandage_now", bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:bandage_now", bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "sleep" } }] }));
     await sleep(20);
     bridge.player.injuries = bleeding;
     bridge.setZombies([hunter(9, BANDAGE_SAFE_RADIUS - 1.2)]);
@@ -274,7 +274,7 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
   test("a zombie on the ground does not count as standing within reach", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [dressing()];
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:bandage_now", bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:bandage_now", bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "sleep" } }] }));
     await sleep(20);
     bridge.player.injuries = bleeding;
     bridge.setZombies([{ ...hunter(9, 1.0), knockedDown: true }]);
@@ -287,7 +287,7 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
     const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [dressing()];
     bridge.cerebellum.peelLeavesZombies = false;
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:bandage_now", bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:bandage_now", bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "sleep" } }] }));
     await sleep(20);
     bridge.player.injuries = bleeding;
     bridge.setZombies([{ id: 9, distance: 1.3, targetsPlayer: true, meleeReachable: true }]);
@@ -301,7 +301,7 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
     const { bridge, exec, wakes } = rig();
     bridge.actionMs = 800;
     bridge.inventoryItems = [dressing()];
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "sleep" } }] }));
     await sleep(20);
     bridge.player.injuries = bleeding;
     await until(() => wakes.length > 0, 1_500, "the wake");
@@ -316,7 +316,7 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
     const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [dressing()];
     bridge.cerebellum.peelLeavesZombies = false;
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "sleep" } }] }));
     await sleep(20);
     bridge.player.injuries = bleeding;
     bridge.setZombies([{ id: 9, distance: BANDAGE_SAFE_RADIUS + 1, targetsPlayer: true, meleeReachable: true }]);
@@ -327,7 +327,7 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
 
   test("no dressing at all: nothing is torn up while the model is already on its way, the body just holds", async () => {
     const { bridge, exec, wakes } = rig();
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:bandage_now" } }, { id: "n2", action: { type: "sleep" } }] }));
     await sleep(20);
     bridge.player.injuries = bleeding;
     await until(() => wakes.length > 0, 1_500, "the wake");

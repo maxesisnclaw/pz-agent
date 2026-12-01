@@ -714,7 +714,7 @@ export function parseAction(raw: unknown, step: number, context: CompileContext 
       const action: DagAction = { type: "wait" };
       const seconds = num("seconds");
       if (seconds !== null) {
-        if (seconds < 0.05 || seconds > 600) return { action: null, issues: [`${at}的 wait.seconds 要在 0.05 到 600 秒之间（出事会自动被打断；别用长 wait 干等）`], notes };
+        if (seconds < 0.05 || seconds > MAX_WAIT_SECONDS) return { action: null, issues: [`${at}的 wait.seconds 要在 0.05 到 ${MAX_WAIT_SECONDS} 秒之间（出事会自动被打断；别用长 wait 原地挂机，去翻柜、读书、吃喝、换绷带或出门找药）`], notes };
         action.seconds = seconds;
       }
       const sit = bool("sit");
@@ -873,6 +873,9 @@ const EVENT_LABEL_FOR_NOTE: Partial<Record<DagEvent, string>> = { zombie_2plus: 
 /** What the note says an unwritten exit turned into, in words. */
 const IMPLICIT_NOTE: Partial<Record<DagEvent, string>> = { bleeding: "有敷料或碎布就先拉开到 7 格外、再把流血的伤口全包上，没有也不干等" };
 
+/** The longest single `wait`: a longer one is a character sitting out minutes of its life (soak 2026-12-01: pain waits of 120-300 s). */
+export const MAX_WAIT_SECONDS = 30;
+
 export function compilePlan(raw: unknown, context: CompileContext = {}): CompileResult {
   const fail = (error: string, issues: string[], hint: string): CompileResult => ({ ok: false, error, issues: issues.slice(0, MAX_ISSUES), hint });
   if (!isObject(raw)) return fail("计划必须是一个对象", ["收到的不是对象"], '把 title、reason、default_while_thinking、nodes 放进一个 JSON 对象里');
@@ -943,6 +946,9 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
     } else notes.push(`dmn“${dmnRaw}”不认识（可用：${DMN_ACTIONS.join("、")}），按所在位置的默认处理`);
   }
 
+  for (let i = 1; i < actions.length; i++) {
+    if (actions[i]?.type === "wait" && actions[i - 1]?.type === "wait") issues.push(`第 ${i} 步和第 ${i + 1} 步连续两个 wait：不要连续写多个 wait 干坐，去翻柜、读书、吃喝、换绷带或出门找药`);
+  }
   if (issues.length > 0) {
     return fail("有的步骤写法不对", issues, "按 issues 逐条改：动作类型、必填字段、数字格式；改完把整张图重新提交一次");
   }

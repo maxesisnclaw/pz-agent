@@ -98,7 +98,7 @@ describe("fix A: a character on a flight of stairs is never answered with a dres
     bridge.inventoryItems = [dressing()];
     bridge.player.injuries = bleeding;
     bridge.cerebellum.navMs = 500;
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "N", distance: 8 } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "N", distance: 8 } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => logs.some((entry) => entry.event === "plan_node_done" && entry.data?.id === "n2"), 4_000, "the second step");
     expect(logs.find((entry) => entry.event === "plan_node_done" && entry.data?.id === "n1")?.data).toMatchObject({ event: "ok", source: "result" });
     expect(wakes.filter((wake) => wake.source === "live")).toHaveLength(0);
@@ -177,7 +177,7 @@ describe("fix B: the 4 Hz peel_retreat does not shoot down the thinking layer's 
     withHunter(bridge);
     bridge.cerebellum.navMs = 400;
     const started = Date.now();
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "S", distance: 22, run: true } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "S", distance: 22, run: true } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => logs.some((entry) => entry.event === "plan_node_done" && entry.data?.id === "n1"), 4_000, "the first step's end");
     // the walk ran for its whole length (400 ms), the retreat never replaced it: only once it was over (the zombie left far behind) did the dressing start
     expect(Date.now() - started).toBeGreaterThanOrEqual(350);
@@ -191,7 +191,7 @@ describe("fix B: the 4 Hz peel_retreat does not shoot down the thinking layer's 
     const { bridge, exec, wakes } = rig();
     withHunter(bridge);
     bridge.cerebellum.navMs = 2_000;
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "S", distance: 22 } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "S", distance: 22 } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => wakes.some((wake) => wake.source === "live"), 3_000, "the pre-emption");
     const head = bridge.cerebellum.posts.find((post) => post.kind === "navigate" && post.stance === "head");
     expect(head?.params?.threatGuard).toBeUndefined();

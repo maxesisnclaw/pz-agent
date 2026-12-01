@@ -54,7 +54,7 @@ import type { PlanContext } from "./reflex-script/snapshot";
 import type { ReflexAction, ReflexSnapshot } from "./reflex-script/types";
 import { chooseFence } from "./terrain";
 import { shortFn } from "./interact-view";
-import { containerFreeWeight, isFluidContainer, isFloorContainer, isUsableBandage, isVehicleContainer } from "./items";
+import { containerFreeWeight, isPrescriptionGlasses, isFluidContainer, isFloorContainer, isUsableBandage, isVehicleContainer } from "./items";
 import { LiveMonitor, snapshotOf, type LiveEvent } from "./live-monitor";
 import { bleedingParts, inSafehouse, isShutOut, isWalledOff, untreatedWounds, zombiesWithin } from "./world";
 
@@ -390,7 +390,8 @@ export function pickWearable(state: Pick<PlayerState, "backBag">, items: GameIte
   const worn = items.filter((item) => item.equipped);
   const slots = new Set(worn.map((item) => item.clothing?.bodyLocation).filter((slot): slot is string => typeof slot === "string"));
   const wornBag = worn.find((item) => item.bag?.canBeEquipped);
-  const carried = items.filter((item) => !item.equipped && !tried.has(item.id));
+  // prescription glasses blur the picture of a character who is not short-sighted: never put on automatically
+  const carried = items.filter((item) => !item.equipped && !tried.has(item.id) && !isPrescriptionGlasses(item));
   const garment = carried.find((item) => item.clothing?.bodyLocation && !slots.has(item.clothing.bodyLocation) && item.bag === undefined);
   if (garment) return garment;
   const bags = carried.filter((item) => item.bag?.canBeEquipped).sort((a, b) => (b.bag?.capacity ?? 0) - (a.bag?.capacity ?? 0));

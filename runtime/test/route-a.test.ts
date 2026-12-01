@@ -487,7 +487,7 @@ describe("a bleeding character is never left to bleed for the model's ten second
     bridge.inventoryItems = [dressing()];
     const wakes: PlanWake[] = [];
     const exec = new DagExecutor({ bridge, pollMs: 5, onAskL2: (wake) => wakes.push(wake) });
-    const result = compilePlan({ default_while_thinking: "kite_away", nodes: [{ id: "n1", action: { type: "wait", seconds: 3 } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] });
+    const result = compilePlan({ default_while_thinking: "kite_away", nodes: [{ id: "n1", action: { type: "wait", seconds: 3 } }, { id: "n2", action: { type: "sleep" } }] });
     if (!result.ok) throw new Error(result.error);
     expect(result.plan.nodes[0]!.on.bleeding).toBeUndefined();
     expect(result.plan.nodes[0]!.branches.bleeding).toBe("ask_l2:bandage_now");

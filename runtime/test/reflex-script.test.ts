@@ -495,7 +495,7 @@ describe("the engine driving the real executor", () => {
     // the wound and the hunter are already there when the plan starts: no live event is news, only the script has something to say
     bridge.player.injuries = bleeding;
     bridge.setZombies([hunter(9, 5)]);
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "N", distance: 30 } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "N", distance: 30 } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => wakes.length > 0, 1_500, "the wake");
     expect(wakes[0]).toMatchObject({ event: "bleeding", source: "live", nodeId: "n1" });
     expect(wakes[0]!.note).toContain("反射先接管了身体（拉开距离）");
@@ -514,7 +514,7 @@ describe("the engine driving the real executor", () => {
     bridge.inventoryItems = [dressing()];
     bridge.player.isOutside = false;
     bridge.setZombies([hunter(1, 2.5, { visible: false, sameBuilding: false }), hunter(2, 2.8, { visible: false, sameBuilding: false })]);
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 0.25 } }, { id: "n2", action: { type: "wait", seconds: 0.2 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 0.45 } }] }));
     await until(() => exec.planView === null, 3_000, "the plan to end");
     expect(wakes).toHaveLength(0);
     expect(bridge.cerebellum.adopted).toHaveLength(0);
@@ -525,7 +525,7 @@ describe("the engine driving the real executor", () => {
     const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [dressing()];
     bridge.player.injuries = bleeding;
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "bandage" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "bandage" } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => bridge.called("bandage").length > 0, 2_000, "the plan's own dressing");
     await until(() => bridge.player.injuries.every((injury) => !injury.bleeding), 2_000, "the wound closed");
     expect(wakes.filter((wake) => wake.source === "live")).toHaveLength(0);
@@ -539,7 +539,7 @@ describe("the engine driving the real executor", () => {
     bridge.interactMenus.set("item:91", [{ path: [1], label: "撕成碎布条", fn: RIP, class: "direct", available: true, reason: null, children: [] }]);
     bridge.interactQueues.set(RIP, { type: "ISRipClothing", ms: 400 });
     bridge.interactEffects.set(RIP, () => { bridge.player.injuries = []; });
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "interact", target: { itemId: 91 }, path: [1], fn: RIP, label: "撕成碎布条" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "interact", target: { itemId: 91 }, path: [1], fn: RIP, label: "撕成碎布条" } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => logs.some((entry) => entry.event === "plan_node_done" && entry.data?.id === "n2"), 3_000, "the second step");
     expect(wakes.filter((wake) => wake.source === "live")).toHaveLength(0);
     expect(logs.find((entry) => entry.event === "plan_node_done" && entry.data?.id === "n1")?.data).toMatchObject({ event: "ok", source: "result" });
@@ -611,7 +611,7 @@ describe("the engine driving the real executor", () => {
     const runtime = new ReflexRuntime({ store });
     const { bridge, exec, wakes } = rig(runtime);
     bridge.inventoryItems = [dressing()];
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => runtime.version === 0, 2_000, "the fuse");
     expect(store.record(1)!.status).toBe("reverted");
     // v0 is in charge: a bleeding character with a dressing and nobody near is dressed
@@ -623,7 +623,7 @@ describe("the engine driving the real executor", () => {
   test("the silent script leaves the plan exactly to the plan's own rules (the 4 Hz layer is optional behaviour, not a requirement)", async () => {
     const { bridge, exec, wakes } = rig(silentReflex());
     bridge.inventoryItems = [dressing()];
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 0.3 }, on: { bleeding: "ask_l2:stand_still" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 0.3 }, on: { bleeding: "ask_l2:stand_still" } }, { id: "n2", action: { type: "sleep" } }] }));
     await sleep(40);
     bridge.player.injuries = bleeding;
     bridge.setZombies([hunter(3, 5)]);

@@ -16,7 +16,7 @@
 
 import { BridgeError } from "./bridge-client";
 import type { BedEntry, BridgeApi, CraftRecipeEntry, FixtureEntry, GameItem, InteractNeeds, InteractTarget, TvEntry } from "./bridge-types";
-import { isSafeFood } from "./items";
+import { isPrescriptionGlasses, isSafeFood } from "./items";
 import { refLabel, shortFn, shortRefOptions, type ListedOption } from "./interact-view";
 import type { InteractionRef } from "./plan-dag";
 
@@ -291,7 +291,9 @@ export async function prefetchNative(bridge: BridgeApi, input: PrefetchInput, op
       unreadItems.push(...input.items.filter((item) => group.ids.includes(item.id)));
       continue;
     }
-    readItems.push({ ...group, refs: assign({ kind: "item", itemId: group.first.id }, menu) });
+    // prescription glasses in the pack are not offered to put on (they blur a character who is not short-sighted); taking them off stays
+    const shown = isPrescriptionGlasses(group.first) && !group.first.equipped ? menu.filter((entry) => !/onWearItems/i.test(entry.fn)) : menu;
+    readItems.push({ ...group, refs: assign({ kind: "item", itemId: group.first.id }, shown) });
   }
 
   const readFixtures: PrefetchedFixture[] = [];

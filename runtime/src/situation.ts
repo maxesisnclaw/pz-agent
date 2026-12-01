@@ -12,7 +12,7 @@
 import type { BridgeApi, BuildingEntry, DoorEntry, FencesReply, FixtureEntry, GameItem, PlayerState, SectorsReply, TopologyReply, WorldContainer, ZombieSighting } from "./bridge-types";
 import { EVENT_LABELS, planView, type CompiledPlan, type InteractionRef, type PlanProgress, type WhileThinkingAction, WHILE_THINKING_LABELS } from "./plan-dag";
 import { prefetchNative, skippedPrefetch, type PrefetchedFixture, type PrefetchedItemGroup, type PrefetchOptions, type PrefetchResult, type PrefetchStats, type RefEntry } from "./prefetch";
-import { isApplianceContainer, isFloorContainer, isUsableBandage, isVehicleContainer } from "./items";
+import { isApplianceContainer, isFloorContainer, isPrescriptionGlasses, isUsableBandage, isVehicleContainer } from "./items";
 import { clueLabel, type MapLedger } from "./map-ledger";
 import { compassWordOf, fenceAnchors, fenceLine, reachableEntrances, sectorLines, topologyLines } from "./terrain";
 import type { Safehouse } from "./policy";
@@ -319,7 +319,8 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     const bleeding = bleedingParts(state);
     const wounds = untreatedWounds(state);
     // a dressed wound can still hurt (the game's pain blocks sleep from 25): name the part, so a sleepless night has a visible cause
-    const aching = state.injuries.filter((injury) => injury.bandaged && (injury.pain ?? 0) >= 15).map((injury) => `${injury.part}(已包扎，痛${Math.round(injury.pain ?? 0)})`);
+    const dirtyBandage = (injury: { bandaged?: boolean; bandageLife?: number }): boolean => injury.bandaged === true && typeof injury.bandageLife === "number" && injury.bandageLife <= 0;
+    const aching = state.injuries.filter((injury) => injury.bandaged && ((injury.pain ?? 0) >= 15 || dirtyBandage(injury))).map((injury) => `${injury.part}(已包扎${(injury.pain ?? 0) >= 15 ? `，痛${Math.round(injury.pain ?? 0)}` : ""}${dirtyBandage(injury) ? "，绷带脏了，建议换干净布/绷带" : ""})`);
     if (bleeding.length === 0 && wounds.length === 0 && aching.length === 0) lines.push("伤势：没有伤口");
     else {
       const parts = bleeding.length > 0 ? `流血：${bleeding.map((injury) => injury.part).join("、")}` : null;
@@ -338,7 +339,8 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     // without the menus (a fight, a look-only read) the plain lists of what could be swapped or put on stay as they were
     const carriedWeapons = items.filter((item) => item.weapon && !item.weapon.ranged && !item.equipped && !readIds.has(item.id)).slice(0, 3);
     if (carriedWeapons.length > 0) lines.push(`能换的武器：${carriedWeapons.map((item) => `${item.name}（编号 ${item.id}）`).join("、")}`);
-    const wearable = items.filter((item) => (item.clothing?.bodyLocation || item.bag?.canBeEquipped) && !item.equipped && !readIds.has(item.id)).slice(0, 4);
+    const wearable = items.filter((item) => (item.clothing?.bodyLocation || item.bag?.canBeEquipped) && !item.equipped && !readIds.has(item.id) && !isPrescriptionGlasses(item)).slice(0, 4);
+    if (items.some((item) => item.equipped && isPrescriptionGlasses(item))) lines.push("提示：正戴着度数眼镜（不近视会让画面四周模糊，可摘掉）");
     if (wearable.length > 0) lines.push(`能穿的衣物：${wearable.map((item) => `${item.name}（编号 ${item.id}）`).join("、")}`);
     // A wound cannot be bandaged with a curtain: the game decides from the item's own medical flag, so the picture has
     // to say which carried things can actually be applied (found live 2026-11-29: seven bandage plans in a row, each

@@ -76,6 +76,17 @@ export function isCleanDrink(item: GameItem): boolean {
   return (fluid.amount ?? 0) > 0 && fluid.cleanWater === true && !fluid.tainted && !fluid.poisonous;
 }
 
+/**
+ * B42 vision-correcting glasses: on a character who is not short-sighted they blur the edges of the picture (found live 2026-12-01).
+ * Matched on the exact `fullType`; safety goggles, sunglasses, aviators and shooting glasses are not in the list.
+ */
+const PRESCRIPTION_GLASSES = new Set(["Glasses_Normal", "Glasses_Reading", "Glasses_Prescription", "Glasses_CatsEye", "Glasses_Eyepatch"]);
+export function isPrescriptionGlasses(item: { fullType?: string } | string | null | undefined): boolean {
+  const fullType = typeof item === "string" ? item : item?.fullType;
+  if (typeof fullType !== "string") return false;
+  return PRESCRIPTION_GLASSES.has(fullType.replace(/^Base\./, ""));
+}
+
 export function isUsableBandage(item: GameItem): boolean {
   return item.medical?.canBandage === true && !/Dirty/i.test(item.fullType);
 }

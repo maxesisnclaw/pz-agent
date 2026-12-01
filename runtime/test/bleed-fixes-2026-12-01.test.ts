@@ -131,7 +131,7 @@ describe("bug 2: the emergency dressing tears a worn garment when nothing else i
     bridge.inventoryItems = [wornSocks()];
     bridge.player.injuries = bleeding;
     bridge.cerebellum.navMs = 3_000;
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "N", distance: 30 } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "N", distance: 30 } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => bridge.player.injuries.every((injury) => !injury.bleeding), 3_000, "the wound closed");
     const rips = bridge.called("ripClothing").map((call) => (call.args as { allowEquipped?: boolean }).allowEquipped === true);
     expect(rips[0]).toBe(false); // the pack first
@@ -144,7 +144,7 @@ describe("bug 2: the emergency dressing tears a worn garment when nothing else i
     bridge.inventoryItems = [wornSocks()];
     bridge.player.injuries = bleeding;
     bridge.cerebellum.navMs = 3_000;
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "N", distance: 30 } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "N", distance: 30 } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => wakes.length > 0, 1_500, "the wake");
     expect(wakes[0]).toMatchObject({ event: "bleeding", source: "live" });
     await until(() => bridge.player.injuries.every((injury) => !injury.bleeding), 3_000, "the wound closed");
@@ -156,7 +156,7 @@ describe("bug 2: the emergency dressing tears a worn garment when nothing else i
     bridge.inventoryItems = [{ ...wornSocks(), favorite: true }];
     bridge.player.injuries = bleeding;
     bridge.cerebellum.navMs = 300;
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "N", distance: 30 } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "N", distance: 30 } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => logs.some((entry) => entry.event === "plan_node_done" && entry.data?.id === "n2"), 3_000, "the plan");
     expect(bridge.called("ripClothing")).toHaveLength(0);
     expect(logs.some((entry) => entry.event === "plan_bandage_now_none")).toBe(false);
@@ -164,7 +164,7 @@ describe("bug 2: the emergency dressing tears a worn garment when nothing else i
 });
 
 describe("bug 3: a dressing is not cut by a zombie that has only been noticed far away", () => {
-  const bandagePlan = () => plan({ nodes: [{ id: "n1", action: { type: "bandage" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] });
+  const bandagePlan = () => plan({ nodes: [{ id: "n1", action: { type: "bandage" } }, { id: "n2", action: { type: "sleep" } }] });
 
   test("a formal bandage step with a hunter spotted 8.4 tiles off runs to its end, nobody is woken (old: cut by `spotted`)", async () => {
     const { bridge, exec, wakes, logs } = rig();
@@ -200,7 +200,7 @@ describe("bug 3: a dressing is not cut by a zombie that has only been noticed fa
     bridge.interactMenus.set("item:91", [{ path: [1], label: "撕成碎布条", fn: RIP, class: "direct", available: true, reason: null, children: [] }]);
     bridge.interactQueues.set(RIP, { type: "ISRipClothing", ms: 500 });
     bridge.interactEffects.set(RIP, () => { bridge.player.injuries = []; });
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "interact", target: { itemId: 91 }, path: [1], fn: RIP, label: "撕成碎布条" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "interact", target: { itemId: 91 }, path: [1], fn: RIP, label: "撕成碎布条" } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => bridge.calls.some((call) => /interact/i.test(call.name)), 2_000, "the rip started");
     bridge.setZombies([hunter(5, 8.36)]);
     await until(() => logs.some((entry) => entry.event === "plan_node_done" && entry.data?.id === "n2"), 4_000, "the second step");

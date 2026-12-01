@@ -91,7 +91,7 @@ describe("plan executor: walking the steps", () => {
         default_while_thinking: "stand_still",
         nodes: [
           { id: "n1", label: "开门", action: { type: "door", key: "door:gone", op: "open" }, on: { blocked: "ask_l2:stand_still" } },
-          { id: "n2", action: { type: "wait", seconds: 0.05 } },
+          { id: "n2", action: { type: "sleep" } },
         ],
       }),
     );
@@ -137,7 +137,7 @@ describe("plan executor: the thinking gap never stands still", () => {
       plan({
         nodes: [
           { id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:shove_or_fight" } },
-          { id: "n2", action: { type: "wait", seconds: 0.05 } },
+          { id: "n2", action: { type: "sleep" } },
         ],
       }),
     );
@@ -157,7 +157,7 @@ describe("plan executor: the thinking gap never stands still", () => {
       plan({
         nodes: [
           { id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:close_nearest_door" } },
-          { id: "n2", action: { type: "wait", seconds: 0.05 } },
+          { id: "n2", action: { type: "sleep" } },
         ],
       }),
     );
@@ -177,7 +177,7 @@ describe("plan executor: the thinking gap never stands still", () => {
       plan({
         nodes: [
           { id: "n1", action: { type: "wait", seconds: 3 }, on: { zombie_1: "ask_l2:climb_escape_window" } },
-          { id: "n2", action: { type: "wait", seconds: 0.05 } },
+          { id: "n2", action: { type: "sleep" } },
         ],
       }),
     );
@@ -195,7 +195,7 @@ describe("plan executor: the thinking gap never stands still", () => {
       plan({
         nodes: [
           { id: "n1", label: "走回床边", action: { type: "move_to", x: HOME.x + 10, y: HOME.y }, on: { spotted: "ask_l2:hold_and_finish" } },
-          { id: "n2", action: { type: "wait", seconds: 0.05 } },
+          { id: "n2", action: { type: "sleep" } },
         ],
       }),
     );
@@ -513,9 +513,9 @@ describe("plan executor: hold_and_finish never holds a minutes-long step against
       nodes: [{ id: "n1", label: "坐着等外面散", action: { type: "wait", seconds, sit: true }, on: { spotted: "ask_l2:hold_and_finish", zombie_1: "ask_l2:hold_and_finish" } }],
     });
 
-  test("a 200 s sit with zombie_1 on hold_and_finish is cut when a zombie reaches the character: the body fights, the model is woken", async () => {
+  test("a 30 s sit with zombie_1 on hold_and_finish is cut when a zombie reaches the character: the body fights, the model is woken", async () => {
     const { bridge, exec, wakes } = rig();
-    exec.load(holdAll(200));
+    exec.load(holdAll(30));
     await sleep(30);
     bridge.setZombies([{ id: 1, distance: 6, x: HOME.x + 6, y: HOME.y, targetsPlayer: true, meleeReachable: false }]);
     await sleep(120);

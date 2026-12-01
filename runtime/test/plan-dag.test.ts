@@ -88,7 +88,7 @@ describe("plan graph: what is actually broken is refused with a reason", () => {
 
   test("an edge pointing back is refused: the graph may never loop", () => {
     const result = refused({
-      nodes: [step({ type: "wait" }, { id: "n1", on: { blocked: "n2" } }), step({ type: "wait" }, { id: "n2", on: { ok: "n1" } })],
+      nodes: [step({ type: "wait" }, { id: "n1", on: { blocked: "n2" } }), step({ type: "sleep" }, { id: "n2", on: { ok: "n1" } })],
     });
     expect(result.issues[0]).toContain("只能往后跳");
     const self = refused({ nodes: [step({ type: "wait" }, { id: "n1", on: { ok: "n1" } })] });

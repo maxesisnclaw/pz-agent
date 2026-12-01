@@ -54,7 +54,7 @@ describe("a walk the cerebellum's guard ended", () => {
     const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [dressing()];
     bridge.cerebellum.navPlan = () => ({ status: "failed", reason: "bleed_new", ms: 40 });
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "enter_building", buildingDefId: "4151" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "enter_building", buildingDefId: "4151" } }, { id: "n2", action: { type: "sleep" } }] }));
     // the guard's own word reaches the plan as the event, whether or not the live look has seen the wound yet
     await until(() => wakes.length > 0, 2_000, "the wake");
     expect(wakes[0]).toMatchObject({ event: "bleeding", whileThinking: "bandage_now", source: "result" });
@@ -67,7 +67,7 @@ describe("a walk the cerebellum's guard ended", () => {
     bridge.inventoryItems = [dressing()];
     bridge.player.injuries = bleeding;
     bridge.cerebellum.navPlan = () => ({ status: "failed", reason: "bleed_new", ms: 40 });
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "enter_building", buildingDefId: "4151" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "enter_building", buildingDefId: "4151" } }, { id: "n2", action: { type: "sleep" } }] }));
     await until(() => wakes.length > 0, 2_000, "the wake");
     expect(wakes[0]).toMatchObject({ event: "bleeding", whileThinking: "bandage_now" });
     await until(() => bridge.called("bandage").length > 0, 2_000, "the dressing");
@@ -81,7 +81,7 @@ describe("a walk the cerebellum's guard ended", () => {
       bridge.cerebellum.navPlan = () => ({ status: "failed", reason: "blocked_by_zombies", ms: 40 });
       // beyond the live look (9 tiles), inside the cerebellum's pocket (12): only the step's own result can tell the plan
       bridge.setZombies(Array.from({ length: count }, (_, index) => hunter(20 + index, 10 + index * 0.4)));
-      exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "N", distance: 12 } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+      exec.load(plan({ nodes: [{ id: "n1", action: { type: "head", direction: "N", distance: 12 } }, { id: "n2", action: { type: "sleep" } }] }));
       await until(() => wakes.length > 0, 2_000, "the wake");
       expect(wakes[0]!.event).toBe(event);
       expect(wakes[0]!.note).toContain("僵尸");
@@ -92,7 +92,7 @@ describe("a walk the cerebellum's guard ended", () => {
 
 describe("bleeding with a dressing: pull away first, then dress every wound (gen 32)", () => {
   const waitPlan = (exits: Record<string, string> = { bleeding: "ask_l2:bandage_now", zombie_1: "ask_l2:bandage_now" }) =>
-    plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: exits }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] });
+    plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: exits }, { id: "n2", action: { type: "sleep" } }] });
 
   test("a hunter 5 tiles away (old rule: dressed at once, the dressing gets bitten) is pulled away from first; the dressing comes only after the retreat", async () => {
     const { bridge, exec, wakes } = rig();
@@ -178,7 +178,7 @@ describe("bleeding with a dressing: pull away first, then dress every wound (gen
 });
 
 describe("a fight order never starts on a bleeding character that can stop the blood first", () => {
-  const fightPlan = (stance = "clear_pocket") => plan({ nodes: [{ id: "n1", action: { type: "combat", stance }, on: { ok: "n2" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] });
+  const fightPlan = (stance = "clear_pocket") => plan({ nodes: [{ id: "n1", action: { type: "combat", stance }, on: { ok: "n2" } }, { id: "n2", action: { type: "sleep" } }] });
 
   test("bleeding + a dressing in the pack + a hunter 6 tiles off: the 4 Hz script pre-empts the plan's clear_pocket — retreat, then the dressing — and the model is woken with the wound", async () => {
     const { bridge, exec, wakes } = rig();

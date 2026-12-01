@@ -552,7 +552,7 @@ function dmn(snap, mem) { return null; }`);
 
   test("the wait for the plan is not blind: a pack that shows up after the gap's action ended is answered with a retreat (soak-v2: both 23.5 min deaths stood idle while the horde arrived)", async () => {
     const { bridge, exec, wakes, logs } = rig();
-    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:stand_still" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] }));
+    exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 3 }, on: { bleeding: "ask_l2:stand_still" } }, { id: "n2", action: { type: "sleep" } }] }));
     await sleep(20);
     bridge.player.injuries = [{ part: "Hand_L", bleeding: true, bitten: false }];
     await until(() => wakes.length > 0, 1_500, "the wake");
