@@ -146,7 +146,11 @@ describe("OBS WebSocket v5 handshake", () => {
     const { obs, controller } = live({ scene: "Some Other Scene" });
     controller.update(playing);
     controller.start();
-    await until(() => controller.status().connected && obs.scene === "PZ-AI-Live", 3_000, "AI scene on air");
+    await until(
+      () => controller.status().connected && obs.scene === "PZ-AI-Live" && controller.status().currentScene === "PZ-AI-Live",
+      3_000,
+      "AI scene on air",
+    );
     expect(obs.identifies[0]).toMatchObject({ rpcVersion: 1 });
     expect(obs.identifies[0]!.authentication).toBeUndefined();
     expect(obs.identifies[0]!.eventSubscriptions).toBe(4);
