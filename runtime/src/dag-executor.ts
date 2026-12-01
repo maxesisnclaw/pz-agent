@@ -881,6 +881,7 @@ export class DagExecutor {
       await this.tallyKills(before);
     }
     if (end.kind !== "fuse") await this.releaseBody("while_fight_done");
+    if (end.kind === "calm" && !end.sawZombies && action.stance === "clear_pocket") this.pilot.noteClearPocketCalm();
     return end.kind !== "calm" || end.sawZombies;
   }
 

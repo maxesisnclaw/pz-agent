@@ -16,7 +16,8 @@ export const isWalledOff = (zombie: ZombieSighting): boolean => zombie.visible =
  * pounding at the wall or not, it cannot reach the character right now. The bridge's fight orders leave such zombies out of the
  * pocket the same way; soak-v2 had them keep the thinking gap's retreat and the menu prefetch going for as long as they stood there.
  */
-export const isShutOut = (state: Pick<PlayerState, "isOutside">, zombie: ZombieSighting): boolean => state.isOutside === false && zombie.visible === false && zombie.sameBuilding === false;
+export const isShutOut = (state: Pick<PlayerState, "isOutside">, zombie: ZombieSighting): boolean =>
+  state.isOutside === false && zombie.visible === false && (zombie.sameBuilding === false || zombie.meleeReachable === false);
 
 /** Zombies on the player's own floor closer than `radius`, walled-off ones excluded (see {@link isWalledOff}). */
 export function zombiesWithin(state: Pick<PlayerState, "nearestZombies" | "z">, radius: number): ZombieSighting[] {

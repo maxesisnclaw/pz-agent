@@ -30,6 +30,15 @@ export const REFLEX_RETRY_MS = 1_200;
 export const BANDAGE_COOLDOWN_MS = 8_000;
 export const BANDAGE_MOVE_AWAY = 1.2;
 
+/**
+ * After a 4 Hz `combat/clear_pocket` ended `calm` with nothing in the pocket (nothing reachable, or only zombies behind a wall or a shut
+ * door) the same answer is not allowed to pre-empt a running plan step for this long: otherwise the script re-asks every tick, the bridge
+ * calls it calm after 1.2 s and the plan never gets to run (the 23:27 deadlock: 8 plans cut in 2 ms each). A zombie in the bridge's
+ * pocket (`tracked > 0`) or a reachable one within {@link CALM_RELEASE_DIST} tiles ends the cool-down at once.
+ */
+export const CALM_COOLDOWN_MS = 4_000;
+export const CALM_RELEASE_DIST = 4;
+
 const notInGame = (error: unknown): boolean => error instanceof BridgeError && error.notInGame;
 
 /** What the executor can do with an action; implemented by the executor's own primitives. */
@@ -189,6 +198,8 @@ export class ReflexPilot {
   private seenActionSeq = -1;
   private bandageCooling: { until: number; x: number; y: number; floor: number } | null = null;
   private heldLogAt = -Infinity;
+  private calmUntil = -Infinity;
+  private pocketTracked = 0;
 
   constructor(private readonly options: PilotOptions) {
     this.runtime = options.runtime;
@@ -207,6 +218,27 @@ export class ReflexPilot {
     const spare = bestMeleeWeapon(inventory.items.filter((item) => !item.equipped));
     this.bag = { at: now, hasBandage: inventory.items.some(canDressWith), hasSpare: spare !== null };
     return this.bag;
+  }
+
+  /** A clear_pocket the script asked for just ended `calm` with nothing in the pocket: hold that answer back for {@link CALM_COOLDOWN_MS}. */
+  noteClearPocketCalm(): void {
+    this.calmUntil = this.options.clock.now() + CALM_COOLDOWN_MS;
+    this.options.log("reflex_calm_cooldown", { ms: CALM_COOLDOWN_MS });
+  }
+
+  /** True while a script answer of `combat/clear_pocket` is held back (see {@link CALM_COOLDOWN_MS}); a real reachable threat lifts it. */
+  clearPocketHeld(snap: ReflexSnapshot): boolean {
+    if (this.calmUntil === -Infinity) return false;
+    const live = this.pocketTracked > 0 || snap.zombies.some((zombie) => !zombie.walled && !zombie.down && zombie.dist <= CALM_RELEASE_DIST);
+    if (live || this.options.clock.now() >= this.calmUntil) {
+      this.calmUntil = -Infinity;
+      return false;
+    }
+    return true;
+  }
+
+  private heldClearPocket(action: ReflexAction | null, snap: ReflexSnapshot): boolean {
+    return action?.type === "combat" && action.stance === "clear_pocket" && this.clearPocketHeld(snap);
   }
 
   /** Starts the dressing cool-down at the character's present square (the game just cancelled a dressing here). */
@@ -253,6 +285,7 @@ export class ReflexPilot {
     const state = known ?? (await bridge.state());
     this.noteActions(state);
     const [ctl, sectors, bag] = await Promise.all([bridge.ctlState().catch(() => null), bridge.sectors(15).catch(() => null), this.bagFacts()]);
+    this.pocketTracked = ctl?.pocket?.tracked ?? 0;
     const now = clock.now();
     const snap = buildSnapshot({ now, state, ctl, sectors, plan, hasBandage: bag.hasBandage, hasSpareWeapon: bag.hasSpare, previous: this.prev });
     const zombies = new Map<number, { x: number; y: number }>();
@@ -272,6 +305,7 @@ export class ReflexPilot {
     const { snap } = await this.capture(plan, known);
     const decision = this.runtime.tickReflex(snap);
     if (!decision.action) return null;
+    if (this.heldClearPocket(decision.action, snap)) return null;
     // a dressing in place is held back where the game just refused one (stairs, a wedge): the walk that moves the character off it goes on
     if (decision.action.type === "bandage" && this.bandageHeld(snap)) {
       this.logHeld(snap, "guard");
@@ -301,6 +335,7 @@ export class ReflexPilot {
         if (snap) {
           const fromReflex = this.runtime.tickReflex(snap);
           let action = fromReflex.action;
+          if (this.heldClearPocket(action, snap)) action = null;
           let source: "reflex" | "dmn" = "reflex";
           if (action?.type === "bandage" && this.bandageHeld(snap)) {
             this.logHeld(snap, "gap");

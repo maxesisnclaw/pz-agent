@@ -115,7 +115,8 @@ describe("a zombie pounding at the wall outside is not a hunter of the character
     expect(isShutOut({ isOutside: true }, withFloor(pounding))).toBe(false);
     expect(isShutOut(inside, comingIn)).toBe(false);
     expect(isShutOut(inside, withFloor({ ...pounding, visible: true } as ZombieSighting))).toBe(false);
-    expect(isShutOut(inside, withFloor({ ...pounding, sameBuilding: undefined } as ZombieSighting))).toBe(false); // an old bridge without the flag: never assumed
+    expect(isShutOut(inside, withFloor({ ...pounding, sameBuilding: undefined, meleeReachable: undefined } as ZombieSighting))).toBe(false); // an old bridge without the flags: never assumed
+    expect(isShutOut(inside, withFloor({ ...pounding, sameBuilding: true } as ZombieSighting))).toBe(true); // same building, no line and no melee reach: an inner wall / shut inner door
   });
 
   test("huntersWithin (what the thinking gap's retreat loop asks) skips the one at the wall and keeps the one inside", () => {
