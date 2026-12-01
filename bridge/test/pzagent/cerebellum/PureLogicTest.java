@@ -27,6 +27,13 @@ public final class PureLogicTest {
         finalSoakProgressWatch();
         finalSoakNavGuard();
         finalSoakPeelCalm();
+        gen14GuardPace();
+        gen14Breakout();
+        gen14PeelDirection();
+        doorCourtesyWindow();
+        doorCourtesyInnerAndOuter();
+        doorCourtesyNeverTwice();
+        doorCourtesyZombieAtTheFrame();
         System.out.println(checks + " checks, " + failures + " failures");
         if (failures > 0) {
             System.exit(1);
@@ -303,6 +310,93 @@ public final class PureLogicTest {
         check(!NavGuard.hurt(1, 1, 99f, 100f), "the same wounds as at the start: no new reason");
         check(NavGuard.hurt(1, 1, 90f, 100f), "ten health lost since the start ends the walk even without a new wound");
         check(!NavGuard.hurt(0, 0, 100f, 100f), "a healthy walk is left alone");
+    }
+
+    /**
+     * gen 14, 15:07:09-15:08:00: four zombies stayed 0.4-1.3 tiles off a retreating character for 50 s; the net movement was 0.0-0.9 tiles in every 3 s.
+     * A zombie inside 0.8 tiles is never "trailing" a runner that has not got up speed, so each frame had a guard shove to make and the legs never moved.
+     */
+    private static void gen14GuardPace() {
+        check(!Tactics.trailing(0.5f, -1f, 0.3f), "a zombie 0.5 tiles behind a character that is going nowhere is not trailing (the shove stays possible)");
+        check(!Tactics.guardShoveDue(10, false), "10 frames after a shove, the way open: no new shove (keep running)");
+        check(!Tactics.guardShoveDue(74, false), "74 frames after a shove, the way open: still running");
+        check(Tactics.guardShoveDue(75, false), "1.25 s after a shove the pace is due again");
+        check(Tactics.guardShoveDue(1000, false), "no shove for a long time: due");
+        check(Tactics.guardShoveDue(5, true), "a zombie that stands in the way is shoved at once, whatever the pace");
+        // is it in the way? (dot of its offset with the unit heading, over its distance)
+        check(Tactics.zombieAhead(0.9f, 1.0f), "straight ahead is in the way");
+        check(Tactics.zombieAhead(0.5f, 1.0f), "60 degrees off the heading is the edge of the way");
+        check(!Tactics.zombieAhead(0.2f, 1.0f), "nearly sideways is not in the way");
+        check(!Tactics.zombieAhead(-0.8f, 0.8f), "a zombie behind the heading is not in the way");
+        check(!Tactics.zombieAhead(0f, 0f), "a zombie at distance zero gives no direction");
+        check(Tactics.GUARD_PACE_FRAMES == 75, "the pace is 1.25 s at 60 Hz");
+    }
+
+    /** gen 14: six outdoor `trapped` verdicts, each a 6 s stand-and-fight with a weapon that had taken nothing off the pack (28 of 47 s). */
+    private static void gen14Breakout() {
+        check(Tactics.breakoutFirst(false, 0, 0.8f), "the first going-nowhere in the open is a breakout (run for it), not a fight");
+        check(Tactics.breakoutFirst(false, 1, 0.8f), "the second one too");
+        check(!Tactics.breakoutFirst(false, 2, 0.8f), "after two breakouts the close fight is the answer");
+        check(!Tactics.breakoutFirst(true, 0, 0.8f), "indoors (walls) it is the fight at once, as before");
+        check(!Tactics.breakoutFirst(false, 0, 0.05f), "no breath left to run with: fight");
+        check(Tactics.BREAKOUT_FRAMES == 120, "a breakout is 2 s");
+    }
+
+    /** gen 14: `dir: "SE"` / `"S"` was asked for with zombies on the character; the named way is a lean and is dropped while it is shut. */
+    private static void gen14PeelDirection() {
+        check(Tactics.peelDirOpen(5, 0f), "five open steps and nobody in it: the named way counts");
+        check(Tactics.peelDirOpen(3, 0.29f), "three open steps, a zombie far enough off: still open");
+        check(!Tactics.peelDirOpen(2, 0f), "a wall or fence two steps ahead: shut");
+        check(!Tactics.peelDirOpen(5, 0.3f), "a standing zombie 2.8 tiles dead ahead: shut");
+        check(!Tactics.peelDirOpen(0, 1f), "walled and crowded: shut");
+        // the weight of one zombie straight ahead is cos / (dist + 0.5): where the threshold falls
+        check(1f / (2.8f + 0.5f) >= Tactics.PEEL_DIR_MAX_SECTOR - 0.01f, "the sector weight of one zombie 2.8 tiles ahead reaches the threshold");
+        check(1f / (4.0f + 0.5f) < Tactics.PEEL_DIR_MAX_SECTOR, "one zombie 4 tiles ahead does not shut the named way");
+    }
+
+    /** Bridge 0.7.1: the door pulled shut behind the character, 0.6-1.3 tiles beyond the frame. */
+    private static void doorCourtesyWindow() {
+        check(DoorCourtesy.inWindow(0.6f, 0f), "0.6 tiles past the frame: now");
+        check(DoorCourtesy.inWindow(1.3f, 0.2f), "1.3 tiles past: last moment");
+        check(DoorCourtesy.inWindow(1.0f, 0.89f), "walked through at the edge of the line");
+        check(!DoorCourtesy.inWindow(0.5f, 0f), "standing at the middle of the next square (0.5): not clear of the frame yet");
+        check(!DoorCourtesy.inWindow(0.0f, 0f), "in the doorway: never");
+        check(!DoorCourtesy.inWindow(-0.7f, 0f), "on the side it came from: never (that would shut it in its own face)");
+        check(!DoorCourtesy.inWindow(1.31f, 0f), "1.3 tiles is the limit: later the door stays open");
+        check(!DoorCourtesy.inWindow(1.0f, 1.2f), "past the side of the frame, not through it");
+    }
+
+    private static void doorCourtesyInnerAndOuter() {
+        // a walk (enter_building / go_room / goto / approach / head) shuts the house door only
+        check(DoorCourtesy.exteriorDoor(true, false), "a room on one side, outdoors on the other: the house door");
+        check(DoorCourtesy.exteriorDoor(false, true), "...whichever way it is crossed");
+        check(!DoorCourtesy.exteriorDoor(true, true), "a room on both sides: an inner door");
+        check(!DoorCourtesy.exteriorDoor(false, false), "outdoors on both sides (a garden gate): not the house door");
+        float clear = Float.POSITIVE_INFINITY;
+        check(DoorCourtesy.shouldClose(true, false, true, true, false, 0.9f, 0f, clear), "a walk shuts the house door");
+        check(!DoorCourtesy.shouldClose(true, false, false, true, false, 0.9f, 0f, clear), "a walk leaves the inner doors of the house open (sight lines)");
+        check(DoorCourtesy.shouldClose(true, true, false, true, false, 0.9f, 0f, clear), "a retreat out of a house shuts the inner doors too");
+        check(DoorCourtesy.shouldClose(true, true, true, true, false, 0.9f, 0f, clear), "...and the house door");
+        check(!DoorCourtesy.shouldClose(false, true, true, true, false, 0.9f, 0f, clear), "autoCloseDoors:false turns it off, retreat or not");
+        check(!DoorCourtesy.shouldClose(true, false, true, false, false, 0.9f, 0f, clear), "a door that is shut already is left alone");
+    }
+
+    private static void doorCourtesyNeverTwice() {
+        check(!DoorCourtesy.shouldClose(true, true, true, true, true, 0.9f, 0f, Float.POSITIVE_INFINITY), "one door once per trip: never opened and shut again");
+        check(DoorCourtesy.key(10, 20, 11, 20, 0) == DoorCourtesy.key(11, 20, 10, 20, 0), "the same door edge is the same key from both sides");
+        check(DoorCourtesy.key(10, 20, 10, 21, 0) == DoorCourtesy.key(10, 21, 10, 20, 0), "...north-south too");
+        check(DoorCourtesy.key(10, 20, 11, 20, 0) != DoorCourtesy.key(10, 21, 11, 21, 0), "two neighbouring doors are two keys");
+        check(DoorCourtesy.key(10, 20, 11, 20, 0) != DoorCourtesy.key(10, 20, 11, 20, 1), "the same square pair on another floor is another door");
+        check(DoorCourtesy.key(10, 20, 10, 21, 0) != DoorCourtesy.key(10, 20, 11, 20, 0), "an east-west and a north-south door of one square are two keys");
+    }
+
+    private static void doorCourtesyZombieAtTheFrame() {
+        check(!DoorCourtesy.zombieFree(0.4f), "a zombie in the doorway: a door does not close on it");
+        check(!DoorCourtesy.zombieFree(1.2f), "a zombie at the frame (next square): not now");
+        check(DoorCourtesy.zombieFree(1.25f), "a zombie 1.25 tiles from the middle of the door is clear of the frame");
+        check(DoorCourtesy.zombieFree(Float.POSITIVE_INFINITY), "nobody about");
+        check(!DoorCourtesy.shouldClose(true, true, true, true, false, 0.9f, 0f, 0.8f), "a retreat does not shut a door on a zombie that is at the frame");
+        check(DoorCourtesy.shouldClose(true, true, true, true, false, 0.9f, 0f, 3.0f), "a zombie 3 tiles behind: the door goes shut in its face");
     }
 
     /** gen 32, 07:19:04-07:19:06: two zombies pushed over, two tiles of retreat, "peeled", then the character bled to death. gen 31: peeled after 2 tiles, turned back. */

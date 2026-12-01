@@ -14,12 +14,21 @@ import { AbortedError, type Clock, type LogFn } from "../infra";
 import { canDressWith } from "../items";
 import { bestMeleeWeapon } from "../skills/combat";
 import type { ReflexRuntime } from "./runtime";
-import { buildSnapshot, type PlanContext, type PreviousTick } from "./snapshot";
+import { buildSnapshot, onStairsAt, type PlanContext, type PreviousTick } from "./snapshot";
 import { actionKey, actionLabel, type ReflexAction, type ReflexSnapshot } from "./types";
 
 const BAG_TTL_MS = 1_500;
 /** An action that ended (or failed at once) is not started again sooner than this, so a script that keeps asking cannot spin the bridge. */
 export const REFLEX_RETRY_MS = 1_200;
+
+/**
+ * After the game refuses a dressing where the character stands (`ISApplyBandage` cancelled: on the slope of a flight of stairs, wedged by
+ * a crowd) the script's `bandage` answer is held back for this long, or until the character has moved this far or changed floor: a
+ * dressing asked for again on the same square only gets cancelled again and, run as a pre-emption, cuts the walk that was about to
+ * change the square (gen 13 died on a stair flight, six milliseconds of 4 Hz `bandage` after every step of the walk down).
+ */
+export const BANDAGE_COOLDOWN_MS = 8_000;
+export const BANDAGE_MOVE_AWAY = 1.2;
 
 const notInGame = (error: unknown): boolean => error instanceof BridgeError && error.notInGame;
 
@@ -177,6 +186,9 @@ export class ReflexPilot {
   private prev: PreviousTick | null = null;
   private prevAt = 0;
   private bag: { at: number; hasBandage: boolean; hasSpare: boolean } | null = null;
+  private seenActionSeq = -1;
+  private bandageCooling: { until: number; x: number; y: number; floor: number } | null = null;
+  private heldLogAt = -Infinity;
 
   constructor(private readonly options: PilotOptions) {
     this.runtime = options.runtime;
@@ -197,10 +209,49 @@ export class ReflexPilot {
     return this.bag;
   }
 
+  /** Starts the dressing cool-down at the character's present square (the game just cancelled a dressing here). */
+  noteBandageCancelled(x: number, y: number, z: number): void {
+    this.bandageCooling = { until: this.options.clock.now() + BANDAGE_COOLDOWN_MS, x, y, floor: Math.round(z) };
+  }
+
+  /** The engine's own verdicts on the timed actions since the last look: a cancelled `ISApplyBandage` starts the cool-down. */
+  private noteActions(state: PlayerState): void {
+    const ends = state.recentActions ?? [];
+    if (ends.length === 0) return;
+    const top = Math.max(...ends.map((end) => end.seq));
+    // a lower number than before is a new world: every verdict in it is news
+    const seen = top < this.seenActionSeq ? -1 : this.seenActionSeq;
+    this.seenActionSeq = top;
+    if (ends.some((end) => end.seq > seen && end.outcome !== "completed" && /ApplyBandage|Bandage/i.test(end.type))) this.noteBandageCancelled(state.x, state.y, state.z);
+  }
+
+  /**
+   * True while a dressing asked for in place would only be cancelled again: the character is on a flight of stairs, or the game
+   * cancelled one within the cool-down and the character has neither moved {@link BANDAGE_MOVE_AWAY} tiles nor changed floor.
+   */
+  bandageHeld(snap: Pick<ReflexSnapshot, "onStairs" | "x" | "y" | "z">): boolean {
+    if (snap.onStairs) return true;
+    const cooling = this.bandageCooling;
+    if (!cooling) return false;
+    if (this.options.clock.now() >= cooling.until || Math.round(snap.z) !== cooling.floor || Math.hypot(snap.x - cooling.x, snap.y - cooling.y) >= BANDAGE_MOVE_AWAY || onStairsAt(snap.z)) {
+      this.bandageCooling = null;
+      return false;
+    }
+    return true;
+  }
+
+  private logHeld(snap: ReflexSnapshot, where: string): void {
+    const now = this.options.clock.now();
+    if (now - this.heldLogAt < 2_000) return;
+    this.heldLogAt = now;
+    this.options.log("reflex_bandage_held", { where, onStairs: snap.onStairs, x: snap.x, y: snap.y, z: snap.z });
+  }
+
   /** One snapshot of this instant. Throws what `bridge.state()` throws; the other reports are optional (an old bridge has none). */
   async capture(plan: PlanContext, known?: PlayerState): Promise<{ snap: ReflexSnapshot; state: PlayerState }> {
     const { bridge, clock } = this.options;
     const state = known ?? (await bridge.state());
+    this.noteActions(state);
     const [ctl, sectors, bag] = await Promise.all([bridge.ctlState().catch(() => null), bridge.sectors(15).catch(() => null), this.bagFacts()]);
     const now = clock.now();
     const snap = buildSnapshot({ now, state, ctl, sectors, plan, hasBandage: bag.hasBandage, hasSpareWeapon: bag.hasSpare, previous: this.prev });
@@ -221,6 +272,11 @@ export class ReflexPilot {
     const { snap } = await this.capture(plan, known);
     const decision = this.runtime.tickReflex(snap);
     if (!decision.action) return null;
+    // a dressing in place is held back where the game just refused one (stairs, a wedge): the walk that moves the character off it goes on
+    if (decision.action.type === "bandage" && this.bandageHeld(snap)) {
+      this.logHeld(snap, "guard");
+      return null;
+    }
     this.options.log("reflex_override", { version: decision.version, action: actionLabel(decision.action), plan: plan.kind, stance: plan.stance, hp: snap.hp, bleeding: snap.bleeding, reachable: snap.zombiesReachable, nearest: snap.nearestAnyDist });
     return { action: decision.action, snap };
   }
@@ -246,6 +302,10 @@ export class ReflexPilot {
           const fromReflex = this.runtime.tickReflex(snap);
           let action = fromReflex.action;
           let source: "reflex" | "dmn" = "reflex";
+          if (action?.type === "bandage" && this.bandageHeld(snap)) {
+            this.logHeld(snap, "gap");
+            action = null;
+          }
           if (!action) {
             action = this.runtime.tickDmn(snap).action;
             source = "dmn";

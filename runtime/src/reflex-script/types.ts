@@ -78,6 +78,8 @@ export interface ReflexSnapshot {
   /** Name of the room ("" outdoors). */
   room: string;
   z: number;
+  /** The character is on the slope of a flight of stairs (`z` is not a whole floor): the game cancels a dressing there, so never answer `bandage` in place. */
+  onStairs: boolean;
   x: number;
   y: number;
   /** A timed game action (a dressing, equipping, a transfer) is running: it should not be cut without a reason. */

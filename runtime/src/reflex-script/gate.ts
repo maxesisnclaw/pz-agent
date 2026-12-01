@@ -234,6 +234,7 @@ export function makeSnapshot(w: World): ReflexSnapshot {
     indoors,
     room: indoors ? "room" : "",
     z: 0,
+    onStairs: false,
     x: Math.round(w.px * 100) / 100,
     y: Math.round(w.py * 100) / 100,
     busy: w.lock !== null,

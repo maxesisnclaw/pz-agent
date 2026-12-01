@@ -77,16 +77,31 @@ function coneDirs(dir) {   // 一个方向及其左右相邻扇区
 }
 
 // 甩怪：室外沿最开阔且没怪的反方向；室内不指定方向，让小脑自己找出口。已经在撤时沿用原方向，避免每个 tick 改向。
+// 撤退方向被堵死：前方扇区离障碍不到 4 格、有怪贴在 5 格内，或 6 格内有怪落在方向 45° 内（逼近的怪不能再沿用旧方向）
+function peelBlocked(snap, dir) {
+  var s = snap.sectors[dir];
+  if (s && (s.clearDist < 4 || s.nearestZombie < 5)) return true;
+  for (var i = 0; i < snap.zombies.length; i++) {
+    var z = snap.zombies[i];
+    if (z.walled || z.down || z.dist > 6) continue;
+    if (angleBetween(dir, z.dx, z.dy) <= 45) return true;
+  }
+  return false;
+}
 function peel(snap, mem, list) {
   var action = { type: "combat", stance: "peel_retreat" };
   if (snap.bodyOrder === "combat/peel_retreat" && mem.peelDir) {
-    action.dir = mem.peelDir;
-    return action;
+    // 沿用旧方向以免每个 tick 改向；但旧方向前面已有怪或障碍时重新选（每 1.5 秒最多换一次，免得来回抖）
+    if (!peelBlocked(snap, mem.peelDir) || snap.t - (mem.peelPickT || 0) < 1500) {
+      action.dir = mem.peelDir;
+      return action;
+    }
+    mem.peelDir = null;
   }
   mem.peelDir = null;
   if (!snap.indoors) {
     var pick = openDir(snap, { away: awayFrom(snap, list), minClear: 6 });
-    if (pick && pick.score >= 4) { action.dir = pick.dir; mem.peelDir = pick.dir; }
+    if (pick && pick.score >= 4) { action.dir = pick.dir; mem.peelDir = pick.dir; mem.peelPickT = snap.t; }
   }
   return action;
 }
@@ -111,6 +126,12 @@ function reflex(snap, mem) {
 
   // 1. 流血且有绷带：先拉开再包，绝不贪刀
   if (snap.bleeding > 0 && snap.hasBandage) {
+    var dressNow = near >= SAFE_DRESS || ((mem.peels || 0) >= 3 && near >= 2.5);
+    if (dressNow && snap.onStairs) {
+      // 楼梯斜坡上游戏会直接取消 ISApplyBandage，原地返回 bandage 只会把正在下楼梯的导航切停、反复挪不开：放行导航，有怪逼近就撤
+      if (threats.length > 0 && near < SAFE_DRESS) return peel(snap, mem, threats);
+      return null;
+    }
     if (near >= SAFE_DRESS) { mem.peels = 0; return { type: "bandage" }; }
     if ((mem.peels || 0) >= 3 && near >= 2.5) return { type: "bandage" };   // 追兵一直跟着：贴身以外的距离也要包
     return peel(snap, mem, threats);

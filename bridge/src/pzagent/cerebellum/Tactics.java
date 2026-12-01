@@ -129,4 +129,43 @@ final class Tactics {
     static boolean peelApproaching(float nearestAny, float referenceDist) {
         return nearestAny < referenceDist - PEEL_CALM_APPROACH;
     }
+
+    // ---- gen 14 (2026-12-01 15:07-15:08, 27 s of peel_retreat outdoors against four zombies, dead): the retreat that stood still ------------
+
+    /**
+     * Between two guard shoves of one retreat the character runs for this long (1.25 s at 60 Hz) unless the way is shut. A zombie that stays
+     * within 0.4-1.1 tiles of a character that is not yet moving fast is never "trailing" (see {@link #trailing}), so with four of them on it
+     * there was always one to shove: the retreat turned into a chain of shoves, each of which holds the legs for the length of the swing.
+     */
+    static final int GUARD_PACE_FRAMES = 75;
+    /** A zombie in the half-plane this far ahead of the way out (cosine of the angle between them) is in the way, not behind. */
+    static final float GUARD_AHEAD_COS = 0.5f;
+
+    /** The shove goes ahead: the pace has run out, or what is on the character blocks the way (or there is no way at all). */
+    static boolean guardShoveDue(int framesSinceLastShove, boolean wayBlocked) {
+        return wayBlocked || framesSinceLastShove >= GUARD_PACE_FRAMES;
+    }
+
+    /** A zombie within bite distance stands in the direction the retreat is heading. */
+    static boolean zombieAhead(float dotWithHeading, float dist) {
+        return dist > 1e-3f && dotWithHeading / dist >= GUARD_AHEAD_COS;
+    }
+
+    /** How long the first breakouts of an outdoor retreat last: pure running, no shoves (2 s). */
+    static final int BREAKOUT_FRAMES = 120;
+    /** Pure-running breakouts tried per order before a trapped retreat is turned into the close fight. */
+    static final int BREAKOUTS_PER_ORDER = 2;
+
+    /** A trapped outdoor retreat first runs for it (guard shoves off) before it stands and fights; indoors it fights at once (walls). */
+    static boolean breakoutFirst(boolean indoors, int breakoutsTried, float endurance) {
+        return !indoors && breakoutsTried < BREAKOUTS_PER_ORDER && endurance > 0.12f;
+    }
+
+    /** The sector scoring counts a named direction (peel_retreat dir) only while it is open: 3+ open look-ahead steps, nothing standing right in it. */
+    static final int PEEL_DIR_MIN_STEPS = 3;
+    static final float PEEL_DIR_MAX_SECTOR = 0.3f;
+
+    static boolean peelDirOpen(int openSteps, float sectorWeight) {
+        return openSteps >= PEEL_DIR_MIN_STEPS && sectorWeight < PEEL_DIR_MAX_SECTOR;
+    }
 }

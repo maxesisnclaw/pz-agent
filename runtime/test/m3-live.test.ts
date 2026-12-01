@@ -1200,13 +1200,36 @@ describe("fixes from the real screenshots", () => {
     expect(overlay.reasonText(broadcast)).toEqual({ text: "当前课题：先去加油站找汽油，给发电机供电做准备", subject: true });
   });
 
-  test("the four evolution blocks always fit: a quarter of the column each, two-line copy", async () => {
+  test("the four evolution blocks always fit: each takes the height of its own text (at most three lines), none is cut across its second line (plan B)", async () => {
     const css = read("standby.css");
     expect(css).toMatch(/\.col\s*{[^}]*display:\s*flex[^}]*flex-direction:\s*column/);
-    expect(css).toMatch(/\.blk\s*{[^}]*flex:\s*1 1 0[^}]*min-height:\s*0/);
+    const blk = /\.blk\s*{([^}]*)}/.exec(css)?.[1] ?? "";
+    expect(blk).toContain("flex: 0 1 auto");
+    expect(blk).toContain("justify-content: flex-start");
+    expect(blk).toContain("min-height: 0");
+    expect(blk).toContain("padding: 0.44rem 0.75rem");
+    expect(blk).toContain("font-size: 1.02rem");
+    expect(blk).toContain("line-height: 1.35");
+    expect(blk).not.toContain("flex: 1 1 0");
+    const title = /\.blk \.bt\s*{([^}]*)}/.exec(css)?.[1] ?? "";
+    expect(title).toContain("font-size: 0.85rem");
+    expect(title).toContain("line-height: 1.22");
+    expect(title).toContain("margin-bottom: 0.16rem");
     const clamp = /\.blk \.tx\s*{([^}]*)}/.exec(css)?.[1] ?? "";
-    expect(clamp).toContain("-webkit-line-clamp: 2");
-    expect(clamp).not.toContain("line-clamp: 3");
+    expect(clamp).toContain("-webkit-line-clamp: 3");
+    expect(clamp).toContain("max-height: 4.08em");
+    expect(clamp).not.toContain("line-clamp: 2");
+    // the frame around them (plan B at 1920x1080)
+    expect(/\.wrap\s*{([^}]*)}/.exec(css)?.[1]).toMatch(/gap: 0\.55rem;[\s\S]*padding: 0\.95rem 2rem 1\.25rem/);
+    expect(/\.stat\s*{([^}]*)}/.exec(css)?.[1]).toContain("padding: 0.55rem 0.95rem 0.6rem");
+    const s = /\.s\s*{([^}]*)}/.exec(css)?.[1] ?? "";
+    expect(s).toContain("min-height: 2.5em");
+    expect(s).toContain("font-size: 1.02rem");
+    expect(s).toContain("line-height: 1.32");
+    const col = /\.col\s*{([^}]*)}/.exec(css)?.[1] ?? "";
+    expect(col).toContain("gap: 0.48rem");
+    expect(col).toContain("padding: 0.72rem 1.08rem");
+    expect(/\.col h2\s*{([^}]*)}/.exec(css)?.[1]).toContain("font-size: 1.48rem");
 
     const long = "靠潜行拿书包与撬棍，避开主街清 5 栋民宅，第二天在仓库翻到斧头之后才开始正面清理街上的落单僵尸，并把尸体拖进屋里避免引来更多";
     const clock = { t: 1_000_000 };
@@ -1219,7 +1242,7 @@ describe("fixes from the real screenshots", () => {
     for (const id of ["evo-champion", "evo-cause", "evo-adjust", "evo-next"]) {
       const box = win.document.getElementById(id);
       expect(box).not.toBeNull();
-      expect(box!.querySelector(".tx")!.textContent).toBe(long); // the whole copy is in the page; only CSS cuts it at two lines
+      expect(box!.querySelector(".tx")!.textContent).toBe(long); // the whole copy is in the page; only CSS cuts it at three lines
       expect(box!.classList.contains("empty")).toBe(false);
     }
   });

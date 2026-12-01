@@ -1007,6 +1007,37 @@ allocated once; 8-neighbour moves stay on one floor). A flight is a chain of ord
 Development only (the vanilla game has no cheat for these; they only add vanilla things): `POST /debug/give {type,count}`,
 `POST /debug/spawn_zombies {count,dir|x,y,distance,spreadDeg}`, `POST /debug/teleport {x,y,z}`, `POST /debug/clear_zombies`,
 `POST /debug/speed {speed}`, `POST /debug/set_time {hour}` (moves the clock inside the current day without touching the date or the nights counter — to reach midnight or the early morning without waiting 15 game hours).
+
+## Bridge 0.7.1: the door shut behind you, and a retreat that actually leaves (`pzagent.cerebellum`)
+
+Two changes to the 60 Hz cerebellum; no new route, no new field outside the ones named here.
+
+### The navigator pulls the door shut behind the character (`autoCloseDoors`, default `true`)
+
+When a `navigate` order walks the character through an open door (one it pushed open a moment ago, or one that already stood open) and the character
+is **0.6-1.3 tiles beyond the door frame**, on the line through it, the navigator calls `ToggleDoor` once (`door_auto_close` event): no stop, no turn, the
+hand is not touched. Rules (`DoorCourtesy`, game-free, tested in `bridge/test.ps1`):
+
+* **Which doors.** `enter_building` / `go_room` / `goto` / `approach` / `head` shut **the door of a house only** (one side in a room, the other outdoors),
+  so the rooms of the character's own house stay open to look through. The retreat's way out of a building (`peel_retreat` indoors, `exit_route`) shuts
+  **every door it passes**, inner ones too: the pack behind loses 2-4 s at each.
+* **Never twice, never in its own face.** One door is shut at most once per order; a door that is shut already, one that a zombie (standing or fallen)
+  is within 1.25 tiles of, and one the rest of the path goes back through are left alone.
+* `params.autoCloseDoors: false` (on a `navigate` order, or on `combat/peel_retreat` for its way out) turns it off. The combat stances' own walks (the stand point of
+  `lure_to_fence`) never shut doors.
+
+### `combat/peel_retreat` outdoors: what gen 14 (2026-12-01 15:07-15:08, four zombies, dead) showed
+
+`/ctl/state.combat` gains `guardShovesPaced` (frames in which a guard shove waited for the pace), `breakouts` and `peelDirDeflections`. New telemetry events: `breakout`, `peel_dir_deflected`.
+
+* **Guard shoves are paced.** A zombie inside bite distance that stays within 0.4-1.1 tiles of a character that has not got up speed is never "trailing", so with four
+  of them on it there was a shove to make in every frame and the legs never moved (net movement 0.0-0.9 tiles in every 3 s for 50 s). Now one guard shove per 1.25 s
+  of running while the way is open; at once when a zombie stands in the heading's half-plane (60 degrees) or there is no way at all.
+* **A going-nowhere in the open is first answered by running** (`breakout`: guard shoves off for 2 s, twice per order), and only then by the close fight (`trapped`, 6 s);
+  indoors it is still the fight at once. Gen 14 spent 28 of its last 47 s in that fight with a weapon that had taken nothing off the pack.
+* **`dir` is a lean, not a rule.** The named direction counts in the sector scoring only while it is open (three open look-ahead steps and no standing zombie
+  within about 2.8 tiles dead ahead); while it is shut the best open sector wins whichever way it lies (`peel_dir_deflected`).
+
 ## Updating to a new game build
 
 The bridge calls the game's own classes directly, so a game update can break it at compile time — or worse, at runtime

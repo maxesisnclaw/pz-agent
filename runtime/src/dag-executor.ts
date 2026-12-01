@@ -922,12 +922,23 @@ export class DagExecutor {
   }
 
   /** The plan step already is what the script asked for: a dressing under a dressing step, a retreat under a retreat step. */
-  private reflexAddressedBy(step: DagAction, action: ReflexAction): boolean {
+  private reflexAddressedBy(step: DagAction, action: ReflexAction, snap?: ReflexSnapshot): boolean {
     // a fight step puts the best carried weapon in the hands itself before it starts
     if (action.type === "equip_spare") return step.type === "combat";
     // the plan's own interactive dressing (the menu entry that applies a bandage / tears a garment into rags) is a dressing too
     if (action.type === "bandage") return step.type === "bandage" || isDressingStep(step);
-    if (action.type === "combat") return step.type === "combat" && step.stance === action.stance && (step.stance !== "peel_retreat" || action.dir === undefined);
+    if (action.type === "combat") {
+      // the same stance; a retreat step is the same answer when it names no direction of its own, or the very direction the script named
+      if (step.type === "combat" && step.stance === action.stance && (step.stance !== "peel_retreat" || action.dir === undefined || step.direction === action.dir)) return true;
+      if (action.stance === "peel_retreat") {
+        // gen 14: the thinking layer's own rescue (a `head` with `run: true`) was cut one millisecond after it started by the script's
+        // `peel_retreat`, five times in 50 s, and the thinking layer was woken for nothing each time. A run it wrote is the answer.
+        if (step.type === "head" && step.run === true) return true;
+        // trapped (the cerebellum's own fuse): the way out the thinking layer chose, a fight to break the ring, is not cut by the retreat that just failed
+        if (step.type === "combat" && step.stance === "clear_pocket" && snap !== undefined && snap.fusedReason.startsWith("trapped")) return true;
+      }
+      return false;
+    }
     return false;
   }
 
@@ -1114,7 +1125,7 @@ export class DagExecutor {
       return null;
     }
     this.assertCurrent(generation, signal);
-    if (!found || this.reflexAddressedBy(node.action, found.action)) return null;
+    if (!found || this.reflexAddressedBy(node.action, found.action, found.snap)) return null;
     const event = this.eventForReflex(found.snap);
     return { event, whileLabel: this.whileLabelForReflex(found.action), note: `第 ${this.planValue!.nodes.indexOf(node) + 1} 步「${node.label}」遇到“${EVENT_LABELS[event]}”，反射先接管了身体（${reflexWords(found.action)}），停在原地等新安排` };
   }
@@ -1801,7 +1812,10 @@ export class DagExecutor {
   }
 
   private async head(action: Extract<DagAction, { type: "head" }>, signal: AbortSignal): Promise<ActionOutcome> {
-    const result = await this.navigate("head", { dir: action.direction, dist: action.distance ?? 6 }, { run: action.run === true, timeoutMs: 45_000 }, signal, { arrived: `向${DIRECTION_WORDS[action.direction]}走了一段`, what: `向${DIRECTION_WORDS[action.direction]}走` });
+    // a run the thinking layer wrote is an escape: the cerebellum's own walk guards (a standing zombie within 2.2 tiles, fresh bleeding) are exactly
+    // what it runs from, and ended gen 14's rescue the instant it was adopted (`nav_interrupted_threat ... nearest 0.69`)
+    const params: Record<string, unknown> = { run: action.run === true, timeoutMs: 45_000, ...(action.run === true ? { threatGuard: false, bleedGuard: false } : {}) };
+    const result = await this.navigate("head", { dir: action.direction, dist: action.distance ?? 6 }, params, signal, { arrived: `向${DIRECTION_WORDS[action.direction]}走了一段`, what: `向${DIRECTION_WORDS[action.direction]}走` });
     return { ok: result.ok, note: result.note, code: result.code, event: result.event };
   }
 
@@ -2248,7 +2262,7 @@ export class DagExecutor {
     // was written for, and a door step in a "get inside and shut it" plan was cut the same way, so those plans ran nothing
     // while the thinking layer needed 4-9 s per round and the character died in the gap.
     // Only when the plan left the event on the default hand-over; a branch that jumps to a later step is the author's call.
-    if ((action.type === "door" || action.type === "climb_window" || action.type === "go_home" || (action.type === "combat" && action.stance === "peel_retreat")) && (target === undefined || isAskTarget(target))) {
+    if ((action.type === "door" || action.type === "climb_window" || action.type === "go_home" || (action.type === "head" && action.run === true) || (action.type === "combat" && action.stance === "peel_retreat")) && (target === undefined || isAskTarget(target))) {
       return event === "zombie_1" || event === "zombie_2plus" || event === "spotted" || event === "zombie_unaware" || event === "bleeding";
     }
     // A fight step is *supposed* to have zombies on it (or walking at it), and the cerebellum copes with a pocket of up to

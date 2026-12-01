@@ -127,6 +127,14 @@ final class Navigator {
     String verb = "";
     private long startedNs;
     private long lastToggleNs;
+    // ---- 0.7.1: the door pulled shut behind the character (see DoorCourtesy) ----
+    /** The order's `autoCloseDoors` (default true; the combat stances' own walks never close doors). */
+    boolean autoCloseDoors = true;
+    /** A retreat's way out of a house: every door passed is shut behind, the inner ones too (zombies lose 2-4 s at each). */
+    private boolean escapeClose;
+    private final long[] closedKeys = new long[8];
+    private int closedCount;
+    int doorsClosed;
     private long idxSinceNs;
     private int toggles;
     private long climbUntilNs;
@@ -216,6 +224,9 @@ final class Navigator {
         run = Intent.flag(p, "run", false);
         windowCost = 9f;
         avoidN = 0;
+        autoCloseDoors = Intent.flag(p, "autoCloseDoors", true);
+        escapeClose = false;
+        closedCount = 0;
         allowWindow = Intent.flag(p, "allowWindow", false);
         allowHop = Intent.flag(p, "allowHop", false);
         arrivalRadius = (float) Math.max(0.2, Math.min(3.0, Intent.num(p, "arrivalRadius", 0.5)));
@@ -336,6 +347,9 @@ final class Navigator {
     /** Internal order used by the combat stances: walk to a point (arrival 0.3). */
     boolean beginPoint(IsoPlayer player, float x, float y, boolean runFlag, long nowNs) {
         run = runFlag;
+        autoCloseDoors = false;
+        escapeClose = false;
+        closedCount = 0;
         windowCost = 9f;
         avoidN = 0;
         allowWindow = false;
@@ -368,8 +382,11 @@ final class Navigator {
      * a plain Dijkstra over the same edge graph, so a locked door is a wall here as everywhere; the stairs are used when the
      * character is upstairs or in a basement. Returns false (status failed, reason {@code no_exit}) when no way out exists.
      */
-    boolean beginExit(IsoPlayer player, Threats threats, long nowNs) {
+    boolean beginExit(IsoPlayer player, Threats threats, long nowNs, boolean closeBehind) {
         run = true;
+        autoCloseDoors = closeBehind;
+        escapeClose = closeBehind;
+        closedCount = 0;
         // a window is the way out only when no door is within reach: climbing takes seconds with the zombies right behind
         windowCost = 40f;
         allowWindow = true;
@@ -1181,6 +1198,7 @@ final class Navigator {
                 break;
             }
         }
+        courtesyClose(player, threats, nowNs, telemetry, frame);
         if (idx >= pathLen) {
             arrive(player, nowNs, frame, telemetry);
             return;
@@ -1232,6 +1250,72 @@ final class Navigator {
         }
         hand.setWorldMove(wx - px, wy - py);
         hand.run = run && straightAhead(px, py) && !stairsAhead();
+    }
+
+    /**
+     * Bridge 0.7.1: the character has walked through an open door (one it pushed open a moment ago, or one that stood open) and is now
+     * 0.6-1.3 tiles beyond the frame: pull it shut with one ToggleDoor, no stop and no turn (the hand is not touched). A walk shuts only
+     * the door of a house (one side in a room, the other outdoors) so the rooms of the character's own house stay open to look through;
+     * a retreat out of a house (escapeClose) shuts every door it passes. Never one door twice in a trip, never with a zombie at the frame
+     * (a door does not close on one), never a door the rest of the path goes back through.
+     */
+    private void courtesyClose(IsoPlayer player, Threats threats, long nowNs, Telemetry telemetry, long frame) {
+        if (!autoCloseDoors || idx < 1 || closedCount >= closedKeys.length) {
+            return;
+        }
+        float px = player.getX();
+        float py = player.getY();
+        IsoCell cell = IsoWorld.instance.currentCell;
+        for (int k = idx - 1; k >= Math.max(1, idx - 2); k--) {
+            int kind = pathKind[k];
+            IsoObject obj = pathObj[k];
+            if (obj == null || (kind != Edges.DOOR_OPENABLE && kind != Edges.DOOR_OPEN) || pathZ[k] != pathZ[k - 1] || !doorOpen(obj)) {
+                continue;
+            }
+            int ax = pathX[k - 1];
+            int ay = pathY[k - 1];
+            int bx = pathX[k];
+            int by = pathY[k];
+            long key = DoorCourtesy.key(ax, ay, bx, by, pathZ[k]);
+            boolean taken = false;
+            for (int i = 0; i < closedCount; i++) {
+                taken |= closedKeys[i] == key;
+            }
+            float ux = bx - ax;
+            float uy = by - ay;
+            float mx = (ax + bx) * 0.5f + 0.5f;
+            float my = (ay + by) * 0.5f + 0.5f;
+            float past = (px - mx) * ux + (py - my) * uy;
+            float lateral = Math.abs((px - mx) * uy - (py - my) * ux);
+            IsoGridSquare sa = squareAt(cell, ax, ay, pathZ[k - 1]);
+            IsoGridSquare sb = squareAt(cell, bx, by, pathZ[k]);
+            boolean exterior = DoorCourtesy.exteriorDoor(sa != null && sa.getRoom() != null, sb != null && sb.getRoom() != null);
+            float nearestZombie = Float.POSITIVE_INFINITY;
+            for (int i = 0; i < threats.n; i++) {
+                nearestZombie = Math.min(nearestZombie, (float) Math.hypot(threats.x[i] - mx, threats.y[i] - my));
+            }
+            if (!DoorCourtesy.shouldClose(autoCloseDoors, escapeClose, exterior, true, taken, past, lateral, nearestZombie)) {
+                continue;
+            }
+            boolean needed = false;
+            for (int j = idx; j < pathLen && !needed; j++) {
+                needed = j >= 1 && (pathKind[j] == Edges.DOOR_OPENABLE || pathKind[j] == Edges.DOOR_OPEN)
+                        && DoorCourtesy.key(pathX[j - 1], pathY[j - 1], pathX[j], pathY[j], pathZ[j]) == key;
+            }
+            if (needed) {
+                continue;
+            }
+            closedKeys[closedCount++] = key;
+            toggleDoor(obj, player);
+            doorsClosed++;
+            telemetry.event(frame, "door_auto_close", "at " + ax + "," + ay + "->" + bx + "," + by + (exterior ? " (house door)" : " (inner door)")
+                    + " " + round2f(past) + " tiles past it" + (escapeClose ? ", retreat" : ""));
+            return;
+        }
+    }
+
+    private static float round2f(float v) {
+        return Math.round(v * 100f) / 100f;
     }
 
     /** A flight within the next three waypoints: walked, not run (the mouth is a turn and the sides are walls). */

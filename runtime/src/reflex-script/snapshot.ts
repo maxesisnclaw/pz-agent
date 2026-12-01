@@ -150,9 +150,14 @@ function snapSectors(reply: SectorsReply | null): { sectors: Record<CompassDir, 
   return { sectors, fence };
 }
 
+/** Not on a whole floor: the character is on the slope of a flight of stairs (the engine cancels a dressing there). */
+export const onStairsAt = (z: number): boolean => Math.abs(z - Math.round(z)) > 0.02;
+
 export function buildSnapshot(input: SnapshotInput): ReflexSnapshot {
   const { state, ctl, plan } = input;
-  const zombies = state.nearestZombies.filter((zombie) => zombie.floor === state.z).map((zombie, index) => snapZombie(state, zombie, index, ctl, input.previous));
+  // on a flight of stairs `z` is fractional: the floor the zombies are on is the one below it, never `=== z` (which dropped every one of them)
+  const floor = Math.floor(state.z + 0.02);
+  const zombies = state.nearestZombies.filter((zombie) => zombie.floor === floor).map((zombie, index) => snapZombie(state, zombie, index, ctl, input.previous));
   zombies.sort((a, b) => a.dist - b.dist);
   let heading: CompassDir | "" = "";
   if (input.previous && input.previous.z === state.z) {
@@ -181,6 +186,7 @@ export function buildSnapshot(input: SnapshotInput): ReflexSnapshot {
     indoors: !state.isOutside,
     room: state.roomName ?? "",
     z: state.z,
+    onStairs: onStairsAt(state.z),
     x: round2(state.x),
     y: round2(state.y),
     busy,

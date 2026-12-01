@@ -131,6 +131,16 @@ final class Combat {
     boolean brawl;
     private long brawlUntilFrame;
     int guardShoves;
+    /** gen 14: frames in which a guard shove waited for the pace (a zombie behind, the way open) instead of stopping the legs. */
+    int guardPaced;
+    private long lastGuardShoveFrame = -1000;
+    private long breakoutUntilFrame;
+    int breakouts;
+    /** The named direction is shut right now and the retreat is leaning on the best open sector instead. */
+    private boolean peelDeflected;
+    private boolean peelDeflectNoted;
+    int deflections;
+    boolean closeDoors = true;
     int exitRoutes;
     int trapped;
     int harvestOverrides;
@@ -211,6 +221,9 @@ final class Combat {
     private final Vector2 scratchVec = new Vector2();
     private final float[] candX = new float[CANDIDATES];
     private final float[] candY = new float[CANDIDATES];
+    private final int[] candSteps = new int[CANDIDATES];
+    private final float[] candSector = new float[CANDIDATES];
+    private final float[] candCrowd = new float[CANDIDATES];
 
     Combat() {
         for (int i = 0; i < CANDIDATES; i++) {
@@ -350,6 +363,14 @@ final class Combat {
         suppressFrames = 0;
         harvestHoldUntil = 0;
         guardShoves = 0;
+        guardPaced = 0;
+        lastGuardShoveFrame = -1000;
+        breakoutUntilFrame = 0;
+        breakouts = 0;
+        peelDeflected = false;
+        peelDeflectNoted = false;
+        deflections = 0;
+        closeDoors = Intent.flag(p, "autoCloseDoors", true);
         exitRoutes = 0;
         trapped = 0;
         harvestOverrides = 0;
@@ -1054,14 +1075,11 @@ final class Combat {
         IsoCell cell = IsoWorld.instance.currentCell;
         int z = (int) Math.floor(p.getZ());
         IsoGridSquare origin = p.getCurrentSquare();
-        float bestScore = -1e9f;
-        int best = -1;
-        float bestOpen = 0f;
-        int steps;
+        // pass 1: what each of the 24 directions looks like (open steps ahead, the weight of the standing zombies in it)
         for (int c = 0; c < CANDIDATES; c++) {
             float dx = candX[c];
             float dy = candY[c];
-            steps = 0;
+            int steps = 0;
             IsoGridSquare cur = origin;
             for (int k = 1; k <= LOOK_STEPS && cur != null; k++) {
                 int sx = (int) Math.floor(px + dx * k * 0.9f);
@@ -1077,11 +1095,7 @@ final class Combat {
                 cur = next;
                 steps++;
             }
-            if (steps < 2) {
-                continue;
-            }
-            float away = dx * ax + dy * ay;
-            float openness = steps / (float) LOOK_STEPS;
+            candSteps[c] = steps;
             float sector = 0f;
             float crowd = 0f;
             for (int i = 0; i < t.n; i++) {
@@ -1102,9 +1116,32 @@ final class Combat {
                     crowd += cosA * (1f - (rl - 6f) / 12f);
                 }
             }
+            candSector[c] = sector;
+            candCrowd[c] = crowd;
+        }
+        // gen 14: a direction the order names (peel_retreat dir) is a lean, not a rule: while it is shut (wall or fence within three
+        // steps, a zombie standing in it) the lean is dropped and the best open sector wins, whichever way it lies
+        peelDeflected = false;
+        if (peelHasDir) {
+            int dirCand = (int) Math.round(Math.atan2(peelDirY, peelDirX) / (Math.PI * 2.0 / CANDIDATES));
+            dirCand = ((dirCand % CANDIDATES) + CANDIDATES) % CANDIDATES;
+            peelDeflected = !Tactics.peelDirOpen(candSteps[dirCand], candSector[dirCand]);
+        }
+        float bestScore = -1e9f;
+        int best = -1;
+        float bestOpen = 0f;
+        for (int c = 0; c < CANDIDATES; c++) {
+            int steps = candSteps[c];
+            if (steps < 2) {
+                continue;
+            }
+            float dx = candX[c];
+            float dy = candY[c];
+            float away = dx * ax + dy * ay;
+            float openness = steps / (float) LOOK_STEPS;
             float inertia = (moveDirX != 0f || moveDirY != 0f) ? (dx * moveDirX + dy * moveDirY) : 0f;
-            float peelBias = peelHasDir ? (dx * peelDirX + dy * peelDirY) : 0f;
-            float score = 1.6f * away + 1.2f * openness - 1.4f * sector - 1.8f * crowd + 0.25f * inertia + 0.9f * peelBias;
+            float peelBias = peelHasDir && !peelDeflected ? (dx * peelDirX + dy * peelDirY) : 0f;
+            float score = 1.6f * away + 1.2f * openness - 1.4f * candSector[c] - 1.8f * candCrowd[c] + 0.25f * inertia + 0.9f * peelBias;
             if (score > bestScore) {
                 bestScore = score;
                 best = c;
@@ -1159,7 +1196,17 @@ final class Combat {
 
         // going nowhere (running round a closed room, pushing at a wall with zombies in the way): close defence instead ---------
         float net = spin.record(frame, px, py);
-        if (Tactics.trapped(net, calm, t.liveCount, t.nearestLive)) {
+        if (Tactics.trapped(net, calm, t.liveCount, t.nearestLive)
+                && Tactics.breakoutFirst(indoors, breakouts, lastEndurance)) {
+            // gen 14: the first answer to going nowhere in the open is to run for it (no guard shoves for 2 s), not to stand and swing a
+            // weapon that took nothing off the pack: 28 of the last 47 s were that fight, and the watch started over each time
+            breakouts++;
+            breakoutUntilFrame = frame + Tactics.BREAKOUT_FRAMES;
+            tel.event(frame, "breakout", "net movement " + round2(net) + " tiles in " + SpinWatch.SPAN_FRAMES / 60 + " s with " + t.liveCount
+                    + " live zombies (nearest " + round2(t.nearestLive) + "): running for it, no shoves for 2 s (#" + breakouts + ")");
+            spin.reset();
+            guardAimFrames = 0;
+        } else if (Tactics.trapped(net, calm, t.liveCount, t.nearestLive)) {
             trapped++;
             tel.event(frame, indoors ? "trapped_indoors" : "trapped", "net movement " + round2(net) + " tiles in "
                     + SpinWatch.SPAN_FRAMES / 60 + " s with " + t.liveCount + " live zombies (nearest " + round2(t.nearestLive)
@@ -1183,7 +1230,15 @@ final class Combat {
 
         // self-defence: a standing zombie inside bite distance is shoved back before the retreat goes on --------------------
         int gi = guardTarget(t, px, py);
-        if (gi >= 0 && !p.isCurrentState(PlayerHitReactionState.instance())) {
+        // gen 14: one shove per 1.25 s of running while the way is open (a zombie behind, nothing ahead); at once when something stands in
+        // the way, when there is no way, or in a breakout never unless there is no way at all
+        boolean wayBlocked = retreatBlocked || (gi >= 0 && zombieAheadInBite(t, px, py));
+        boolean shoveDue = Tactics.guardShoveDue((int) Math.min(100_000L, frame - lastGuardShoveFrame), wayBlocked)
+                && (frame >= breakoutUntilFrame || retreatBlocked);
+        if (gi >= 0 && !shoveDue) {
+            guardPaced++;
+        }
+        if (gi >= 0 && shoveDue && !p.isCurrentState(PlayerHitReactionState.instance())) {
             if (!p.isAttackStarted() && p.getMeleeDelay() <= 0f && p.getRecoilDelay() <= 0f && !p.isBannedAttacking()
                     && frame - lastPressFrame >= 20) {
                 h.aim = true;
@@ -1195,6 +1250,7 @@ final class Combat {
                     h.melee = true;
                     flags |= F_MELEE;
                     guardShoves++;
+                    lastGuardShoveFrame = frame;
                     registerPress(p, 1, gi, t, frame);
                     if (guardShoves <= 3 || guardShoves % 5 == 0) {
                         tel.event(frame, "guard_shove", "zombie " + t.id[gi] + " at " + round2(t.dist[gi]) + " tiles while retreating (#"
@@ -1212,7 +1268,7 @@ final class Combat {
         boolean walking = false;
         if (indoors && !brawl && exitFails < 3 && (exitActive || !calm)) {
             if (!exitActive && frame >= exitRetryFrame) {
-                if (brain.nav.beginExit(p, t, nowNs)) {
+                if (brain.nav.beginExit(p, t, nowNs, closeDoors)) {
                     exitActive = true;
                     exitRoutes++;
                     tel.event(frame, "exit_route", "peel_retreat indoors: walking out through the nearest way out");
@@ -1243,6 +1299,13 @@ final class Combat {
 
         if (!walking) {
             retreatDir(p, t, frame, px, py, false);
+            if (peelDeflected && !peelDeflectNoted && deflections < 8) {
+                peelDeflectNoted = true;
+                deflections++;
+                tel.event(frame, "peel_dir_deflected", "the named way (" + Math.round(Math.toDegrees(Math.atan2(peelDirY, peelDirX))) + " deg) is shut by a wall or a zombie: retreating through the best open sector instead");
+            } else if (!peelDeflected) {
+                peelDeflectNoted = false;
+            }
             if (!retreatBlocked) {
                 if (moveDirX == 0f && moveDirY == 0f) {
                     moveDirX = retreat[0];
@@ -1285,6 +1348,31 @@ final class Combat {
             peelDone = true;
         }
         return flags;
+    }
+
+    /** Some standing zombie inside bite distance stands in the direction the retreat is heading (no heading yet counts as in the way). */
+    private boolean zombieAheadInBite(Threats t, float px, float py) {
+        float hx = moveDirX;
+        float hy = moveDirY;
+        float hl = (float) Math.sqrt(hx * hx + hy * hy);
+        if (hl < 1e-3f) {
+            hx = retreat[0];
+            hy = retreat[1];
+            hl = (float) Math.sqrt(hx * hx + hy * hy);
+        }
+        if (hl < 1e-3f) {
+            return true;
+        }
+        for (int i = 0; i < t.n; i++) {
+            if (t.dist[i] > Tactics.GUARD_GAP || t.prone[i]) {
+                continue;
+            }
+            float dot = ((t.x[i] - px) * hx + (t.y[i] - py) * hy) / hl;
+            if (Tactics.zombieAhead(dot, t.dist[i])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** The nearest standing zombie inside bite distance that can be shoved (not crawling, not vaulting, not already reeling), or -1. */
@@ -1446,6 +1534,9 @@ final class Combat {
         out.put("pinnedEvents", pinnedEvents);
         out.put("lineUpFrames", lineUpFrames);
         out.put("guardShoves", guardShoves);
+        out.put("guardShovesPaced", guardPaced);
+        out.put("breakouts", breakouts);
+        out.put("peelDirDeflections", deflections);
         out.put("exitRoutes", exitRoutes);
         out.put("trapped", trapped);
         out.put("brawl", brawl);
