@@ -1,7 +1,7 @@
 /* /overlay: transparent, laid over a 16:9 game picture in an OBS browser source.
    Two small cards only, both in the gaps of the game's own HUD (at 1920x1080 exactly the approved v2 prototype):
-   - top right: a 290 px capsule (name, generation, game time and region) below the top edge, clear of the bag bar
-     and of the mood icons (y 85-360);
+   - top right: a 290 px capsule (name, generation, game time and region) 40 px down, under the game's own top bar
+     (the container counter such as 冰箱 0/40 is ~32 px tall), clear of the bag bar and of the mood icons (y 85-360);
    - bottom right: the card (24 h model spend, vitals, goal and threat, the route box, the reason line), x 1120..1880,
      48 px off the bottom, clear of the 1/2/3 belt bar and of the version number in the corner.
    The game's own chat box (bottom left) is not drawn again.
@@ -73,12 +73,13 @@ body.preview .guides {
 .g-version { left: 87%; top: 96.8%; width: 12%; height: 3%; }
 
 /* ---- top right: the capsule. Same box in both states; only its text and colour change ---- */
-/* 200 px in from the right edge at 1920 (x 1430..1720): the game draws its own speed strip (`|| > >> >>>`) at
-   x 1750..1910, y 6..40 in single player, and the mood icons start at y 85. Left of it the top bar (x 634..1287) is
-   untouched, so the capsule never covers a single pixel of the vanilla HUD in either mode. */
+/* 200 px in from the right edge at 1920 (x 1430..1720) and 40 px down (y 40..): the game draws its own top bar (container
+   counter such as 冰箱 0/40, ~32 px tall) and its speed strip (`|| > >> >>>`, x 1750..1910, y 6..40 in single player) along the
+   top edge, and the mood icons start at y 85 at the far right. Under the bar and left of the icons the capsule never covers
+   a single pixel of the vanilla HUD in either mode. */
 .topbar {
   position: absolute;
-  top: 0.5333rem;
+  top: 2.6667rem; /* 40 px at 1920x1080: just under the game's own top bar (container counter such as 冰箱 0/40, ~32 px tall) */
   right: 10.4167%;
   width: 19.3333rem;
   display: grid;
@@ -634,7 +635,7 @@ body[data-mode="ai"] .dm-card:not([hidden]) {
 }
 
 /* ---- the version card (approved v3): the same slot as the danmaku reply card, right above the AI card, same width, right-aligned.
-   Plain text on a dark plate: `v0.7.0��12/01`, two big bold lines, one grey recap line of the last version. No badge, no dot, no divider.
+   Plain text on a dark plate: `v0.7.0��12/01`, two big bold lines, one grey recap line of the last version. No badge, no dot, no divider.
    It is only up in the first 25 s after the daemon starts and for 20 s of every 15 minutes, and never while a danmaku reply is showing. ---- */
 .cl-card {
   display: none;

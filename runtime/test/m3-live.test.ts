@@ -518,9 +518,12 @@ describe("stream page files", () => {
     // the biggest type on the page is the danmaku reply (25 px at 1920, 1.6667rem), then the version card's two lines (20 px, 1.3333rem); everything else stays at or under 1.25rem
     expect(Math.max(...sizes)).toBeLessThanOrEqual(1.6667);
     expect(sizes.filter((size) => size > 1.25).sort()).toEqual([1.3333, 1.6667]);
-    // top right: 290 px wide at 15 px type, 8 px from the top, 200 px from the right edge (10.4167% of 1920): right of it
-    // the game's own speed strip (x 1750..1910, y 6..40) keeps every pixel; never anchored on the left
-    expect(css).toMatch(/\.topbar\s*{[^}]*top:\s*0\.5333rem[^}]*right:\s*10\.4167%[^}]*width:\s*19\.3333rem/);
+    // top right: 290 px wide at 15 px type, 40 px from the top (2.6667rem: under the game's own ~32 px top bar with the container
+    // counter such as 冰箱 0/40), 200 px from the right edge (10.4167% of 1920): right of it the game's own speed strip
+    // (x 1750..1910, y 6..40) keeps every pixel; never anchored on the left
+    expect(css).toMatch(/\.topbar\s*{[^}]*top:\s*2\.6667rem[^}]*right:\s*10\.4167%[^}]*width:\s*19\.3333rem/);
+    expect(2.6667 * 15).toBeCloseTo(40, 0); // below the vanilla top bar (about 32 px tall), not on top of it
+    expect(2.6667 * 15).toBeGreaterThan(32);
     expect(1920 - 0.104167 * 1920).toBeCloseTo(1720, 0); // the right edge lands at 1720, clear of the speed strip
     expect(1920 - 0.104167 * 1920 - 19.3333 * 15).toBeCloseTo(1430, 0); // and the box is 290 px wide, so x 1430..1720
     expect(css).not.toMatch(/\.topbar\s*{[^}]*left:/);
@@ -705,6 +708,42 @@ describe("overlay rendering", () => {
     const warn = [...doc.querySelectorAll("#ov-vitals .vital.warn")].map((node: any) => node.textContent);
     expect(warn.some((line: string) => line.startsWith("生命"))).toBe(true);
     expect(warn.every((line: string) => line.includes("(危急)"))).toBe(true);
+  });
+
+  test("pain from the game's sleep-blocking threshold (25) joins the row as `疼痛 剧痛 睡不着` in the warning colour; below it the row stays clean", async () => {
+    const painRow = async (pain: number) => {
+      const { doc, broadcast } = await drawn(async (rig) => {
+        rig.bridge.player.pain = pain;
+        await rig.engine.tick();
+      });
+      return { rows: [...doc.querySelectorAll("#ov-vitals .vital")].map((node: any) => ({ text: node.textContent as string, warn: node.classList.contains("warn") as boolean })), broadcast };
+    };
+    const clean = await painRow(24);
+    expect(clean.broadcast.vitals.some((vital: { key: string }) => vital.key === "pain")).toBe(false);
+    expect(clean.rows).toHaveLength(4);
+    expect(clean.rows.some((row: { text: string }) => row.text.includes("疼痛"))).toBe(false);
+    const sore = await painRow(56);
+    expect(sore.rows).toHaveLength(5);
+    expect(sore.rows.find((row: { text: string }) => row.text.startsWith("疼痛"))).toEqual({ text: "疼痛剧痛睡不着", warn: true });
+    expect(sore.broadcast.vitals.find((vital: { key: string }) => vital.key === "pain")).toMatchObject({ label: "疼痛", tone: "warn", flag: "睡不着", text: "剧痛" });
+    expect((await painRow(90)).rows.find((row: { text: string }) => row.text.startsWith("疼痛"))!.text).toBe("疼痛极痛睡不着");
+  });
+
+  test("pain words by degree: 25-49 中度, 50-74 剧痛, 75 and up 极痛; nothing below 25, nothing without a state or a reading", () => {
+    const pain = (value: unknown) => buildVitals({ health: 1, hunger: 0.1, thirst: 0.1, endurance: 1, inventoryWeight: 1, maxWeight: 20, pain: value } as never).find((vital) => vital.key === "pain");
+    expect(pain(0)).toBeUndefined();
+    expect(pain(24.9)).toBeUndefined();
+    expect(pain(25)).toMatchObject({ text: "中度", tone: "warn", flag: "睡不着", percent: 25 });
+    expect(pain(49.9)).toMatchObject({ text: "中度" });
+    expect(pain(50)).toMatchObject({ text: "剧痛" });
+    expect(pain(74)).toMatchObject({ text: "剧痛" });
+    expect(pain(75)).toMatchObject({ text: "极痛" });
+    expect(pain(100)).toMatchObject({ text: "极痛" });
+    expect(pain(undefined)).toBeUndefined();
+    expect(buildVitals(null).some((vital) => vital.key === "pain")).toBe(false);
+    // it sits between the stamina and the load, so the row reads hunger, thirst, stamina, pain, load
+    expect(buildVitals({ health: 1, hunger: 0.1, thirst: 0.1, endurance: 1, inventoryWeight: 1, maxWeight: 20, pain: 60 } as never).map((vital) => vital.key)).toEqual(["health", "satiety", "hydration", "endurance", "pain", "weight"]);
+    expect(overlay.vitalRows([{ key: "pain", label: "疼痛", percent: 60, tone: "warn", flag: "睡不着", text: "剧痛" }])).toEqual([{ label: "疼痛", value: "剧痛", warn: true, flag: "睡不着" }]);
   });
 
   test("a running task shows the arrow strip: done, current, to do, with arrows between", async () => {

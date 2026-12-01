@@ -111,6 +111,8 @@ interface ActionOutcome {
   code?: string;
   /** The step ended with something other than ok/blocked (a fight that found a second zombie closing in). */
   event?: DagEvent;
+  /** The step ran out of time while its action was still going: it is told as slow, never as a wall in the way. */
+  timedOut?: boolean;
 }
 
 /**
@@ -253,6 +255,15 @@ export const BANDAGE_ABORT_RADIUS = 2.4;
 export const PANEL_DWELL_MS = 2_000;
 /** What one step may wait for a queued menu action or a craft to run out. */
 const INTERACT_WAIT_MS = 30_000;
+/**
+ * A long native action (washing, a bath, a long read) that is still running when the base wait is over is not stuck, it is long:
+ * it may run on up to this (live 2026-12-01: the wash at the basin was cut at 30 s, halfway through, and reported as a block).
+ */
+export const INTERACT_MAX_WAIT_MS = 90_000;
+/** Past the base wait, a running action whose own progress was moving and then stood still this long is taken for stuck. */
+export const ACTION_FROZEN_MS = 15_000;
+/** A world target (a basin, a bed, a switch) farther than this from the character (tiles, centre of its tile) is walked up to first. */
+export const INTERACT_REACH_TILES = 1.5;
 /** How long the stove dial's report is waited for after the queue ran out, and how long a character is given to fall asleep after answering the bed's dialog. */
 const OVEN_FEED_WAIT_MS = 4_000;
 /** A television switched on by a step is kept low (the same level the old viewing skill used). */
@@ -1237,6 +1248,8 @@ export class DagExecutor {
       this.log("plan_action_failed", { id: node.id, type: node.action.type, code: failed.code, note: failed.note });
       return { event: "blocked", source: "result", note: failed.note };
     }
+    // a slow step is told in its own words (`第 2 步「洗手」耗时太久先停手`), not under the label for a wall in the way
+    if (outcome.timedOut) return { event: "blocked", source: "result", note: outcome.note, noteOverride: `第 ${(this.planValue?.nodes.indexOf(node) ?? 0) + 1} 步${outcome.note}` };
     return { event: outcome.event ?? (outcome.ok ? "ok" : "blocked"), source: "result", note: outcome.note };
   }
 
@@ -1459,6 +1472,12 @@ export class DagExecutor {
    */
   private async interact(action: Extract<DagAction, { type: "interact" }>, signal: AbortSignal, scope: NodeScope): Promise<ActionOutcome> {
     try {
+      // a basin, a bed, a switch: walk up to it on the same side first (the 60 Hz navigator pushes the door open and stands in front),
+      // instead of letting the game's own walk-to reach for it through a door frame. A walk that fails is the answer, no click is sent.
+      if (action.target.kind === "world") {
+        const near = await this.approachWorldTarget(action.target, action.label || "目标", signal);
+        if (near) return near;
+      }
       let path = action.path;
       let reply: InteractInvokeReply | null = null;
       const since = await this.actionCursor();
@@ -1499,8 +1518,9 @@ export class DagExecutor {
       const shownName = action.label || reply.label || "这一项";
       if (!reply.instant) {
         // the answering of the bed's dialog is judged by the character being asleep, not by how the queue ended
-        const wait = await this.waitActionOutcome(since, signal, INTERACT_WAIT_MS);
-        if (wait.status === "timeout") return { ok: false, note: `「${shownName}」一直没做完`, code: "interact_stalled" };
+        const wait = await this.waitActionOutcome(since, signal, INTERACT_WAIT_MS, INTERACT_MAX_WAIT_MS);
+        // a timeout is a slow action, not a wall: the words never say the way was blocked
+        if (wait.status === "timeout") return { ok: false, note: `「${shownName}」耗时太久先停手`, code: "interact_stalled", timedOut: true };
         if (wait.status === "cancelled" && !reply.fed?.includes("confirm")) return wait.outcome;
       }
       // the stove dial is built after the walk to the stove and filled in the moment it exists: what it did is read back
@@ -1526,6 +1546,21 @@ export class DagExecutor {
       // cut or replaced while the call was in flight: the windows it opened must not outlive the step
       if (signal.aborted) await this.closeTokens(scope.tokens);
     }
+  }
+
+  /**
+   * A world target farther than {@link INTERACT_REACH_TILES} (or on another floor) is walked up to by the cerebellum's `approach`
+   * and the hand is given back before the menu entry is clicked. Null = the character is there; an outcome = the walk did not work.
+   */
+  private async approachWorldTarget(target: { kind: "world"; x: number; y: number; z?: number }, name: string, signal: AbortSignal): Promise<ActionOutcome | null> {
+    const state = await this.state(signal);
+    const otherFloor = target.z !== undefined && Math.round(target.z) !== state.z;
+    if (!otherFloor && Math.hypot(state.x - (target.x + 0.5), state.y - (target.y + 0.5)) <= INTERACT_REACH_TILES) return null;
+    const result = await this.navigate("approach", { x: target.x, y: target.y, ...(otherFloor ? { z: Math.round(target.z!) } : {}) }, { standoff: 1.0 }, signal, { arrived: "走到了跟前", what: `走到「${name}」跟前` });
+    await this.releaseBody("interact_approach");
+    if (!result.ok) return { ok: false, note: result.note, code: result.code, event: result.event };
+    this.log("plan_interact_approached", { x: target.x, y: target.y, z: target.z ?? null });
+    return null;
   }
 
   /** Switches the television on that stands on this square (through the bridge's own TV action, volume low); the words say what happened. */
@@ -1666,9 +1701,15 @@ export class DagExecutor {
    * is hit. Any action since `sinceSeq` that ended `cancelled` / `invalid` (the step's own abort never gets here) is an honest
    * `blocked / action_cancelled`. Without a cursor (an older bridge) this is `waitIdle` and the caller's own read-back decides.
    */
-  private async waitActionOutcome(sinceSeq: number | undefined, signal: AbortSignal, timeoutMs = 15_000): Promise<ActionWait> {
-    const deadline = this.clock.now() + timeoutMs;
+  private async waitActionOutcome(sinceSeq: number | undefined, signal: AbortSignal, timeoutMs = 15_000, maxMs = timeoutMs): Promise<ActionWait> {
+    // `maxMs` > `timeoutMs`: past the base wait an action that is still running normally (not cancelled, not frozen) is given up to `maxMs`
+    const start = this.clock.now();
+    const deadline = start + timeoutMs;
+    const hardDeadline = start + Math.max(timeoutMs, maxMs);
     let idle = 0;
+    let progressKey = "";
+    let progressAt = start;
+    let progressMoved = false;
     for (;;) {
       if (signal.aborted) throw new AbortedError();
       const state = await this.bridge.state();
@@ -1681,7 +1722,23 @@ export class DagExecutor {
       const busy = state.currentActions.length > 0 || state.activeMove.status === "moving";
       idle = busy ? 0 : idle + 1;
       if (idle >= 2) return { status: "idle" };
-      if (this.clock.now() >= deadline) return { status: "timeout" };
+      const now = this.clock.now();
+      if (hardDeadline > deadline) {
+        const key = state.currentActions.map((current) => `${current.type}:${typeof current.progress === "number" ? Math.round(current.progress * 100) : "-"}`).join("|");
+        if (key !== progressKey) {
+          if (progressKey !== "") progressMoved = true;
+          progressKey = key;
+          progressAt = now;
+        }
+      }
+      if (now >= deadline) {
+        // still running at the base wait: a long action runs on, unless it had been advancing and stopped, or the hard limit is here
+        const extendable = hardDeadline > deadline && now < hardDeadline;
+        const running = extendable && state.currentActions.length > 0 && !(progressMoved && now - progressAt >= ACTION_FROZEN_MS);
+        // the queue just emptied (the second look that confirms it is still to come): the action is ending, not stuck
+        const ending = extendable && idle > 0;
+        if (!running && !ending) return { status: "timeout" };
+      }
       await this.clock.sleep(this.pollMs, signal);
     }
   }

@@ -3,7 +3,7 @@ import { TOKEN_KEY, connectLive, el, gameClockText, millionsText, moneyText, per
 
 const STALE_MS = 9000;
 
-/** The vitals row the viewer reads: hunger, thirst, stamina, load. Health only joins it once it is critical. */
+/** The vitals row the viewer reads: hunger, thirst, stamina, load. Health only joins it once it is critical; pain once it blocks sleep. */
 export function vitalRows(vitals) {
   const rows = [];
   for (const vital of vitals) {
@@ -12,7 +12,10 @@ export function vitalRows(vitals) {
     } else if (vital.key === "satiety") rows.push({ label: "饥饿", value: percentText(vital.percent), warn: vital.tone === "warn", flag: vital.flag });
     else if (vital.key === "hydration") rows.push({ label: "口渴", value: percentText(vital.percent), warn: vital.tone === "warn", flag: vital.flag });
     else if (vital.key === "endurance") rows.push({ label: "耐力", value: percentText(vital.percent), warn: vital.tone === "warn", flag: vital.flag });
-    else if (vital.key === "weight") {
+    else if (vital.key === "pain") {
+      // only sent from the game's own sleep-blocking threshold up: `疼痛 剧痛 睡不着`, in the same orange as any critical value
+      if (typeof vital.text === "string" && vital.text) rows.push({ label: "疼痛", value: vital.text, warn: true, flag: vital.flag });
+    } else if (vital.key === "weight") {
       const known = Number.isFinite(vital.value) && Number.isFinite(vital.max);
       rows.push({ label: "负重", value: known ? `${vital.value} / 上限 ${vital.max}` : percentText(vital.percent), warn: vital.tone === "warn", flag: vital.flag });
     }

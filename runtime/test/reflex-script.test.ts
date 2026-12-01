@@ -711,6 +711,7 @@ describe("the evolver: asynchronous, single flight, gated", () => {
     const store = ReflexStore.open(null);
     const runtime = new ReflexRuntime({ store });
     const overfit = DEFAULT_SCRIPT_V0.replace("if (snap.endurance < 0.25 && threats.length > 0 && near < 6) return peel(snap, mem, threats);", "");
+    expect(overfit).not.toBe(DEFAULT_SCRIPT_V0); // the rule is really cut out (a replace that matched nothing would hand v0 back, 12/12)
     const model = fakeLlm([reply(overfit, "只对公开题有效"), reply(GOOD)]);
     const evolver = new ReflexEvolver({ store, runtime, llm: model.llm });
     const outcome = await evolver.evolveAfterDeath(input);

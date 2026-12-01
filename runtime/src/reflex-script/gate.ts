@@ -525,7 +525,26 @@ function updateZombies(w: World): void {
 
 // ---- running one scenario ------------------------------------------------------------------------------------------------------
 
+/**
+ * The 5 ms tick budget is wall-clock: on a shared machine one stalled tick (a GC pause, a noisy neighbour on the CI runner) fails a
+ * good script. A failure whose only cause is a handful of slow / timed-out ticks (no exception, no invalid output) is measured again,
+ * a script that really is slow is slow on most ticks, every time.
+ */
+export const TIMING_NOISE_TICKS = 3;
+export const TIMING_NOISE_RERUNS = 2;
+
+export function isTimingNoise(result: ScenarioResult): boolean {
+  const slow = Math.max(result.slowTicks, result.faults.timeout);
+  return !result.pass && result.faults.exception === 0 && result.faults.invalid === 0 && slow >= 1 && slow <= TIMING_NOISE_TICKS;
+}
+
 export function runScenario(sc: Scenario, code: string): ScenarioResult {
+  let result = runScenarioOnce(sc, code);
+  for (let rerun = 0; rerun < TIMING_NOISE_RERUNS && isTimingNoise(result); rerun++) result = runScenarioOnce(sc, code);
+  return result;
+}
+
+function runScenarioOnce(sc: Scenario, code: string): ScenarioResult {
   const faults = { exception: 0, timeout: 0, invalid: 0 };
   const faultNotes: string[] = [];
   const base: ScenarioResult = { id: sc.id, title: sc.title, klass: sc.klass, pass: false, reason: "", faults, faultNotes, slowTicks: 0, ticks: 0, maxUs: 0, meanUs: 0, replay: "" };

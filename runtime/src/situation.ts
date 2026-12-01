@@ -315,14 +315,16 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     const heavy = weightRatio(state) >= 0.85 ? (weightRatio(state) > 1 ? "，已超载：走得极慢还容易卡住，先放下东西" : "，接近上限：别再往身上拿，先放进箱子") : "";
     const weight = `${round(state.inventoryWeight, 1)}/${round(state.maxWeight, 1)} 公斤（${percent(weightRatio(state))}${heavy}）`;
     const flags = [state.running ? "在跑" : null, state.sneaking ? "蹲着" : null, state.sitting ? "坐着" : null, state.isAsleep ? "睡着" : null].filter(Boolean);
-    lines.push(`体征：生命 ${percent(state.health)}／体况 ${state.bodyHealth}／饱食 ${percent(1 - state.hunger)}／水分 ${percent(1 - state.thirst)}／耐力 ${percent(state.endurance)}／疲劳 ${percent(state.fatigue)}／负重 ${weight}${flags.length ? `／${flags.join("、")}` : ""}`);
+    lines.push(`体征：生命 ${percent(state.health)}／体况 ${state.bodyHealth}／饱食 ${percent(1 - state.hunger)}／水分 ${percent(1 - state.thirst)}／耐力 ${percent(state.endurance)}／疲劳 ${percent(state.fatigue)}${state.pain >= 10 ? `／疼痛 ${Math.round(state.pain)}${state.pain >= 25 ? "（疼得睡不着）" : ""}` : ""}／负重 ${weight}${flags.length ? `／${flags.join("、")}` : ""}`);
     const bleeding = bleedingParts(state);
     const wounds = untreatedWounds(state);
-    if (bleeding.length === 0 && wounds.length === 0) lines.push("伤势：没有伤口");
+    // a dressed wound can still hurt (the game's pain blocks sleep from 25): name the part, so a sleepless night has a visible cause
+    const aching = state.injuries.filter((injury) => injury.bandaged && (injury.pain ?? 0) >= 15).map((injury) => `${injury.part}(已包扎，痛${Math.round(injury.pain ?? 0)})`);
+    if (bleeding.length === 0 && wounds.length === 0 && aching.length === 0) lines.push("伤势：没有伤口");
     else {
       const parts = bleeding.length > 0 ? `流血：${bleeding.map((injury) => injury.part).join("、")}` : null;
       const others = wounds.filter((injury) => !injury.bleeding).map((injury) => `${injury.part}（${[injury.bitten ? "被咬" : null, injury.deepWounded ? "深伤" : null, injury.scratched ? "抓伤" : null, injury.cut ? "割伤" : null].filter(Boolean).join("、") || "伤口"}，未包扎）`);
-      lines.push(`伤势：${[parts, others.length > 0 ? others.join("、") : null].filter(Boolean).join("；")}`);
+      lines.push(`伤势：${[parts, others.length > 0 ? others.join("、") : null, aching.length > 0 ? aching.join("、") : null].filter(Boolean).join("；")}`);
     }
     const weapon = state.equippedWeapon;
     lines.push(

@@ -39,19 +39,29 @@ export function viewerText(text: string): string {
 }
 
 export interface Vital {
-  key: "health" | "satiety" | "hydration" | "endurance" | "weight";
+  key: "health" | "satiety" | "hydration" | "endurance" | "pain" | "weight";
   label: string;
   percent: number | null;
   tone: "normal" | "warn";
   /** Weight only: carried and the limit in kg (one decimal), for `7.4 / 上限 12`. */
   value?: number | null;
   max?: number | null;
+  /** Pain only: the degree in the viewer's words (`中度` / `剧痛` / `极痛`), shown instead of a percentage. */
+  text?: string;
   /** Spelled out next to the value, only when the tone is `warn`. */
   flag: string | null;
 }
 
 const LOW = { health: 30, satiety: 20, hydration: 20, endurance: 20 } as const;
 export const WEIGHT_NEAR_LIMIT = 0.85;
+/** The game's own `pain_blocks_sleep` threshold (0..100): from here the character cannot fall asleep, so the viewer is told. */
+export const PAIN_BLOCKS_SLEEP = 25;
+
+/** `中度` from 25, `剧痛` from 50, `极痛` from 75; below the sleep threshold there is nothing to say. */
+export function painWord(pain: number): string | null {
+  if (!(pain >= PAIN_BLOCKS_SLEEP)) return null;
+  return pain >= 75 ? "极痛" : pain >= 50 ? "剧痛" : "中度";
+}
 
 export function buildVitals(state: PlayerState | null): Vital[] {
   const pct = (value: number) => Math.max(0, Math.min(100, Math.round(value * 100)));
@@ -61,11 +71,14 @@ export function buildVitals(state: PlayerState | null): Vital[] {
   };
   const ratio = state ? weightRatio(state) : null;
   const heavy = ratio !== null && ratio >= WEIGHT_NEAR_LIMIT;
+  const painText = state && typeof state.pain === "number" ? painWord(state.pain) : null;
+  const pain: Vital[] = painText ? [{ key: "pain", label: "疼痛", percent: Math.round(state!.pain), tone: "warn", flag: "睡不着", text: painText }] : [];
   return [
     low("health", "生命", state ? pct(state.health) : null),
     low("satiety", "饱食", state ? pct(1 - state.hunger) : null),
     low("hydration", "水分", state ? pct(1 - state.thirst) : null),
     low("endurance", "耐力", state ? pct(state.endurance) : null),
+    ...pain,
     { key: "weight", label: "负重", percent: ratio === null ? null : pct(ratio), tone: heavy ? "warn" : "normal", flag: heavy ? "(接近上限)" : null, value: state ? Math.round(state.inventoryWeight * 10) / 10 : null, max: state ? Math.round(state.maxWeight * 10) / 10 : null },
   ];
 }
