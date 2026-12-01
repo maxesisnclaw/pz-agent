@@ -147,7 +147,7 @@ describe("the lease: a renewed 12 s order keeps the body on a navigation or a fi
     exec.load(plan({ nodes: [{ id: "n1", label: "走过去", action: { type: "head", direction: "N" } }] }));
     await until(() => wakes.length > 0, 3_000, "the wake");
     expect(wakes[0]).toMatchObject({ event: "blocked", nodeId: "n1" });
-    expect(wakes[0]!.note).toContain("小脑没接这一单");
+    expect(wakes[0]!.note).toContain("身体没接这一单");
     expect(wakes[0]!.note).not.toMatch(/not_adopted/);
   });
 
@@ -157,7 +157,7 @@ describe("the lease: a renewed 12 s order keeps the body on a navigation or a fi
     exec.load(plan({ nodes: [{ id: "n1", action: { type: "combat", stance: "clear_pocket" } }] }));
     await until(() => wakes.length > 0, 2_000, "the wake");
     expect(wakes[0]).toMatchObject({ event: "blocked" });
-    expect(wakes[0]!.note).toContain("小脑组件出错退出了");
+    expect(wakes[0]!.note).toContain("身体的控制组件出错退出了");
   });
 
   test("fuseKindOf names the bridge's fuse reasons", () => {

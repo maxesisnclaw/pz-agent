@@ -485,11 +485,15 @@ body[data-mode="human"] .panel.human {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.2rem 0.4rem;
+  flex: 1 1 0;
   min-width: 0;
 }
 
 .branch {
   display: inline-flex;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   align-items: center;
   gap: 0.2667rem;
   padding: 0.0333rem 0.4667rem;

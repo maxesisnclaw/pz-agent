@@ -49,7 +49,8 @@ describe("plan actions of V2: semantic navigation and combat stances", () => {
     expect(refused({ type: "head", direction: "up" })).toContain("direction");
     expect(refused({ type: "head", direction: "N", distance: 500 })).toContain("1 到 60");
     expect(refused({ type: "combat", stance: "dance" })).toContain("clear_pocket");
-    expect(refused({ type: "combat", stance: "lure_to_fence", fence: { x: 1 } })).toContain("fence");
+    // a fence that is not a coordinate is ignored, not refused
+    expect(first({ type: "combat", stance: "lure_to_fence", fence: { x: 1 } }).action).toMatchObject({ type: "combat", stance: "lure_to_fence" });
     expect(refused({ type: "combat", maxZombies: 99 })).toContain("1 到 8");
     expect(refused({ type: "combat", staminaFloor: 2 })).toContain("0 到 0.9");
     expect(refused({ type: "move_to", y: 3 })).toContain("需要 x 和 y");

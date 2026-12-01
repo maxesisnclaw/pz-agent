@@ -176,7 +176,7 @@ describe("a world target is walked up to first, on the reachable side, before th
     await until(() => wakes.length > 0, 4_000, "the wake");
     expect(wakes[0]!.event).toBe("blocked");
     expect(wakes[0]!.note).toContain("「洗手」");
-    expect(wakes[0]!.note).toContain("锁门");
+    expect(wakes[0]!.note).toContain("隔着墙、锁着的门");
     expect(bridge.called("interactInvoke")).toHaveLength(0);
   });
 

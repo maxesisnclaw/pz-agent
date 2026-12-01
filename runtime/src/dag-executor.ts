@@ -211,7 +211,7 @@ const COMPASS_STEPS: readonly (typeof DIRECTIONS)[number][] = DIRECTIONS;
 /** What the cerebellum's navigator says when it cannot get there, in plain words. */
 const NAV_FAIL_WORDS: Record<string, string> = {
   no_entrance: "这栋屋子没有真正能进的门（门锁死、钉死或够不着，窗也翻不了）",
-  unreachable: "过不去（被墙、锁门或矮护栏隔开了，小脑不会翻矮护栏）",
+  unreachable: "过不去，中间隔着墙、锁着的门或矮护栏",
   no_building: "那栋建筑不在这里",
   no_room: "这栋建筑里没有那个房间",
   no_target: "没有可走到的目标",
@@ -232,13 +232,13 @@ const LOST_WORDS: Record<string, string> = {
   human_takeover: "主人动了键盘鼠标，把控制权接走了",
   paused: "游戏暂停了",
   dead: "人已经不在了",
-  lease_expired: "小脑的租约过期掉线了",
+  lease_expired: "身体的控制连接过期掉线了",
   replaced: "有别的指令抢走了控制权",
-  faulted: "小脑组件出错退出了",
+  faulted: "身体的控制组件出错退出了",
   release_requested: "有人把控制权收回去了",
   bridge_unreachable: "桥一直不回话",
-  not_installed: "小脑还没装上",
-  cerebellum_faulted: "小脑组件出错退出了",
+  not_installed: "身体的控制组件还没装上",
+  cerebellum_faulted: "身体的控制组件出错退出了",
 };
 /**
  * A bandage while thinking is only done with nothing standing this close (soak-v2-final gen 32: "dressed" with a hunter at 2.5 tiles, or
@@ -1797,7 +1797,7 @@ export class DagExecutor {
       case "lost":
         return { ok: false, event: "blocked", code: end.reason, note: `${words.what}被中断：${LOST_WORDS[end.reason] ?? "身体的控制权没了"}` };
       case "not_adopted":
-        return { ok: false, event: "blocked", code: "not_adopted", note: `${words.what}没开始：小脑没接这一单（游戏暂停了，或还没进局）` };
+        return { ok: false, event: "blocked", code: "not_adopted", note: `${words.what}没开始：身体没接这一单（游戏暂停了，或还没进局）` };
       case "timeout":
         return { ok: false, event: "blocked", code: "nav_timeout", note: `${words.what}走了很久还没走到` };
       case "calm":
@@ -1810,17 +1810,17 @@ export class DagExecutor {
   private fuseOutcome(end: Extract<BodyEnd, { kind: "fuse" }>): ActionOutcome {
     switch (end.fuse) {
       case "stamina":
-        return { ok: false, event: "low_endurance", code: "fuse_stamina", note: "耐力见底了，小脑已经开始脱战，快换战术（拉开、进屋关门或歇口气）" };
+        return { ok: false, event: "low_endurance", code: "fuse_stamina", note: "耐力见底了，身体已经开始脱战，快换战术（拉开、进屋关门或歇口气）" };
       case "bleeding":
-        return { ok: false, event: "bleeding", code: "fuse_bleeding", note: "又添了新伤口在流血，小脑已经开始脱战，先脱身再包扎" };
+        return { ok: false, event: "bleeding", code: "fuse_bleeding", note: "又添了新伤口在流血，身体已经开始脱战，先脱身再包扎" };
       case "crowd":
-        return { ok: false, event: "zombie_2plus", code: "fuse_crowd", note: `围上来的僵尸太多（${end.reason.replace(/^too_many:?/, "") || "多"} 只贴脸），小脑已经开始脱战，别硬接` };
+        return { ok: false, event: "zombie_2plus", code: "fuse_crowd", note: `围上来的僵尸太多（${end.reason.replace(/^too_many:?/, "") || "多"} 只贴脸），身体已经开始脱战，别硬接` };
       case "blocked":
-        return { ok: false, event: "blocked", code: "fuse_blocked", note: "被围在原地退不开了，小脑在拼着推开，快换办法" };
+        return { ok: false, event: "blocked", code: "fuse_blocked", note: "被围在原地退不开了，身体在拼着推开，快换办法" };
       case "stalled":
-        return { ok: false, event: "blocked", code: "fuse_no_progress", note: "打了十几秒，一只也没倒、也没扣掉多少血（僵尸血厚扣不动，或被反复打晕在原地），小脑已经停手脱战，别在原地空耗耐力：换武器、换位置，或拉开走人" };
+        return { ok: false, event: "blocked", code: "fuse_no_progress", note: "打了十几秒，一只也没倒、也没扣掉多少血（僵尸血厚扣不动，或被反复打晕在原地），身体已经停手脱战，别在原地空耗耐力：换武器、换位置，或拉开走人" };
       case "trapped":
-        return { ok: false, event: "blocked", code: "fuse_trapped", note: "在屋里被僵尸堵住、3 秒没挪动几步，小脑已经改成近身推开清缺口，别再让它绕圈；换办法（打倒挡路的、翻窗、关门挡）" };
+        return { ok: false, event: "blocked", code: "fuse_trapped", note: "在屋里被僵尸堵住、3 秒没挪动几步，身体已经改成近身推开清缺口，别再让它绕圈；换办法（打倒挡路的、翻窗、关门挡）" };
     }
   }
 
@@ -2027,7 +2027,7 @@ export class DagExecutor {
       case "lost":
         return { ok: false, event: "blocked", code: end.reason, note: `${doneKills}战斗被中断：${LOST_WORDS[end.reason] ?? "身体的控制权没了"}` };
       case "not_adopted":
-        return { ok: false, event: "blocked", code: "not_adopted", note: "小脑没接这一单（游戏暂停了，或还没进局）" };
+        return { ok: false, event: "blocked", code: "not_adopted", note: "身体没接这一单（游戏暂停了，或还没进局）" };
       default:
         return { ok: false, event: "blocked", code: "combat_failed", note: "战斗没有打起来" };
     }

@@ -102,7 +102,7 @@ export function fenceAnchors(reply: FencesReply | null | undefined, limit = 6): 
 function anchorOf(fence: FenceEntry): FenceAnchor {
   const names = fence.sideNames ?? (fence.side === "N" ? { S1: "south", S2: "north" } : { S1: "east", S2: "west" });
   const word = (side: "S1" | "S2" | "auto"): string => {
-    if (side === "auto") return "按小脑自选的一侧";
+    if (side === "auto") return "按现场自动选的一侧";
     const text = names[side];
     return { south: "南侧", north: "北侧", east: "东侧", west: "西侧" }[text] ?? text;
   };
@@ -110,24 +110,37 @@ function anchorOf(fence: FenceEntry): FenceAnchor {
   return { x: fence.x, y: fence.y, side: fence.side, kind: fence.kind, distance: fence.distance, bearing: fence.bearing, stand, standWord: word(stand), zombiesS1: fence.zombiesS1, zombiesS2: fence.zombiesS2 };
 }
 
-/** `战术地形（lure_to_fence 的 fence 抄坐标）：(2150,6088) 矮护栏，东北 6 米，怪在南侧→站北侧`. */
+/** `战术地形（combat 的 lure_to_fence 自动借最近的可用护栏，不用写坐标）：矮护栏，东北 6 米，怪在南侧→站北侧` (no coordinates: the plan never copies them). */
 export function fenceLine(anchors: FenceAnchor[], limit = 3): string | null {
   if (anchors.length === 0) return null;
   const parts = anchors.slice(0, limit).map((anchor) => {
     const kind = anchor.kind === "window" ? "可翻窗" : "矮护栏";
     const crowd = anchor.zombiesS1 + anchor.zombiesS2 > 0 ? `，怪在${anchor.zombiesS1 > anchor.zombiesS2 ? (anchor.side === "N" ? "南" : "东") : anchor.side === "N" ? "北" : "西"}侧→站${anchor.standWord}` : "，附近没怪";
-    return `(${anchor.x},${anchor.y}) ${kind}，${compassWordOf(anchor.bearing)} ${meters(anchor.distance)}${crowd}`;
+    return `${kind}，${compassWordOf(anchor.bearing)} ${meters(anchor.distance)}${crowd}`;
   });
-  return `战术地形（combat 的 lure_to_fence 借它们，fence 抄坐标）：${parts.join("；")}`;
+  return `战术地形（combat 的 lure_to_fence 自动借最近的可用护栏，不用写坐标）：${parts.join("；")}`;
 }
 
-/** The fence entry the plan named (within a tile), else the nearest one; null when there is none. */
+/**
+ * The fence entry the plan named (within a tile), else the usable fence nearest to the named spot (the character has walked on since
+ * the picture was read, or the line is a long one); without a named spot the one nearest the character. Null when there is none.
+ */
 export function chooseFence(reply: FencesReply | null | undefined, wanted?: { x: number; y: number }): FenceEntry | null {
   const fences = (reply?.fences ?? []).filter((fence) => fence.S1.standable || fence.S2.standable);
   if (fences.length === 0) return null;
   if (wanted) {
     const exact = fences.find((fence) => Math.abs(fence.x - wanted.x) <= 1 && Math.abs(fence.y - wanted.y) <= 1);
     if (exact) return exact;
+    let best = fences[0]!;
+    let bestDistance = Math.hypot(best.x - wanted.x, best.y - wanted.y);
+    for (const fence of fences) {
+      const distance = Math.hypot(fence.x - wanted.x, fence.y - wanted.y);
+      if (distance < bestDistance) {
+        best = fence;
+        bestDistance = distance;
+      }
+    }
+    return best;
   }
   return fences[0]!;
 }

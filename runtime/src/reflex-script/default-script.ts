@@ -64,8 +64,12 @@ function openDir(snap, opts) {
     if (s.clearDist < (opts.minClear || 4)) continue;
     if (opts.avoid && opts.avoid.indexOf(dir) >= 0) continue;
     var score = sectorScore(s);
-    if (away && (away[0] !== 0 || away[1] !== 0)) score += (180 - angleBetween(dir, away[0], away[1])) / 30;
-    if (opts.prefer && opts.prefer === dir) score += 3;
+    if (away && (away[0] !== 0 || away[1] !== 0)) score += (180 - angleBetween(dir, away[0], away[1])) / (opts.drift ? 60 : 30);   // 巡视时背离怪只是顺带的倾向，不压过顺着意图走
+    if (opts.calm && wedgeBlocked(snap, dir)) continue;   // 巡视：12 格 / 45° 内有怪、或扇区 14 格内有怪的方向宁可不走
+    if (opts.prefer && opts.drift && VEC[opts.prefer]) {
+      var pa = angleBetween(dir, VEC[opts.prefer][0], VEC[opts.prefer][1]);
+      score += pa >= 120 ? -10 : pa <= 50 ? 6 - pa / 15 : 0;   // 顺着意图加分，掉头（夹角 >= 120°）重罚
+    } else if (opts.prefer && opts.prefer === dir) score += 3;
     if (score > bestScore) { bestScore = score; best = dir; }
   }
   return best === null ? null : { dir: best, score: bestScore, clear: snap.sectors[best].clearDist };
@@ -108,6 +112,11 @@ function peel(snap, mem, list) {
 
 // 一次撤退结束算一轮；周围清静了就清零
 function track(snap, mem) {
+  if (snap.planKind !== "idle" && snap.planKind !== "waiting_plan") {
+    // 主计划在跑：记下它的方向，计划一结束空闲巡视顺着这个方向惯性推进，不掉头
+    mem.leg = null;
+    mem.planDir = snap.heading || (VEC[snap.planTarget] ? snap.planTarget : mem.planDir);
+  }
   var peeling = snap.bodyOrder === "combat/peel_retreat";
   if (mem.wasPeeling && !peeling) mem.peels = (mem.peels || 0) + 1;
   mem.wasPeeling = peeling;
@@ -196,12 +205,14 @@ function legAction(leg) {
   return { type: "navigate", mode: "head", dir: leg.dir, dist: leg.dist, run: false };
 }
 function wedgeBlocked(snap, dir) {
+  // 12 格 / 45° 内有怪，或这个方向的扇区里 14 格内有怪：这一段不走（怪醒了会拉仇恨）
   for (var i = 0; i < snap.zombies.length; i++) {
     var z = snap.zombies[i];
-    if (z.walled || z.dist > 7) continue;
-    if (angleBetween(dir, z.dx, z.dy) <= 30) return true;
+    if (z.walled || z.dist > 12) continue;
+    if (angleBetween(dir, z.dx, z.dy) <= 45.5) return true;   // 45°（留一点浮点余量）
   }
-  return false;
+  var s = snap.sectors[dir];
+  return !!(s && s.zombies > 0 && s.nearestZombie < 14);
 }
 
 function drift(snap, mem) {
@@ -219,14 +230,22 @@ function drift(snap, mem) {
   }
   if (!mem.ax || hyp(snap.x - mem.ax, snap.y - mem.ay) > 14) { mem.ax = snap.x; mem.ay = snap.y; }
   var round = mem.round || 0;
-  var near = 0;
-  for (var i = 0; i < snap.zombies.length; i++) if (!snap.zombies[i].walled && snap.zombies[i].dist <= 14) near++;
-  // 先找有 8 格以上余地的方向（顺着上一段的方向走得更直），实在没有再退到 4 格
-  var pick = openDir(snap, { minClear: 8, prefer: mem.lastDir || snap.heading || null }) || openDir(snap, { minClear: 4, prefer: mem.lastDir || snap.heading || null });
+  var nearList = [];
+  for (var i = 0; i < snap.zombies.length; i++) if (!snap.zombies[i].walled && snap.zombies[i].dist <= 16) nearList.push(snap.zombies[i]);
+  var near = nearList.length;
+  // 当前意图方向（刚走完的计划方向）优先于陈年的上一段方向；反方向重罚，免得图一结束就掉头拉锯
+  var intent = mem.planDir || snap.heading || mem.lastDir || null;
+  var away = near > 0 ? awayFrom(snap, nearList) : null;
+  // 先找有 8 格以上余地、扇区里没怪的方向，再退到 4 格；实在每个扇区都有怪，才在远离怪的方向上走一小步
+  var pick = openDir(snap, { minClear: 8, prefer: intent, drift: true, calm: true, away: away })
+    || openDir(snap, { minClear: 4, prefer: intent, drift: true, calm: true, away: away })
+    || (near > 0 ? openDir(snap, { minClear: 4, prefer: intent, drift: true, away: away }) : null);
   var dir, dist;
   if (pick) {
     dir = pick.dir;
-    var wanted = near > 0 ? 12 : 9 + (round % 4);
+    mem.planDir = null;   // 意图已经落进这一段，下一段由 lastDir / heading 接着
+    // 16 格内有怪：只走 4-6 格，背着怪；一个怪也没有才放开走 9-10 格
+    var wanted = near > 0 ? 4 + (round % 3) : 9 + (round % 2);
     dist = Math.max(3, Math.min(wanted, pick.clear - 1));
   } else {
     // 每个方向都堵死：不傻站，绕着起点慢慢看看，走远了折回起点

@@ -447,7 +447,7 @@ describe("what the stream pages are shown", () => {
 const read = (name: string) => readFileSync(join(RUNTIME_ROOT, "public", name), "utf8");
 const bodyOf = (html: string) => /<body[^>]*>([\s\S]*)<\/body>/.exec(html)![1]!.replace(/<script[\s\S]*?<\/script>/g, "");
 const PAGE_FILES = ["overlay.html", "overlay.js", "overlay.css", "standby.html", "standby.js", "standby.css", "live.js", "live.css"];
-const BANNED = [/\bL[012]\b/, /Bridge/i, /compact/i, /policy\.json/i, /stateSeq/i, /\bSSE\b/, /Guarded Intent/i, /\u00b7/, /IngameState/, /MainScreen/, /\bundefined\b/, /\bnull\b(?![\s,;)])/, /TODO/];
+const BANNED = [/\bL[012]\b/, /Bridge/i, /compact/i, /policy\.json/i, /stateSeq/i, /\bSSE\b/, /Guarded Intent/i, /\u00b7/, /IngameState/, /MainScreen/, /\bundefined\b/, /\bnull\b(?![\s,;)])/, /TODO/, /小脑/];
 
 describe("stream page files", () => {
   for (const name of PAGE_FILES) {

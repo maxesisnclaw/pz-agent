@@ -619,8 +619,8 @@ export function parseAction(raw: unknown, step: number, context: CompileContext 
         const fence = isObject(body.fence) ? body.fence : null;
         const fx = fence ? toNumber(fence.x) : null;
         const fy = fence ? toNumber(fence.y) : null;
-        if (fx === null || fy === null) return { action: null, issues: [`${at}的 combat.fence 要写成 {"x":..,"y":..}，照抄 [现场] 里“战术地形”那一行的坐标`], notes };
-        action.fence = { x: Math.floor(fx), y: Math.floor(fy) };
+        // a fence that is not a coordinate is ignored, not refused: the executor picks the nearest usable fence
+        if (fx !== null && fy !== null) action.fence = { x: Math.floor(fx), y: Math.floor(fy) };
       }
       const doorKey = str("doorKey") ?? str("door_key");
       if (doorKey) action.doorKey = doorKey;
@@ -1033,10 +1033,7 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
       if (problem) issues.push(`第 ${step} 步：${problem}`);
     }
     if (action.type === "combat" && action.stance === "lure_to_fence" && known.fences) {
-      if (known.fences.length === 0) issues.push(`第 ${step} 步：现场 16 格内没有能借的矮护栏或可翻窗，lure_to_fence 用不了；空地直接 clear_pocket，尸群大就 peel_retreat`);
-      else if (action.fence && !known.fences.some((fence) => Math.abs(fence.x - action.fence!.x) <= 1 && Math.abs(fence.y - action.fence!.y) <= 1)) {
-        issues.push(`第 ${step} 步：(${action.fence.x},${action.fence.y}) 不是 [现场] 里列出的护栏；可用：${known.fences.slice(0, 5).map((fence) => `(${fence.x},${fence.y})`).join("、")}`);
-      }
+      if (known.fences.length === 0) issues.push(`第 ${step} 步：现场 16 格内没有能借的矮护栏或可翻窗，lure_to_fence 用不了；空地直接 clear_pocket，尸群大就 peel_retreat`); // a stale or off fence coordinate never refuses the plan: the executor snaps to the nearest usable fence (chooseFence)
     }
   }
   if (issues.length > 0) {

@@ -254,8 +254,37 @@ export function recipeLine(recipes: PrefetchResult["recipes"]): string | null {
   return `可做配方（写进 craft 的 recipe 的是前面的名字）：${recipes.map((recipe) => `${recipe.name}（${recipe.displayName}）`).join("、")}`;
 }
 
+/** The building whose bounding box `[x, x+w) × [y, y+h)` holds the tile (x, y); null in the open. */
+export function buildingContaining<T extends { x: number; y: number; w: number; h: number }>(x: number, y: number, buildings: readonly T[] | null | undefined): T | null {
+  for (const building of buildings ?? []) {
+    if (x >= building.x && x < building.x + building.w && y >= building.y && y < building.y + building.h) return building;
+  }
+  return null;
+}
+
+/** Floor piles, corpses and vehicles are not boxes in a building: they keep the open-air reach (outside) / the same-building rule (inside). */
+const isLooseContainer = (container: Pick<WorldContainer, "containerKey" | "type" | "vehicleId">): boolean =>
+  container.vehicleId !== undefined || container.containerKey.startsWith("floor:") || container.containerKey.startsWith("corpse:") || container.type === "floor" || container.type === "corpse";
+
 /**
- * Read the live picture. Every endpoint is optional in practice (an older bridge, a momentarily busy game): a failed
+ * Which things the character can actually walk up to: outdoors, nothing that stands inside a building; indoors, only what stands in
+ * the same building. `loose` things (floor piles, corpses, vehicles) are kept outdoors and, indoors, dropped only inside another
+ * building. Without a topology (an older bridge) or without the character's own building in it, nothing is filtered.
+ */
+export function sameSideOfWalls(state: PlayerState | null, topology: TopologyReply | null): (x: number, y: number, loose: boolean) => boolean {
+  const all = (): boolean => true;
+  const buildings = topology?.buildings;
+  if (!state || !buildings || buildings.length === 0) return all;
+  if (state.isOutside) return (x, y, loose) => loose || buildingContaining(x, y, buildings) === null;
+  const own = state.buildingDefId === null || state.buildingDefId === undefined ? null : String(state.buildingDefId);
+  if (own === null || !buildings.some((building) => String(building.buildingDefId) === own)) return all;
+  return (x, y, loose) => {
+    const inside = buildingContaining(x, y, buildings);
+    return inside === null ? loose : String(inside.buildingDefId) === own;
+  };
+}
+/**
+ * Read the live picture (things behind a wall are left out, see `sameSideOfWalls`). Every endpoint is optional in practice (an older bridge, a momentarily busy game): a failed
  * look leaves that section out instead of failing the whole picture.
  */
 export async function readSituation(bridge: BridgeApi, options: SituationOptions = {}): Promise<Situation> {
@@ -280,11 +309,14 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
   const state = stateResult;
   const items = inventoryResult?.items ?? [];
   const doors = (doorsResult?.doors ?? []).slice().sort((a, b) => a.distance - b.distance);
-  const containers = (containersResult?.containers ?? []).slice().sort((a, b) => a.distance - b.distance);
-  const beds = (bedsResult?.beds ?? []).slice().sort((a, b) => a.distance - b.distance);
+  // the bridge scans by straight-line distance, through walls: what stands behind a wall (a bookshelf next door, a sink in a house
+  // the character has not entered) is dropped so the picture never offers what cannot be walked up to
+  const here = sameSideOfWalls(state, topologyResult);
+  const containers = (containersResult?.containers ?? []).slice().sort((a, b) => a.distance - b.distance).filter((container) => here(container.x, container.y, isLooseContainer(container)));
+  const beds = (bedsResult?.beds ?? []).slice().sort((a, b) => a.distance - b.distance).filter((bed) => here(bed.x, bed.y, false));
   const buildings = (buildingsResult?.buildings ?? []).slice().sort((a, b) => a.distance - b.distance);
-  const tvs = (tvsResult?.tvs ?? []).slice().sort((a, b) => a.distance - b.distance);
-  const fixtures = (fixturesResult?.fixtures ?? []).slice().sort((a, b) => a.distance - b.distance);
+  const tvs = (tvsResult?.tvs ?? []).slice().sort((a, b) => a.distance - b.distance).filter((tv) => here(tv.x, tv.y, false));
+  const fixtures = (fixturesResult?.fixtures ?? []).slice().sort((a, b) => a.distance - b.distance).filter((fixture) => here(fixture.x, fixture.y, false));
   let otherItemIds: number[] = [];
 
   const reach = state?.meleeReach ?? 1.1;

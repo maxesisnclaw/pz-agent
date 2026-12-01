@@ -251,13 +251,15 @@ describe("[现场]: topology, eight sectors, fences and the buildings around, fu
 
   test("the tactical ground: the fence with its coordinates, the way it lies and which side to stand on", async () => {
     const situation = await readSituation(rig(), { radius: 8 });
-    expect(situation.text).toContain("战术地形（combat 的 lure_to_fence 借它们，fence 抄坐标）：(2150,6088) 矮护栏，东北 6 米，怪在南侧→站北侧");
+    expect(situation.text).toContain("战术地形（combat 的 lure_to_fence 自动借最近的可用护栏，不用写坐标）：矮护栏，东北 6 米，怪在南侧→站北侧");
     expect(situation.knownKeys.fences).toEqual([{ x: 2150, y: 6088 }]);
     // the plan compiler checks a lure against exactly these
     const ok = compilePlan({ nodes: [{ action: { type: "combat", stance: "lure_to_fence", fence: { x: 2150, y: 6088 } } }] }, { knownKeys: situation.knownKeys });
     expect(ok.ok).toBe(true);
     const wrong = compilePlan({ nodes: [{ action: { type: "combat", stance: "lure_to_fence", fence: { x: 1, y: 1 } } }] }, { knownKeys: situation.knownKeys });
-    expect(wrong.ok).toBe(false);
+    // an off or stale coordinate is never a reason to refuse the plan (the executor snaps to the nearest fence); no fence at all still is
+    expect(wrong.ok).toBe(true);
+    expect(compilePlan({ nodes: [{ action: { type: "combat", stance: "lure_to_fence" } }] }, { knownKeys: { ...situation.knownKeys, fences: [] } }).ok).toBe(false);
   });
 
   test("the buildings around: id, bearing, how many unlocked doors can really be reached, windows, who is in and around, and the ledger's marks", async () => {
@@ -281,7 +283,7 @@ describe("[现场]: topology, eight sectors, fences and the buildings around, fu
   test("the safehouse is marked 自家安全屋 on its own line, and what it holds is a brief the ledger keeps", async () => {
     const bridge = rig();
     bridge.player.buildingDefId = "4151";
-    bridge.cerebellum.topologyData = { ...bridge.cerebellum.topologyData, buildings: [topoBuilding("4151", { distance: 3, bearing: "N" })] };
+    bridge.cerebellum.topologyData = { ...bridge.cerebellum.topologyData, buildings: [topoBuilding("4151", { x: 95, y: 95, distance: 3, bearing: "N" })] };
     bridge.containerList = [container("obj:fridge", "fridge", HOME.x + 1, HOME.y, 20, [item(1, "Apple", "Apple", "Food", 0.4, { food: {} }), item(2, "Water", "Water", "Drink", 0.5, { fluid: { amount: 1, capacity: 1, cleanWater: true } as never }), item(3, "Bandage", "Bandage", "FirstAid", 0.1, { medical: { canBandage: true } })])];
     const ledger = new MapLedger({ file: null, generation: () => 1 });
     const home = { name: "家", x: HOME.x, y: HOME.y, z: 0, radius: 6, buildingId: 7, buildingDefId: "4151" };
