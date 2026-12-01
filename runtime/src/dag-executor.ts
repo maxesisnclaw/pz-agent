@@ -264,6 +264,9 @@ export const INTERACT_MAX_WAIT_MS = 90_000;
 export const ACTION_FROZEN_MS = 15_000;
 /** A world target (a basin, a bed, a switch) farther than this from the character (tiles, centre of its tile) is walked up to first. */
 export const INTERACT_REACH_TILES = 1.5;
+/** How far `loot_nearby` / `store_loot` look for the box L2 named (the scan L2 reads is this wide), and how close counts as at the box. */
+export const CONTAINER_REACH_RADIUS = 24;
+export const CONTAINER_GRAB_TILES = 1.5;
 /** How long the stove dial's report is waited for after the queue ran out, and how long a character is given to fall asleep after answering the bed's dialog. */
 const OVEN_FEED_WAIT_MS = 4_000;
 /** A television switched on by a step is kept low (the same level the old viewing skill used). */
@@ -2090,12 +2093,29 @@ export class DagExecutor {
     return { ok: false, event: "blocked", note: `翻 ${key} 之后位置没变`, code: "climb_stalled" };
   }
 
+  /**
+   * A box farther than {@link CONTAINER_GRAB_TILES} (or on another floor) is walked up to by the cerebellum's `approach` and the
+   * hand is given back before the transfer starts. Null = the character is there; an outcome = the walk did not work.
+   */
+  private async walkUpToContainer(target: WorldContainer, signal: AbortSignal): Promise<ActionOutcome | null> {
+    const state = await this.state(signal);
+    const otherFloor = Math.round(state.z) !== target.z;
+    if (!otherFloor && target.distance <= CONTAINER_GRAB_TILES) return null;
+    const result = await this.navigate("approach", { x: target.x, y: target.y, ...(otherFloor ? { z: target.z } : {}) }, { standoff: 1.0 }, signal, { arrived: "走到了跟前", what: "走到箱子跟前" });
+    await this.releaseBody("container_approach");
+    if (!result.ok) return { ok: false, note: result.note, code: result.code, event: result.event };
+    this.log("plan_container_approached", { key: target.containerKey, x: target.x, y: target.y, z: target.z });
+    return null;
+  }
+
   private async lootNearby(action: Extract<DagAction, { type: "loot_nearby" }>, signal: AbortSignal): Promise<ActionOutcome> {
-    const containers = (await this.bridge.containers(6, { includeFloor: true, includeVehicles: true })).containers;
+    const containers = (await this.bridge.containers(CONTAINER_REACH_RADIUS, { includeFloor: true, includeVehicles: true, includeCorpses: true })).containers;
     const target = action.containerKey
       ? containers.find((container) => container.containerKey === action.containerKey)
       : containers.filter((container) => container.items.length > 0).sort((a, b) => a.distance - b.distance)[0];
-    if (!target) return { ok: false, note: action.containerKey ? `现场没有 ${action.containerKey} 这个箱子` : "附近没有能翻的箱子", code: "container_not_found" };
+    if (!target) return { ok: false, note: action.containerKey ? `附近 ${CONTAINER_REACH_RADIUS} 格内找不到 ${action.containerKey} 这个箱子（可能已被搬走、关在别的屋里或被别人拿空）` : "附近没有能翻的箱子", code: "container_not_found" };
+    const walked = await this.walkUpToContainer(target, signal);
+    if (walked) return walked;
     const loadRatio = (state: PlayerState): number => (state.maxWeight > 0 ? state.inventoryWeight / state.maxWeight : 0);
     const before = await this.state(signal);
     if (loadRatio(before) >= LOOT_WEIGHT_STOP) {
@@ -2144,11 +2164,13 @@ export class DagExecutor {
   }
 
   private async storeLoot(action: Extract<DagAction, { type: "store_loot" }>, signal: AbortSignal): Promise<ActionOutcome> {
-    const containers = (await this.bridge.containers(8)).containers.filter((container) => !/^(vehicle|veh):/.test(container.containerKey));
+    const containers = (await this.bridge.containers(CONTAINER_REACH_RADIUS)).containers.filter((container) => !/^(vehicle|veh):/.test(container.containerKey));
     const target: WorldContainer | undefined = action.containerKey
       ? containers.find((container) => container.containerKey === action.containerKey)
       : containers.sort((a, b) => a.distance - b.distance)[0];
-    if (!target) return { ok: false, note: action.containerKey ? `附近没有 ${action.containerKey}` : "近处没有可用的收纳箱", code: "container_not_found" };
+    if (!target) return { ok: false, note: action.containerKey ? `附近 ${CONTAINER_REACH_RADIUS} 格内找不到 ${action.containerKey} 这个箱子` : "近处没有可用的收纳箱", code: "container_not_found" };
+    const walked = await this.walkUpToContainer(target, signal);
+    if (walked) return walked;
     const inventory = await this.bridge.inventory();
     const movable = inventory.items.filter((item) => !item.equipped && !item.favorite).slice(0, 20);
     if (movable.length === 0) return { ok: true, note: "身上没有要放下的东西" };

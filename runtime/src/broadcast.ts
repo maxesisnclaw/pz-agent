@@ -29,9 +29,25 @@ export function scrubTerms(text: string): string {
   return text.replace(/\bL[012]\b\s*[:：]?\s*/g, "").replace(/\s+/g, " ").trim();
 }
 
+/** The engine's own object keys (`obj:2159,6086,0:2:0`, `corpse:…`, `door:…`…) are never shown: the line says what the thing is (same rule as overlay.js). */
+const KEY_THING: Record<string, string> = { obj: "那个箱子", corpse: "那具尸体", door: "那扇门", window: "那扇窗", floor: "地上那堆东西", veh: "那辆车", vehicle: "那辆车" };
+const KEY_BODY = "(obj|corpse|door|window|floor|veh|vehicle):-?\\d(?:[\\d,:-]*\\d)?";
+const KEY_QUOTE = "[`'\"“”‘’「」『』]?";
+const KEY_LEAD = new RegExp(`(?:现场没有|现场找不到|附近(?:\\s*\\d+(?:\\.\\d+)?\\s*[格米]内)?(?:没有|找不到))\\s*${KEY_QUOTE}${KEY_BODY}${KEY_QUOTE}\\s*(?:这个|这扇|这张|这具|这辆)?\\s*(?:箱子|柜子|容器|门窗|门|窗|尸体|车)?`, "g");
+const KEY_DEMONSTRATIVE = new RegExp(`${KEY_QUOTE}${KEY_BODY}${KEY_QUOTE}\\s*(?:这个|这扇|这张|这具|这辆)\\s*(箱子|柜子|容器|门窗|门|窗|尸体|车)`, "g");
+const KEY_ANY = new RegExp(`(?:(?<=[\u4e00-\u9fff])\\s*)?${KEY_QUOTE}${KEY_BODY}${KEY_QUOTE}`, "g");
+export function scrubKeys(text: string): string {
+  return text
+    .replace(KEY_LEAD, (_m, kind: string) => `找不到${KEY_THING[kind]}`)
+    .replace(KEY_DEMONSTRATIVE, (_m, _kind: string, noun: string) => `那${/门$|窗$/.test(noun) ? "扇" : noun === "尸体" ? "具" : noun === "车" ? "辆" : "个"}${noun}`)
+    .replace(KEY_ANY, (_m, kind: string) => KEY_THING[kind]!)
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /** One tile is about a metre; any "N 格" in a line becomes "N 米", and stray middle dots become commas. */
 export function viewerText(text: string): string {
-  return text
+  return scrubKeys(text)
     .replace(/(\d+(?:\.\d+)?)\s*格/g, (_, tiles: string) => `${metersOf(Number(tiles))} 米`)
     .replace(/\s*[·•・]\s*/g, "，")
     .replace(/\s+/g, " ")

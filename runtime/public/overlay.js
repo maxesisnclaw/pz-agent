@@ -41,14 +41,14 @@ function renderSteps(doc, list, action) {
   }
   action.steps.forEach((step, index) => {
     if (index > 0) list.append(el(doc, "li", "arr", "→"));
-    list.append(el(doc, "li", step.state, step.label));
+    list.append(el(doc, "li", step.state, scrubKeys(step.label)));
   });
 }
 
 /** The current route's title, or the goal when the character is walking nothing in particular. */
 export function goalLine(broadcast) {
   const plan = broadcast.plan;
-  return plan && plan.nodes.length > 0 ? `行动路线：${plan.title}` : `目标：${broadcast.goal.label}`;
+  return plan && plan.nodes.length > 0 ? `行动路线：${scrubKeys(plan.title)}` : `目标：${broadcast.goal.label}`;
 }
 
 /**
@@ -56,8 +56,27 @@ export function goalLine(broadcast) {
  * is cut out and the plain Chinese around it stays. The server filters the same way; this is the last guard before the screen.
  */
 const ENGINE_ENGLISH = /pathfinding|tiles? short|aborted_|moved less than|zombie within clearance|reached target|stopped by request|\b(?:failed|timeout|arrived|idle)\b/i;
+
+/**
+ * The engine's own object keys (`obj:2159,6086,0:2:0`, `corpse:…`, `door:…`, `window:…`, `floor:…`, `veh:…`) never reach a viewer:
+ * a line that names one says what it is instead (`现场没有 obj:… 这个箱子` → `找不到那个箱子`). The server filters the same way.
+ */
+const KEY_BODY = String.raw`(obj|corpse|door|window|floor|veh|vehicle):-?\d(?:[\d,:-]*\d)?`;
+const KEY_QUOTE = "[`'\"“”‘’「」『』]?";
+const KEY_THING = { obj: "那个箱子", corpse: "那具尸体", door: "那扇门", window: "那扇窗", floor: "地上那堆东西", veh: "那辆车", vehicle: "那辆车" };
+export function scrubKeys(text) {
+  if (typeof text !== "string") return text;
+  return text
+    .replace(new RegExp(`(?:现场没有|现场找不到|附近(?:\\s*\\d+(?:\\.\\d+)?\\s*[格米]内)?(?:没有|找不到))\\s*${KEY_QUOTE}${KEY_BODY}${KEY_QUOTE}\\s*(?:这个|这扇|这张|这具|这辆)?\\s*(?:箱子|柜子|容器|门窗|门|窗|尸体|车)?`, "g"), (_, kind) => `找不到${KEY_THING[kind]}`)
+    .replace(new RegExp(`${KEY_QUOTE}${KEY_BODY}${KEY_QUOTE}\\s*(?:这个|这扇|这张|这具|这辆)\\s*(箱子|柜子|容器|门窗|门|窗|尸体|车)`, "g"), (_, kind, noun) => `那${noun === "门窗" ? "扇" + noun : noun === "尸体" ? "具" + noun : noun === "车" ? "辆" + noun : noun === "门" || noun === "窗" ? "扇" + noun : "个" + noun}`)
+    .replace(new RegExp(`(?:(?<=[\u4e00-\u9fff])\\s*)?${KEY_QUOTE}${KEY_BODY}${KEY_QUOTE}`, "g"), (_, kind) => KEY_THING[kind])
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function viewerText(text) {
   if (typeof text !== "string" || text === "") return null;
+  text = scrubKeys(text);
   const withoutBrackets = text.replace(/[（(][^（）()]*[）)]/g, (group) => (ENGINE_ENGLISH.test(group) ? "" : group));
   const kept = withoutBrackets
     .replace(/走路结果：[A-Za-z_]+/g, "走路没成")
@@ -75,8 +94,8 @@ export function viewerText(text) {
 export function planReason(broadcast) {
   const plan = broadcast.plan;
   // between two plans the body keeps busy (tidying, a slow watchful step...): say so instead of showing a stalled route
-  if (plan.dmnLabel) return { chip: "顺手", text: plan.dmnNote, subject: false };
-  const text = (plan.thinking ? viewerText(plan.triggerNote) : null) || plan.reason || (broadcast.evolution?.currentExperiment ? `当前课题：${broadcast.evolution.currentExperiment}` : null);
+  if (plan.dmnLabel) return { chip: "顺手", text: scrubKeys(plan.dmnNote), subject: false };
+  const text = (plan.thinking ? viewerText(plan.triggerNote) : null) || scrubKeys(plan.reason) || (broadcast.evolution?.currentExperiment ? `当前课题：${broadcast.evolution.currentExperiment}` : null);
   return { chip: plan.thinking ? "应变" : "思路", text, subject: !text };
 }
 
@@ -119,20 +138,20 @@ export function renderDag(doc, broadcast) {
     const active = step.state === "current";
     const item = el(doc, "li", `node ${step.state}${active && plan.thinking ? " thinking" : ""}`);
     if (active) item.append(el(doc, "i", "dot"));
-    item.append(el(doc, "span", "lbl", step.state === "done" ? `✓ ${step.label}` : step.label));
+    item.append(el(doc, "span", "lbl", step.state === "done" ? `✓ ${scrubKeys(step.label)}` : scrubKeys(step.label)));
     flow.append(item);
   });
   dag.classList.toggle("thinking", plan.thinking);
   const shown = plan.dmnLabel ? [] : plan.activeBranches.slice(0, 3);
   branches.hidden = shown.length === 0;
   branches.classList.toggle("triggered", plan.thinking);
-  doc.getElementById("ov-dag-tag").textContent = plan.dmnLabel ? plan.dmnNote : plan.thinking ? "触发预案" : "突发预案";
+  doc.getElementById("ov-dag-tag").textContent = plan.dmnLabel ? scrubKeys(plan.dmnNote) : plan.thinking ? "触发预案" : "突发预案";
   const box = doc.getElementById("ov-branches");
   box.textContent = "";
   for (const branch of shown) {
     const capsule = el(doc, "span", `branch${branch.isAskL2 ? " ask" : ""}${branch.hit ? " hit" : ""}`);
-    capsule.append(el(doc, "span", "cond", branch.conditionLabel), el(doc, "i", "arrow", "→"));
-    capsule.append(el(doc, "span", "dest", branch.hit ? `${branch.targetLabel} · 重新规划中` : branch.targetLabel));
+    capsule.append(el(doc, "span", "cond", scrubKeys(branch.conditionLabel)), el(doc, "i", "arrow", "→"));
+    capsule.append(el(doc, "span", "dest", branch.hit ? `${scrubKeys(branch.targetLabel)} · 重新规划中` : scrubKeys(branch.targetLabel)));
     box.append(capsule);
   }
   alignAnchor(doc);
@@ -156,7 +175,7 @@ function renderDecision(doc, box, reason) {
   box.classList.toggle("muted", !reason.text);
   box.classList.toggle("subject", reason.subject);
   box.append(el(doc, "span", "chip", reason.chip ?? "决策理由"));
-  box.append(doc.createTextNode(reason.text ?? "还没有新的决策，按现有计划行动"));
+  box.append(doc.createTextNode(scrubKeys(reason.text) ?? "还没有新的决策，按现有计划行动"));
 }
 
 /** Share bar of the three token kinds the viewer cares about (input, output, cache read). */
