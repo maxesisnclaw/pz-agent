@@ -332,8 +332,8 @@ describe("bandage_now: dress the wound in the thinking gap", () => {
     bridge.player.injuries = bleeding;
     await until(() => wakes.length > 0, 1_500, "the wake");
     await sleep(150);
-    expect(bridge.called("bandage").length).toBeLessThanOrEqual(1);
-    expect(bridge.called("ripClothing")).toHaveLength(1); // a spare garment in the pack is tried once, nothing else
+    expect(bridge.called("bandage")).toHaveLength(0);
+    expect(bridge.called("ripClothing")).toHaveLength(0); // nothing to dress with and nothing to tear: the script does not even start a dressing
     expect(bridge.called("walkTo")).toHaveLength(0);
   });
 });

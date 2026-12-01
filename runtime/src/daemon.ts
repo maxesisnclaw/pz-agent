@@ -30,6 +30,10 @@ import { ObsController } from "./obs-controller";
 import { createGameTools } from "./l2-tools";
 import { createPiBrainSession } from "./pi-session";
 import { describePolicyChange, PolicyStore } from "./policy";
+import { createReflexLlm, ReflexEvolver } from "./reflex-script/evolver";
+import { ReflexRuntime } from "./reflex-script/runtime";
+import { ReflexStore } from "./reflex-script/store";
+import { ReflexSurface } from "./reflex-script/surface";
 import { systemPromptFor } from "./prompt";
 import { TokenCostLedger } from "./token-cost";
 
@@ -109,6 +113,34 @@ export async function startDaemon(config: RuntimeConfig) {
   // generation 0 means a fresh install: the first life is generation 1 and gets the first experiment
   ledger.advanceGeneration(Math.max(1, ledger.generation));
 
+  // the 4 Hz script layer: the live version is whatever `reflex/active.js` holds (the factory v0 on the first start). It is hot-swapped when the
+  // evolver (below) commits a new version after a death, and rolled back when two lives in a row end early on it or the sandbox fuse blows.
+  const reflexStore = ReflexStore.open(join(config.dataDir, "reflex"));
+  const reflexRuntime = new ReflexRuntime({
+    store: reflexStore,
+    log,
+    onChange: (event) => {
+      if (event.kind !== "rolled_back") return;
+      const why = event.reason?.startsWith("沙盒熔断") ? "脚本接连出错，已自动退回" : (event.reason ?? "已自动退回");
+      const summary = `v${event.from ?? "?"} → v${event.version}：${why}`;
+      ledger.addReflexEvent({ generation: Math.max(1, ledger.generation), kind: "rolled_back", version: event.version, summary });
+      engine.feed.push("assistant", `应急反应已退回旧版（${summary}）`, { tag: "system" });
+    },
+  });
+  const reflexEvolver = new ReflexEvolver({
+    store: reflexStore,
+    runtime: reflexRuntime,
+    llm: config.reflexEvolve ? createReflexLlm(config.llm, sessionId) : null,
+    enabled: config.reflexEvolve,
+    log,
+    onUsage: (usage) => tokenCost.record(config.llm.model, { input: Math.max(0, usage.input - usage.cacheRead), output: usage.output, cacheRead: usage.cacheRead }),
+    onAdopted: ({ version, summary, generation }) => {
+      ledger.addReflexEvent({ generation, kind: "adopted", version, summary });
+      engine.feed.push("assistant", `应急反应更新到 v${version}：${summary}`, { tag: "system" });
+    },
+  });
+  const reflexSurface = new ReflexSurface(reflexRuntime, reflexEvolver);
+
   log("model_config", { baseUrl: config.llm.baseUrl, model: config.llm.model, contextWindow: config.llm.contextWindow, maxOutputTokens: config.llm.maxOutputTokens, sessionId });
   log("token_cost_loaded", { calls: tokenCost.size, window: tokenCost.window24h() });
 
@@ -153,6 +185,7 @@ export async function startDaemon(config: RuntimeConfig) {
     log,
     explored,
     ledger: mapLedger,
+    reflex: reflexRuntime,
     options: { tickMs: config.tickMs },
     onDeath: (facts) => void handleDeath(facts),
   });
@@ -267,6 +300,8 @@ export async function startDaemon(config: RuntimeConfig) {
       engine.feed.push("assistant", `第 ${state.generation} 代开局：${state.currentExperiment?.text ?? "没有课题"}`, { tag: "system" });
       // the dead life's last decision (its autopsy line) belongs to that life, not to this one
       engine.beginSession();
+      // the new life starts on whatever version is live now (an evolution that finished meanwhile is already in), with a clean `mem`
+      reflexRuntime.newLife();
       log("generation_brain_started", { generation: state.generation });
     },
   };
@@ -299,6 +334,14 @@ export async function startDaemon(config: RuntimeConfig) {
     else if (report && read.issues.length > 0) log("autopsy_repaired", { chars: answer.length, issues: read.issues });
     const status = await cycle.onDeath(death, report);
     log("generation_after_death", { generation: status.generation, dead: status.dead, endsAt: status.countdownEndsAt, remainingSec: status.countdownRemainingSec });
+    // the script layer: the death is counted against the live version (two early deaths in a row roll it back, the engine switches at once), then the
+    // script is rewritten in the background from this very death — the 30-second respawn does not wait for any of it
+    const counted = reflexRuntime.recordDeath({ aliveMs: death.aliveMs });
+    log("reflex_death_counted", { version: counted.version, early: counted.early, earlyDeaths: counted.earlyDeaths, rolledBack: counted.rolledBack });
+    void reflexEvolver
+      .evolveAfterDeath({ generation, cause: death.cause, deathText: deathFactsText(death) })
+      .then((outcome) => log("reflex_evolve_done", { outcome: outcome.outcome, version: outcome.version, attempts: outcome.attempts, reason: outcome.reason }))
+      .catch((error: Error) => log("reflex_evolve_crashed", { error: error.message }));
   }
 
   const server = startControlServer({
@@ -318,6 +361,7 @@ export async function startDaemon(config: RuntimeConfig) {
     livehime,
     danmaku: { status: () => danmaku.status(), reply: () => inbox.currentReply() },
     maintainerPing: () => maintainerPing.status(),
+    reflex: reflexSurface,
     changelog: loadChangelog(undefined, Date.now(), log),
     log,
     cost24h: () => tokenCost.window24h(),
@@ -331,5 +375,5 @@ export async function startDaemon(config: RuntimeConfig) {
   engine.start();
   brain.start();
   log("daemon_started", { control: `${config.controlHost}:${config.controlPort}`, bridge: config.bridgeUrl, model: config.llm.model, tickMs: config.tickMs, generation: brainGeneration });
-  return { engine, brain, policy, events, alerts, server, obs, cycle, tokenCost, ledger, shutdown, sessionId };
+  return { engine, brain, policy, events, alerts, server, obs, cycle, tokenCost, ledger, shutdown, sessionId, reflex: reflexSurface, reflexRuntime, reflexEvolver };
 }

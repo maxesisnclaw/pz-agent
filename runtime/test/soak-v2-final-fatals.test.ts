@@ -180,30 +180,32 @@ describe("bleeding with a dressing: pull away first, then dress every wound (gen
 describe("a fight order never starts on a bleeding character that can stop the blood first", () => {
   const fightPlan = (stance = "clear_pocket") => plan({ nodes: [{ id: "n1", action: { type: "combat", stance }, on: { ok: "n2" } }, { id: "n2", action: { type: "wait", seconds: 0.05 } }] });
 
-  test("bleeding + a dressing in the pack + a hunter 6 tiles off: the plan's clear_pocket waits for a retreat and the dressing, and says so", async () => {
+  test("bleeding + a dressing in the pack + a hunter 6 tiles off: the 4 Hz script pre-empts the plan's clear_pocket — retreat, then the dressing — and the model is woken with the wound", async () => {
     const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [dressing()];
     bridge.player.injuries = bleeding;
     bridge.setZombies([hunter(9, 6)]);
     exec.load(fightPlan());
-    await until(() => stances(bridge).includes("clear_pocket"), 4_000, "the fight");
+    await until(() => wakes.length > 0, 4_000, "the wake");
+    expect(wakes[0]).toMatchObject({ event: "bleeding", source: "live", nodeId: "n1" });
+    await until(() => bridge.called("bandage").length > 0, 4_000, "the dressing");
     expect(stances(bridge)[0]).toBe("peel_retreat");
-    expect(bridge.called("bandage").length).toBeGreaterThan(0);
-    expect(bridge.player.injuries.every((injury) => !injury.bleeding)).toBe(true);
-    await until(() => wakes.length > 0 || (exec.planView?.nodes[0]?.state === "done"), 4_000, "the step result");
+    expect(stances(bridge)).not.toContain("clear_pocket"); // the fight never started on a bleeding character
+    await until(() => bridge.player.injuries.every((injury) => !injury.bleeding), 2_000, "the wound dressed");
     expect(JSON.stringify(exec.planView)).not.toContain("undefined");
   });
 
   test("lure_to_fence is held back the same way", async () => {
-    const { bridge, exec } = rig();
+    const { bridge, exec, wakes } = rig();
     bridge.inventoryItems = [dressing()];
     bridge.player.injuries = bleeding;
     bridge.setZombies([hunter(9, 6)]);
     bridge.cerebellum.fenceData = [FakeCerebellum.fence(HOME.x + 3, HOME.y, { side: "N", suggestedStand: "S1", distance: 3 })];
     exec.load(fightPlan("lure_to_fence"));
-    await until(() => stances(bridge).includes("lure_to_fence"), 4_000, "the fence fight");
-    expect(bridge.called("bandage").length).toBeGreaterThan(0);
+    await until(() => bridge.called("bandage").length > 0, 4_000, "the dressing");
+    expect(wakes[0]).toMatchObject({ event: "bleeding", source: "live" });
     expect(stances(bridge)[0]).toBe("peel_retreat");
+    expect(stances(bridge)).not.toContain("lure_to_fence");
   });
 
   test("bleeding with nothing to dress with: the fight goes ahead as it always did; a retreat is never held back; nothing bleeding: no detour", async () => {

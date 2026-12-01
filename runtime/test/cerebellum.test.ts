@@ -9,6 +9,8 @@ import type { Safehouse } from "../src/policy";
 import { container, door, FakeBridge, HOME, item } from "./fake-bridge";
 import { FakeCerebellum } from "./fake-cerebellum";
 import { sleep, until } from "./harness";
+import type { ReflexRuntime } from "../src/reflex-script/runtime";
+import { scriptedReflex, silentReflex } from "./reflex-helpers";
 
 const plan = (raw: unknown, context?: Parameters<typeof compilePlan>[1]) => {
   const result = compilePlan(raw, context);
@@ -19,7 +21,7 @@ const plan = (raw: unknown, context?: Parameters<typeof compilePlan>[1]) => {
 /** A short lease so a test can watch several renewals go by in a fraction of a second. */
 const TIMING = { renewMs: 40, ttlMs: 400, pendingMs: 500, calmMs: 60, emptyMs: 40 };
 
-function rig(extra: { safehouse?: Safehouse | null; ledger?: MapLedger } = {}) {
+function rig(extra: { safehouse?: Safehouse | null; ledger?: MapLedger; reflex?: ReflexRuntime } = {}) {
   const bridge = new FakeBridge({ multiplayer: false });
   const wakes: PlanWake[] = [];
   const kills: string[] = [];
@@ -33,6 +35,7 @@ function rig(extra: { safehouse?: Safehouse | null; ledger?: MapLedger } = {}) {
     log: (event, data) => logs.push({ event, data }),
     ...(extra.safehouse !== undefined ? { safehouse: () => extra.safehouse ?? null } : {}),
     ...(extra.ledger ? { ledger: extra.ledger } : {}),
+    ...(extra.reflex ? { reflex: extra.reflex } : {}),
   });
   return { bridge, exec, wakes, kills, logs };
 }
@@ -484,8 +487,8 @@ describe("combat: the four stances are orders to the cerebellum, with the anchor
 // ---- 5. the fuses ---------------------------------------------------------------------------------------------------------
 
 describe("the cerebellum's fuses wake the thinking layer as the plan's own events", () => {
-  test("empty stamina in a fight: low_endurance, at once, with the cerebellum already pulling back", async () => {
-    const { bridge, exec, wakes } = rig();
+  test("empty stamina in a fight: low_endurance, at once, with the cerebellum already pulling back (the 4 Hz script silenced: this is the plan's own mapping of the bridge fuse)", async () => {
+    const { bridge, exec, wakes } = rig({ reflex: silentReflex() });
     bridge.player.endurance = 0.05;
     bridge.cerebellum.fuseClearMs = 600;
     bridge.setZombies([hunter(1, 2), hunter(2, 3)]);
@@ -517,8 +520,26 @@ describe("the cerebellum's fuses wake the thinking layer as the plan's own event
     await until(() => adopted(bridge, "peel_retreat").length > 0, 2_000, "the sprint order");
   });
 
-  test("a fuse during the thinking gap's own fight turns it into a retreat at once", async () => {
+  test("no breath left while the model thinks: the factory script retreats at once, it does not fight into the stamina fuse", async () => {
     const { bridge, exec, wakes } = rig();
+    exec.load(plan({ default_while_thinking: "shove_or_fight", nodes: [{ id: "n1", action: { type: "wait", seconds: 3 } }] }));
+    await sleep(20);
+    bridge.player.endurance = 0.05;
+    bridge.cerebellum.fuseClearMs = 600;
+    bridge.setZombies([hunter(1, 1.2)]);
+    await until(() => wakes.length > 0, 2_000, "the wake");
+    await until(() => adopted(bridge, "peel_retreat").length > 0, 2_000, "the retreat");
+    expect(adopted(bridge, "clear_pocket")).toHaveLength(0);
+  });
+
+  test("...and a script that fights anyway meets the cerebellum's stamina fuse in the gap: the next answer (a retreat) follows it", async () => {
+    const fighter = scriptedReflex(`function reflex(snap, mem) {
+  if (snap.fusedReason) return { type: "combat", stance: "peel_retreat" };
+  if (snap.zombiesReachable > 0 && snap.planKind === "waiting_plan") return { type: "combat", stance: "clear_pocket" };
+  return null;
+}
+function dmn(snap, mem) { return null; }`);
+    const { bridge, exec, wakes } = rig({ reflex: fighter });
     exec.load(plan({ default_while_thinking: "shove_or_fight", nodes: [{ id: "n1", action: { type: "wait", seconds: 3 } }] }));
     await sleep(20);
     bridge.player.endurance = 0.05;
@@ -540,7 +561,7 @@ describe("the cerebellum's fuses wake the thinking layer as the plan's own event
     expect(adopted(bridge, "peel_retreat")).toHaveLength(0); // nobody hunts: the body stands, as the plan asked
     bridge.setZombies([{ id: 9, distance: 6, targetsPlayer: true, meleeReachable: true }]);
     await until(() => adopted(bridge, "peel_retreat").length > 0, 1_500, "the retreat from the pack");
-    expect(logs.some((entry) => entry.event === "plan_guard")).toBe(true);
+    expect(logs.some((entry) => entry.event === "reflex_action")).toBe(true);
     // a new plan ends the watch: nothing is ordered for the old one any more
     exec.load(plan({ nodes: [{ id: "n1", action: { type: "wait", seconds: 0.05 } }] }));
     await sleep(100);

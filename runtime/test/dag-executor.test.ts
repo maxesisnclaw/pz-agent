@@ -7,6 +7,7 @@ import { compilePlan, type InteractionMap } from "../src/plan-dag";
 import { PolicyStore } from "../src/policy";
 import { door, FakeBridge, HOME, item } from "./fake-bridge";
 import { sleep, until } from "./harness";
+import { arm } from "./reflex-helpers";
 
 const plan = (raw: unknown, context?: Parameters<typeof compilePlan>[1]) => {
   const result = compilePlan(raw, context);
@@ -131,6 +132,7 @@ describe("plan executor: the thinking gap never stands still", () => {
   });
   test("shove_or_fight: the cerebellum clears the pocket while the thinking layer is called, not two shoves and a stand", async () => {
     const { bridge, exec, wakes, kills } = rig();
+    arm(bridge); // the factory script fights an armed, healthy character; an unarmed one pulls away instead
     exec.load(
       plan({
         nodes: [
@@ -223,7 +225,7 @@ describe("plan executor: the player-level actions", () => {
     const { bridge, exec, kills } = rig();
     const crowbar = item(1, "Crowbar", "Crowbar", "Weapon", 1.5, { weapon: { maxDamage: 1.1, minDamage: 0.4, maxRange: 1.3, condition: 8, conditionMax: 10, twoHanded: false, ranged: false } });
     bridge.inventoryItems = [crowbar];
-    bridge.setZombies([{ id: 12, distance: 2.6, x: HOME.x + 2.6, y: HOME.y, targetsPlayer: true, meleeReachable: false }]);
+    bridge.setZombies([{ id: 12, distance: 7, x: HOME.x + 7, y: HOME.y, targetsPlayer: true, meleeReachable: false }]);
     exec.load(plan({ nodes: [{ action: { type: "combat", stance: "clear_pocket" }, label: "拿撬棍解决" }] }));
     await until(() => settled(exec), 5_000, "the fight");
     expect(bridge.called("equipWeapon")[0]!.args).toBe(crowbar.id);

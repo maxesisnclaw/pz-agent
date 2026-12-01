@@ -133,7 +133,7 @@ export interface BroadcastView {
   plan: PlanView | null;
   standby: { kind: "logout" | "resting" | "dead"; title: string; recent: TimedLine[] };
   /** The four evolution columns (champion, cause, adjustment, next question) and this life's own question, in the viewer's words. */
-  evolution: { generation: number | null; nextGeneration: number | null; dead: boolean; champion: string | null; cause: string | null; adjustment: string | null; currentExperiment: string | null; nextExperiment: string | null };
+  evolution: { generation: number | null; nextGeneration: number | null; dead: boolean; champion: string | null; cause: string | null; adjustment: string | null; currentExperiment: string | null; nextExperiment: string | null; /** The latest change of the emergency-reaction script (an upgrade after a death, or a rollback). */ reflex: string | null };
   /** Set while a dead generation waits for its respawn: when it died (real time) and why. */
   death: { at: string | null; cause: string | null } | null;
   shift: ShiftSummary;
@@ -283,6 +283,7 @@ export function buildBroadcast(input: BroadcastInput): BroadcastView {
       adjustment: shown(view4?.adjustment),
       currentExperiment: shown(view4?.currentExperiment),
       nextExperiment: shown(view4?.nextExperiment),
+      reflex: shown(view4?.reflex),
     },
     death: dead ? { at: diedAt, cause: deathCause } : null,
     shift,

@@ -47,6 +47,8 @@ export interface RuntimeConfig {
   tickMs: number;
   /** Death → new world countdown (`PZ_RESPAWN_DELAY_MS`); the default is 30 seconds. */
   respawnDelayMs: number;
+  /** `PZ_REFLEX_EVOLVE` (default true): after a death the live 4 Hz script is rewritten by the model in the background; false switches it off. */
+  reflexEvolve: boolean;
   /** Per-million-token prices of the configured model, for the rolling 24 h spend figure. */
   price: TokenPrice;
   /** Display currency of that figure: `local = usd * currencyRate`, printed with `currencySymbol`. */
@@ -103,6 +105,7 @@ export function loadConfig(envOverrides: Record<string, string | undefined> = {}
     heartbeatMs: numberOr(read("PZ_HEARTBEAT_MS"), 10 * 60_000),
     tickMs: numberOr(read("PZ_TICK_MS"), 350),
     respawnDelayMs: numberOr(read("PZ_RESPAWN_DELAY_MS"), 30_000),
+    reflexEvolve: !/^(false|0|off|no)$/i.test(trimmed("PZ_REFLEX_EVOLVE") ?? "true"),
     price: {
       inputPerM: numberOr(read("PZ_PRICE_INPUT_PER_M"), 0),
       outputPerM: numberOr(read("PZ_PRICE_OUTPUT_PER_M"), 0),

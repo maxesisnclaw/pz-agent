@@ -15,6 +15,7 @@ import type { ChangelogView } from "./changelog";
 import type { DanmakuStatus } from "./bilibili-danmaku";
 import type { MaintainerPingStatus } from "./maintainer-ping";
 import type { GenerationStatus } from "./generations";
+import type { ReflexSurface } from "./reflex-script/surface";
 import { silentLog, type LogFn } from "./infra";
 import type { ObsController } from "./obs-controller";
 import type { LivehimeLink, LivehimeStreamStatus } from "./livehime-ipc";
@@ -51,6 +52,8 @@ export interface ControlDeps {
   danmaku?: { status: () => DanmakuStatus; reply: () => DanmakuReplyView | null };
   /** Maintainer doorbell state for `/control/status` → `maintainerPing` (no url, tag or token); absent = off. */
   maintainerPing?: () => MaintainerPingStatus;
+  /** The 4 Hz script layer: `/control/status` → `reflex`, `GET /control/reflex`, `POST /control/reflex/rollback`; absent = 501 on the two routes. */
+  reflex?: ReflexSurface;
   /** The release notes of this build (`changelog.json`, read at daemon start): the overlay's version card. */
   changelog?: ChangelogView | null;
   log?: LogFn;
@@ -191,6 +194,7 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
       policy: policy.get(),
       ...livePicture(),
       strategy: strategyView(policy.get()),
+      reflex: deps.reflex?.status() ?? null,
       feed: feed.recent(120),
       neighborhood: { summary: explored.summary(), ledger: explored.list() },
     };
@@ -268,6 +272,22 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
 
         case "GET /control/events":
           return eventStream(request);
+
+        case "GET /control/reflex": {
+          if (!deps.reflex) return json(501, { ok: false, error: "no_reflex" });
+          return json(200, { ok: true, ...deps.reflex.detail({ full: url.searchParams.get("full") === "1", gate: url.searchParams.get("gate") !== "0" }) });
+        }
+
+        case "POST /control/reflex/rollback": {
+          if (!deps.reflex) return json(501, { ok: false, error: "no_reflex" });
+          const body = await readJson(request);
+          const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 120) : "手动回滚";
+          const result = deps.reflex.rollback(reason);
+          if (!result) return json(409, { ok: false, error: "nothing_to_roll_back", message: "已经是出厂版本，没有更早的版本可退", reflex: deps.reflex.status() });
+          feed.push("assistant", `应急反应已手动退回 v${result.to}`, { tag: "system" });
+          log("control_reflex_rollback", { ...result });
+          return json(200, { ok: true, rolledBack: result, reflex: deps.reflex.status() });
+        }
 
         case "GET /control/buildings": {
           if (!bridge) return json(501, { ok: false, error: "no_bridge" });

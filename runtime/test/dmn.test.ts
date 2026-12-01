@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DagExecutor, DMN_DRIFT_LEG_MAX, DMN_DRIFT_LEG_MIN, isSurplusLoot, pickWearable, type DagExecutorDeps, type PlanWake } from "../src/dag-executor";
+import { DagExecutor, isSurplusLoot, pickWearable, type DagExecutorDeps, type PlanWake } from "../src/dag-executor";
 import { PAIR_RADIUS } from "../src/live-monitor";
 import { SUBMIT_PLAN_PARAMETERS } from "../src/l2-tools";
 import { compilePlan, DMN_ACTIONS, DMN_LABELS, resolveDmn, type DmnAction } from "../src/plan-dag";
@@ -8,6 +8,7 @@ import * as overlay from "../public/overlay.js";
 import type { SectorEntry, ZombieSighting } from "../src/bridge-types";
 import { container, door, FakeBridge, HOME, item } from "./fake-bridge";
 import { sleep, until } from "./harness";
+import { arm } from "./reflex-helpers";
 
 const plan = (raw: unknown) => {
   const result = compilePlan(raw);
@@ -36,6 +37,9 @@ function rig(extra: Partial<DagExecutorDeps> = {}) {
 }
 
 /** One quick step, so the plan ends well and the default-mode action takes over. */
+/** One outdoor drift leg is a long smooth walk of 9-12 tiles (the factory script\u0027s own rule), never past what the sector report says is clear. */
+const DMN_DRIFT_LEG_MIN = 9;
+const DMN_DRIFT_LEG_MAX = 12;
 const quick = (dmn?: string, extra: Record<string, unknown> = {}) =>
   plan({ title: "走两步", ...(dmn ? { dmn } : {}), ...extra, nodes: [{ id: "n1", label: "走两步", action: { type: "move_to", x: HOME.x, y: HOME.y + 1 } }] });
 const inDmn = (exec: DagExecutor, label?: string): boolean => !!exec.planView?.dmnLabel && (label === undefined || exec.planView.dmnLabel === label);
@@ -200,17 +204,17 @@ describe("dmn: what the body does when the plan ends well", () => {
     expect(dirs.size).toBeGreaterThan(1); // the facing changes round to round
     expect(heads.every((order) => (order.anchor as { dist: number }).dist <= 4.5)).toBe(true);
   });
-  test("the idle watch-walk is on a leash: it turns back to where the idle began instead of wandering off", async () => {
+  test("the idle watch-walk is on a leash: it turns back toward where the idle began instead of wandering off", async () => {
     const { bridge, exec } = rig();
     bridge.player.isOutside = true;
     bridge.cerebellum.sectorData = sectorsOf([1, 1, 1, 1, 1, 1, 1, 1]);
     exec.load(quick("cautious_drift"));
     await until(() => inDmn(exec, "戒备移动"), 2_000, "the drift to start");
-    await until(() => adopted(bridge, "goto").length >= 2, 15_000, "the walk back to where the idle began");
-    // the way back is a goto to the spot the idle spell began at, and the character never ends far from it
-    const back = adopted(bridge, "goto").at(-1)!.anchor as { x: number; y: number };
-    expect(Math.hypot(back.x - HOME.x, back.y - HOME.y)).toBeLessThan(2);
-    expect(Math.hypot(bridge.player.x - HOME.x, bridge.player.y - HOME.y)).toBeLessThan(9);
+    await until(() => adopted(bridge, "head").length >= 6, 15_000, "the watch-walk legs");
+    // the factory script walks short legs round the spot and, once it is four tiles out, a leg back toward it: it never ends far from where it began
+    const heads = adopted(bridge, "head");
+    expect(heads.every((order) => (order.params as { run?: boolean }).run === false && (order.anchor as { dist: number }).dist <= 4.5)).toBe(true);
+    expect(Math.hypot(bridge.player.x - HOME.x, bridge.player.y - HOME.y)).toBeLessThan(6);
   }, 30_000);
   test("tidy_home with nothing left to tidy: the character paces the room a little instead of standing", async () => {
     const { bridge, exec } = rig();
@@ -285,7 +289,9 @@ describe("dmn: a new plan takes over at once", () => {
     expect(Date.now() - at).toBeLessThan(600);
     await until(() => bridge.called("sitRest").some((call) => call.args === false), 1_000, "standing up");
     expect(exec.planView?.dmnLabel ?? null).toBeNull();
-    expect(wakes).toHaveLength(1); // only the one end-of-plan wake
+    // the swap itself woke nobody: the only wake about the first plan is its own end (the new plan's own steps may report later)
+    expect(wakes.filter((wake) => wake.nodeId === "n1")).toHaveLength(1);
+    expect(wakes.every((wake) => wake.source === "result")).toBe(true);
   });
 
   test("a plan that arrives in the middle of a drift is not waited for: the drift's order gives the hand back and the new step starts", async () => {
@@ -310,6 +316,7 @@ describe("dmn: a new plan takes over at once", () => {
 describe("dmn: the emergency floor holds while it runs", () => {
   test("a zombie on the character ends it: the plan's while-thinking action runs and the thinking layer is told again", async () => {
     const { bridge, exec, wakes } = rig();
+    arm(bridge); // the factory script fights an armed, healthy character
     exec.load(quick("sit_rest", { default_while_thinking: "shove_or_fight" }));
     await until(() => bridge.called("sitRest").length > 0, 2_000, "the sit");
     bridge.setZombies([hunter(7, 1.2)]);

@@ -1,12 +1,14 @@
 /**
  * The thin executor: it walks one compiled plan and does exactly what the steps say, no more.
  *
- * There is no reflex living here that could pre-empt the plan. While a step runs, the executor watches five live
- * conditions every `pollMs` (bleeding, one zombie on the character, two or more, a zombie that has spotted it, an
- * unaware one nearby, endurance gone). When one of them happens the step's own branch decides: a later step is jumped
- * to at once (the running action is stopped first), or the thinking layer is woken and — in the same instant — the body
- * does the while-thinking action written into the branch (`kite_away`, `shove_or_fight`, `close_nearest_door`, …). A new
- * plan aborts whatever the body is doing and takes over without a gap; a plan that has to think simply stops there.
+ * No emergency decision is hard-coded here any more: what the body does about zombies, wounds, a broken weapon and idle time is the
+ * answer of the 4 Hz script (`reflex-script/`: `reflex(snap, mem)` and `dmn(snap, mem)`, a sandboxed hot-swappable JS the model rewrites
+ * after every death). While a step runs, the executor watches five live conditions every `pollMs` (bleeding, one zombie on the character,
+ * two or more, a zombie that has spotted it, an unaware one nearby, endurance gone): the step's own branch decides — a later step is
+ * jumped to at once, or the thinking layer is woken. Beside that watch, every tick `reflex()` is asked about the picture of that moment; a
+ * non-null answer pre-empts the step the same way and wakes the thinking layer. From the wake to the next plan the body does what
+ * `reflex()` — and, when it is silent, `dmn()` — answers each tick (`ReflexPilot.gap`). A new plan aborts whatever the body is doing and
+ * takes over without a gap; a plan that has to think simply stops there.
  *
  * Walking and fighting are not done here at all (bridge 0.7.0): they are orders to the bridge's 60 Hz cerebellum, held by a
  * renewed lease (`body.ts`). The executor only picks the order, reads how it ended, and — because the cerebellum force-stops
@@ -16,7 +18,7 @@
  */
 
 import { BridgeError } from "./bridge-client";
-import type { ActionEnd, BridgeApi, CtlIntentRequest, DoorEntry, GameItem, InteractInvokeReply, InteractOption, NavVerb, PlayerState, RipClothingReply, WorldContainer, ZombieSighting } from "./bridge-types";
+import type { ActionEnd, BridgeApi, CtlIntentRequest, DoorEntry, GameItem, InteractInvokeReply, InteractOption, NavVerb, PlayerState, RipClothingReply, WorldContainer } from "./bridge-types";
 import { BodyLink, type BodyEnd, type BodyTiming, type RunOptions } from "./body";
 import { AbortedError, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import type { MapLedger } from "./map-ledger";
@@ -33,7 +35,6 @@ import {
   isBodyAction,
   planView,
   resolveDmn,
-  WHILE_THINKING_LABELS,
   type ApproachTarget,
   type CompiledPlan,
   type DagAction,
@@ -47,11 +48,15 @@ import {
 } from "./plan-dag";
 import type { Safehouse } from "./policy";
 import { bestMeleeWeapon, meleeScore, usableWeapon } from "./skills/combat";
-import { chooseFence, pickOpenDirection } from "./terrain";
+import { ReflexPilot, type BodyPrimitives, type ReflexDriver } from "./reflex-script/pilot";
+import { ReflexRuntime } from "./reflex-script/runtime";
+import type { PlanContext } from "./reflex-script/snapshot";
+import type { ReflexAction, ReflexSnapshot } from "./reflex-script/types";
+import { chooseFence } from "./terrain";
 import { shortFn } from "./interact-view";
 import { containerFreeWeight, isFluidContainer, isFloorContainer, isUsableBandage, isVehicleContainer } from "./items";
-import { LiveMonitor, PAIR_RADIUS, SIGHT_RADIUS, snapshotOf, type LiveEvent } from "./live-monitor";
-import { bleedingParts, huntersWithin, inSafehouse, isShutOut, isWalledOff, untreatedWounds, zombiesWithin } from "./world";
+import { LiveMonitor, snapshotOf, type LiveEvent } from "./live-monitor";
+import { bleedingParts, inSafehouse, isShutOut, isWalledOff, untreatedWounds, zombiesWithin } from "./world";
 
 export const DEFAULT_PLAN_POLL_MS = 250;
 
@@ -85,6 +90,11 @@ export interface DagExecutorDeps {
   ledger?: MapLedger;
   /** Lease timing of the cerebellum orders: 12 s lease renewed every 4 s, `/ctl/state` every 250 ms. Tests shorten it. */
   body?: Partial<BodyTiming>;
+  /**
+   * The 4 Hz script layer (`reflex-script/`): its `reflex()` / `dmn()` answers drive the body while the thinking layer writes the next plan and
+   * watch over the running step. Left out, an in-memory runtime on the factory script is used.
+   */
+  reflex?: ReflexRuntime;
 }
 
 export interface DagExecutorStatus {
@@ -114,29 +124,16 @@ const PAIR_HEAD_START_MS = 1_500;
 const DMN_LOOT_WEIGHT_STOP = 0.7;
 /** DMN tidy-home: loot is only put away from this load up, and only these categories of it. */
 const DMN_STORE_FROM_RATIO = 0.55;
-/** DMN: nearest zombie farther than this is not worth drifting away from. */
-const DMN_DRIFT_ZOMBIE_RANGE = 14;
 /** DMN watch walk: how far from where the idle spell began it goes before it turns back. */
 const DMN_PACE_LEASH = 4;
-/** One outdoor drift leg: a long smooth walk of 8-12 tiles (never past what the sector report says is clear), not a 2-3 s shuffle. */
-export const DMN_DRIFT_LEG_MIN = 8;
-export const DMN_DRIFT_LEG_MAX = 12;
 const DMN_DOOR_RADIUS = 6;
 const DMN_CONTAINER_RADIUS = 5;
 const DMN_SIT_CHUNK_MS = 1_000;
-/** A DMN round that found nothing to do stands still this long before looking again. */
-const DMN_IDLE_MS = 1_200;
 /** What ends the default-mode action: a zombie on the character, or a wound that was not bleeding when the model was told. */
 const DMN_EMERGENCIES: ReadonlySet<LiveEvent> = new Set<LiveEvent>(["zombie_1", "zombie_2plus", "bleeding"]);
 const APPLIANCE_TYPES = /fridge|freezer|stove|oven|microwave|washer|dryer|counter|sink/i;
 /** Looting stops at this share of the carry limit: past it the character crawls, cannot climb and stops walking straight (12/8 kg live). */
 export const LOOT_WEIGHT_STOP = 0.85;
-/** A kite round shorter than this (no path, blocked at once) waits out the rest of it, so back-to-back kites never spin the bridge. */
-const KITE_MIN_ROUND_MS = 300;
-/** What the body does when the pack shows up again during the wait for a plan: the gap's own answer where it is one (backing off, fighting, dressing), else a retreat. */
-function guardActionFor(action: WhileThinkingAction): WhileThinkingAction {
-  return action === "kite_away" || action === "kite_sprint" || action === "shove_or_fight" || action === "bandage_now" ? action : "kite_away";
-}
 /** Steps that can run for minutes and are cut at any moment: `hold_and_finish` does not apply to them once a zombie is on the character. */
 const OPEN_ENDED_STEPS: ReadonlySet<string> = new Set(["wait", "sleep"]);
 /** Equipping takes about a second: only done while the nearest zombie is farther than this. */
@@ -149,9 +146,45 @@ const NAV_DEADLINE_MS = 90_000;
 const COMBAT_DEADLINE_MS = 45_000;
 /** Home is "the spot the owner marked" when the character stands within this many tiles of it. */
 const HOME_SPOT_RADIUS = 3;
-/** How far a retreat goes in the thinking gap: a kite is a short pull back, a sprint is a real break-off. */
-const KITE_DISTANCE = 12;
 const KITE_SPRINT_DISTANCE = 25;
+/** The plan author's explicit orders for the thinking gap that are not reflexes: carried out once, ahead of the 4 Hz script's own answers. */
+const EXPLICIT_WHILE: ReadonlySet<WhileThinkingAction> = new Set<WhileThinkingAction>(["close_nearest_door", "climb_escape_window", "stand_still"]);
+
+/** The five idle-time words the model and the screen know, for what the script's `dmn()` answered. */
+export function dmnLabelOf(action: ReflexAction | null): DmnAction {
+  if (!action) return "stand_still";
+  switch (action.type) {
+    case "dmn_tidy":
+      return "tidy_home";
+    case "dmn_loot":
+      return "loot_more";
+    case "dmn_rest":
+      return "sit_rest";
+    case "navigate":
+      return "cautious_drift";
+    default:
+      return "stand_still";
+  }
+}
+
+/** What the script's answer is called in the note the thinking layer reads. */
+function reflexWords(action: ReflexAction): string {
+  switch (action.type) {
+    case "bandage":
+      return "止血";
+    case "equip_spare":
+      return "换备用武器";
+    case "navigate":
+      return "转向避开前面的怪";
+    case "idle":
+      return "原地待命";
+    case "combat":
+      return { peel_retreat: "拉开距离", clear_pocket: "清口袋", lure_to_fence: "引到护栏", hold_doorway: "守门口" }[action.stance];
+    default:
+      return action.type;
+  }
+}
+
 /** The compass in turning order: a watch walk turns 135° (three steps of it) every round. */
 const COMPASS_STEPS: readonly (typeof DIRECTIONS)[number][] = DIRECTIONS;
 
@@ -196,10 +229,6 @@ const LOST_WORDS: Record<string, string> = {
 export const BANDAGE_SAFE_RADIUS = 7;
 /** ...unless the hunters keep up through `BLEED_PEEL_ROUNDS` retreats: then nothing within bite reach is enough (a dressing at 3 tiles beats bleeding out). */
 export const BANDAGE_REACH_RADIUS = 2.5;
-const BLEED_PEEL_ROUNDS = 3;
-/** Bleeding with a dressing in the pack ahead of a fight: how many retreat / dress rounds and how long before the fight goes ahead anyway. */
-const BLEED_FIRST_ROUNDS = 8;
-const BLEED_FIRST_MS = 60_000;
 /** A dressing under way is dropped (and the body backs off) the moment a standing zombie is this close: a bite lands there, and a dressing takes seconds. */
 export const BANDAGE_ABORT_RADIUS = 2.4;
 /** How long a window a step opened stays up after the step's own work is done, so a viewer can read it. */
@@ -361,9 +390,6 @@ export class DagExecutor {
   private currentNodeId: string | null = null;
   private hitEvent: DagEvent | null = null;
   private thinking = false;
-  private bleedPeelRounds = 0;
-  /** The last dressing round found nothing to dress with: the thinking gap stops waiting for the wound to close. */
-  private dressingFailed = false;
   private whileThinking: WhileThinkingAction | null = null;
   private triggerNote: string | null = null;
   /** Bumped by every load/stop: any loop or action holding an older number is stale and must fall silent. */
@@ -385,7 +411,10 @@ export class DagExecutor {
   /** Where this idle spell began (the watch walk stays near it) and how many watch-walk rounds it has done. */
   private dmnAnchor: { x: number; y: number; z: number } | null = null;
   private dmnPaceRound = 0;
-  private dmnDriftRound = 0;
+  /** The 4 Hz script's pilot: snapshot, `reflex()` / `dmn()` and the driver that carries the answers out. */
+  private readonly pilot: ReflexPilot;
+  /** The last `/state` any look at the world read (the script's idle-time hint resolves against where the character stands). */
+  private lastState: PlayerState | null = null;
   /** Garments / bags a DMN loot-more round already put on (or tried to): never retried. */
   private readonly dmnWearTried = new Set<number>();
   /** Every window token handed out by a step that has not been closed yet (the safety net for a plan that is replaced or stopped). */
@@ -398,6 +427,12 @@ export class DagExecutor {
     this.log = deps.log ?? silentLog;
     this.pollMs = deps.pollMs ?? DEFAULT_PLAN_POLL_MS;
     this.body = new BodyLink(this.bridge, { timing: { pollMs: this.pollMs, ...deps.body }, clock: this.clock, log: this.log });
+    this.pilot = new ReflexPilot({ bridge: this.bridge, clock: this.clock, log: this.log, runtime: deps.reflex ?? new ReflexRuntime({ log: this.log }), pollMs: this.pollMs, prims: this.reflexPrimitives() });
+  }
+
+  /** The 4 Hz script engine this executor runs (the daemon shows its status and hot-loads new versions into it). */
+  get reflex(): ReflexRuntime {
+    return this.pilot.runtime;
   }
 
   get currentPlan(): CompiledPlan | null {
@@ -440,7 +475,7 @@ export class DagExecutor {
   /** Take over with a fresh plan: whatever the body was doing is stopped, and the first step starts at once. */
   load(plan: CompiledPlan): void {
     this.generation += 1;
-    this.bleedPeelRounds = 0;
+    this.pilot.rebase();
     this.nodeAbort?.abort();
     this.whileAbort?.abort();
     // The body keeps its hand across a plan swap when the new plan's first step walks or fights too (it replaces the order in
@@ -488,6 +523,8 @@ export class DagExecutor {
     this.dmnDoorsTried.clear();
     this.releasePlanWaiter();
     this.monitor.rebase();
+    this.pilot.rebase();
+    this.lastState = null;
     this.restartAfterLoop = false;
     await this.releaseBody(`plan_stopped: ${reason}`);
     if (hadWork) await this.bridge.stop().catch(() => undefined);
@@ -556,7 +593,7 @@ export class DagExecutor {
             await this.suspendDmn(node, plan);
             continue;
           }
-          await this.suspend(node, outcome.event, outcome.whileOverride ?? askTargetAction(target) ?? implicitWhileFor(outcome.event, plan.defaultWhileThinking), outcome.source, outcome.note);
+          await this.suspend(node, outcome.event, outcome.whileOverride ?? askTargetAction(target) ?? implicitWhileFor(outcome.event, plan.defaultWhileThinking), outcome.source, outcome.note, outcome.noteOverride ?? null);
           continue;
         }
         this.jumpTo(plan, target);
@@ -597,7 +634,13 @@ export class DagExecutor {
     this.currentNodeId = targetId;
   }
 
-  /** Wake the thinking layer, do the while-thinking action at once, then wait for the next plan. */
+  /**
+   * Wake the thinking layer and, in the same instant, hand the body to the 4 Hz script (`reflex-script/pilot.ts`): from here to the next
+   * plan every tick `reflex()` — and `dmn()` when it is silent — answers what to do about the picture of that moment, and the body does it
+   * through the same cerebellum orders and timed-action primitives as before (a peel, a pocket fight, a dressing, equipping the spare).
+   * The plan's own while-thinking words stay what the model and the screen are told; the three that are an explicit order of the plan's
+   * author rather than a reflex (shut the nearest door, climb out of the window, stand still) are carried out once, first.
+   */
   private async suspend(node: DagNode, event: DagEvent, whileThinking: WhileThinkingAction, source: "result" | "live", detail: string | null = null, noteOverride: string | null = null): Promise<void> {
     const plan = this.planValue!;
     const generation = this.generation;
@@ -609,8 +652,6 @@ export class DagExecutor {
     // Two zombies on the character (soak r2: both deaths): the answer is a short sprint that buys distance first, and the
     // thinking layer is told once that has had a moment to take effect (or after 1.5 s), so the picture it reads is the one
     // after the sprint, not the one with both of them in arm's reach.
-    // a step that has ended on two zombies (or finished while they closed in) has nothing left to "finish": holding for it is
-    // standing still between them
     if (event === "zombie_2plus" && whileThinking === "hold_and_finish") whileThinking = "kite_sprint";
     const pairSprint = event === "zombie_2plus" && (whileThinking === "kite_away" || whileThinking === "kite_sprint");
     if (pairSprint) whileThinking = "kite_sprint";
@@ -628,96 +669,38 @@ export class DagExecutor {
       this.deps.onAskL2(wake);
     };
     if (!pairSprint) wakeNow();
-    if (whileThinking !== "hold_and_finish") {
-      const abort = new AbortController();
-      this.whileAbort = abort;
-      try {
-        const first = this.runWhileThinking(whileThinking, abort.signal);
-        if (pairSprint) {
-          const settled = first.then(
-            () => undefined,
-            () => undefined,
-          );
-          await Promise.race([settled, this.clock.sleep(PAIR_HEAD_START_MS, abort.signal).catch(() => undefined)]);
-          wakeNow();
-        }
-        await first;
-        // A kite is one walk of 4-8 tiles, then the body used to stand until the thinking layer answered (4-9 s a round
-        // in soak-052-final) with the zombies still on its heels. Keep backing off for as long as something is still after it
-        // and the new plan has not arrived: no round limit (a 4-round cap left the character standing still, bitten, whenever
-        // the model took longer than four walks). A new plan or a stop aborts the signal; a round that returns at once (no
-        // path, nothing to flee from) waits a beat so the loop never spins on the bridge.
-        // A dressing in the gap is held to the same rule (soak-v2 gen 20: the deferred dressing sprinted for one second, the next
-        // bite ended that, and the body stood bitten for twelve seconds until the plan came); bandageNow decides each round.
-        // A bleeding character is not let go either while the wound is still open and a dressing is in the pack, hunters in sight or not: the
-        // retreat that got it clear is the first half of bandage_now, the dressing is the second (the soak-v2-final gen 32 loop ended with the
-        // pack out of sight and the wound undressed).
-        this.dressingFailed = false;
-        while ((whileThinking === "kite_away" || whileThinking === "kite_sprint" || whileThinking === "bandage_now") && !abort.signal.aborted && generation === this.generation && ((await this.stillHunted()) || (whileThinking === "bandage_now" && (await this.stillBleeding())))) {
-          const roundStart = this.clock.now();
-          await this.runWhileThinking(whileThinking, abort.signal);
-          if (this.clock.now() - roundStart < KITE_MIN_ROUND_MS) await this.clock.sleep(KITE_MIN_ROUND_MS, abort.signal).catch(() => undefined);
-        }
-      } catch {
-        // the while action failing changes nothing: the thinking layer is already on its way
-      } finally {
-        this.whileAbort = null;
-      }
-    }
-    wakeNow();
-    if (this.whileThinking === whileThinking) this.whileThinking = null;
-    await this.guardUntilPlan(generation, guardActionFor(whileThinking));
-  }
-
-  /**
-   * The wait for the new plan after the thinking gap's own action is over is not a blind one (soak-v2, both deaths at 23.5 min:
-   * the sprint ended clear of the horde, the body stood idle for the model's 10-22 s, the pack that was tracking it arrived and
-   * took five bites at once). Every poll the zombies that have the character as their target are looked at again, and the gap's
-   * action answers them the moment one is inside sight; a new plan or a stop ends the watch (they abort `whileAbort`).
-   */
-  private async guardUntilPlan(generation: number, action: WhileThinkingAction): Promise<void> {
-    if (!this.planValue || this.generation !== generation) return;
-    const arrived = this.waitForPlan(generation);
-    let over = false;
-    void arrived.then(() => {
-      over = true;
-    });
     const abort = new AbortController();
     this.whileAbort = abort;
+    const over = (): boolean => generation !== this.generation || abort.signal.aborted;
     try {
-      while (!over && !abort.signal.aborted && generation === this.generation) {
-        await this.clock.sleep(this.pollMs, abort.signal).catch(() => undefined);
-        if (over || abort.signal.aborted || generation !== this.generation) break;
-        const hunted = await this.stillHunted();
-        // A wound that opens while the body waits for the plan (a bite on the way out of a fight, glass) is not left to bleed for the
-        // model's 10-20 s either: with a dressing in the pack the wait is the bandage_now protocol (pull away, then dress).
-        const bleeding = !hunted && (await this.stillBleeding());
-        if (!hunted && !bleeding) continue;
-        const roundAction: WhileThinkingAction = hunted ? action : "bandage_now";
-        const roundStart = this.clock.now();
-        this.log("plan_guard", { action: roundAction });
-        this.whileThinking = roundAction;
-        try {
-          await this.runWhileThinking(roundAction, abort.signal);
-        } catch {
-          // the answer failing changes nothing: the next poll looks again
-        }
-        if (this.whileThinking === roundAction) this.whileThinking = null;
-        if (this.clock.now() - roundStart < KITE_MIN_ROUND_MS) await this.clock.sleep(KITE_MIN_ROUND_MS, abort.signal).catch(() => undefined);
+      if (EXPLICIT_WHILE.has(whileThinking)) await this.runWhileThinking(whileThinking, abort.signal);
+      const held: { driver: ReflexDriver | null } = { driver: null };
+      const gap = this.pilot.gap({ over, signal: abort.signal, dmnHint: () => this.dmnHintFor(plan), onDriver: (made) => (held.driver = made) });
+      if (pairSprint) {
+        await Promise.race([held.driver!.firstSettled, this.clock.sleep(PAIR_HEAD_START_MS, abort.signal).catch(() => undefined)]);
+        wakeNow();
       }
+      await gap;
+    } catch {
+      // the script's wait failing changes nothing: the thinking layer is already on its way
     } finally {
       if (this.whileAbort === abort) this.whileAbort = null;
     }
-    await arrived;
+    wakeNow();
+    if (this.whileThinking === whileThinking) this.whileThinking = null;
+    await this.waitForPlan(generation);
   }
 
-  // ---- the default-mode action (DMN) ------------------------------------------------------------------------------
+  /** What the plan wrote as its idle-time preference, resolved for where the character stands (the script's `dmnHint`). */
+  private dmnHintFor(plan: CompiledPlan): DmnAction {
+    return resolveDmn(plan.dmn ?? null, this.lastState?.isOutside ?? false);
+  }
 
   /**
    * The plan ended well: wake the thinking layer with the picture of this very moment (the wake reads the live snapshot and the
-   * game picture when it runs) and keep the body busy with the plan's default-mode action for the 6–10 s the model needs. A new
+   * game picture when it runs) and keep the body busy with what the script's `dmn()` says for the 6–10 s the model needs. A new
    * plan ends it on the spot (`load` aborts it), never after it; a zombie on the character or fresh bleeding ends it too, and the
-   * plan's while-thinking action takes over with the latest picture reported again.
+   * plan's while-thinking exit takes over with the latest picture reported again.
    */
   private async suspendDmn(node: DagNode, plan: CompiledPlan): Promise<void> {
     const generation = this.generation;
@@ -728,14 +711,21 @@ export class DagExecutor {
       if (notInGame(error)) throw new AbortedError("the game session ended");
     }
     if (generation !== this.generation || this.planValue !== plan) return;
-    const action = resolveDmn(plan.dmn ?? null, state?.isOutside ?? false);
+    if (state) this.lastState = state;
+    const hint = resolveDmn(plan.dmn ?? null, state?.isOutside ?? false);
+    // what the model and the screen are told the body does: the script's own answer for this moment (the hint when the picture is not there)
+    let action: DmnAction = hint;
+    if (state) {
+      const first = await this.pilot.capture({ kind: "waiting_plan", stance: "", target: "", dmnHint: hint }, state).catch(() => null);
+      if (generation !== this.generation || this.planValue !== plan) return;
+      if (first) action = dmnLabelOf(this.pilot.runtime.tickDmn(first.snap).action);
+    }
     const step = plan.nodes.indexOf(node) + 1;
     this.thinking = true;
     this.whileThinking = null;
     this.dmnAction = action;
     this.dmnAnchor = state ? { x: state.x, y: state.y, z: state.z } : null;
     this.dmnPaceRound = 0;
-    this.dmnDriftRound = 0;
     this.triggerNote = `「${node.label}」做完了，${DMN_LABELS[action]} · 正在规划下一步`;
     this.lastWakeAt = this.clock.now();
     // What the thinking layer is about to be told is not news for the emergency watch below — except a zombie already on the
@@ -748,7 +738,14 @@ export class DagExecutor {
     const abort = new AbortController();
     this.whileAbort = abort;
     const startedAt = this.clock.now();
-    const body = this.runDmn(action, abort.signal);
+    const gap = this.pilot.gap({
+      over: () => generation !== this.generation || abort.signal.aborted,
+      signal: abort.signal,
+      dmnHint: () => hint,
+      onDecision: (decided, from) => {
+        if (from === "dmn" && generation === this.generation) this.dmnAction = dmnLabelOf(decided);
+      },
+    });
     let emergency: LiveEvent | undefined;
     try {
       while (!abort.signal.aborted && generation === this.generation) {
@@ -760,6 +757,7 @@ export class DagExecutor {
       // a new plan (or a stop) aborted the watch: nothing left to do here. Anything else (the game ended) ends the loop.
       if (!(error instanceof AbortedError) || generation === this.generation) {
         abort.abort();
+        await gap.catch(() => undefined);
         throw error;
       }
     } finally {
@@ -768,12 +766,12 @@ export class DagExecutor {
     abort.abort();
     if (generation !== this.generation) {
       this.log("plan_dmn_handover", { action, ms: this.clock.now() - startedAt });
-      void body;
+      void gap.catch(() => undefined);
       return;
     }
-    // an emergency: the body stops what it was doing and the plan's own hand-over action runs, the model told again
+    // an emergency: the body stops what it was doing and the plan's own exit runs, the model told again
     await this.bridge.stop().catch(() => undefined);
-    await body;
+    await gap.catch(() => undefined);
     this.dmnAction = null;
     if (!emergency) return;
     this.log("plan_dmn_emergency", { action, event: emergency, ms: this.clock.now() - startedAt });
@@ -783,51 +781,164 @@ export class DagExecutor {
     await this.suspend(node, emergency, whileAction, "live", null, `${DMN_LABELS[action]}时遇到“${EVENT_LABELS[emergency]}”，${firstLabel(whileAction)}，重新规划中`);
   }
 
-  /** Rounds of the default-mode action until it is aborted. A round that found nothing to do stands still for a moment. */
-  private async runDmn(requested: DmnAction, signal: AbortSignal): Promise<void> {
-    while (!signal.aborted) {
-      let state: PlayerState;
-      try {
-        state = await this.bridge.state();
-      } catch {
-        await this.clock.sleep(DMN_IDLE_MS, signal).catch(() => undefined);
-        continue;
+  // ---- what the 4 Hz script's answers do to the body -----------------------------------------------------------------
+
+  /** The primitives the script's pilot carries its answers out with: the same cerebellum orders and timed actions the plan steps use. */
+  private reflexPrimitives(): BodyPrimitives {
+    return {
+      run: (action, source, signal) => this.runReflexAction(action, source, signal),
+      haltQueue: async () => {
+        await this.bridge.stop().catch(() => undefined);
+      },
+      standStill: async () => {
+        await this.releaseBody("reflex_idle");
+        await this.bridge.stop().catch(() => undefined);
+      },
+    };
+  }
+
+  /** One answer of the script, to its end. Resolves false when there was nothing to do (the pilot waits a beat before asking the same again). */
+  private async runReflexAction(action: ReflexAction, source: "reflex" | "dmn", signal: AbortSignal): Promise<boolean> {
+    switch (action.type) {
+      case "combat":
+        return this.reflexCombat(action, signal);
+      case "navigate":
+        return this.reflexNavigate(action, source, signal);
+      case "bandage":
+        return this.reflexBandage(signal);
+      case "equip_spare":
+        return this.equipSpare(signal);
+      case "dmn_rest":
+        await this.releaseBody("dmn_sit_rest");
+        return this.dmnSitRest(signal);
+      case "dmn_tidy": {
+        await this.releaseBody("dmn_tidy_home");
+        const state = await this.state(signal);
+        return (await this.dmnTidyHome(state, signal)) || this.dmnPace(state, signal, { steps: [2, 3], lookMs: 1_200 });
       }
-      if (signal.aborted) return;
-      const action = resolveDmn(requested, state.isOutside);
-      this.dmnAction = action;
-      let did = false;
-      try {
-        did = await this.dmnRound(action, state, signal);
-      } catch (error) {
-        if (signal.aborted) return;
-        this.log("plan_dmn_failed", { action, error: (error as Error).message });
+      case "dmn_loot": {
+        await this.releaseBody("dmn_loot_more");
+        const state = await this.state(signal);
+        return (await this.dmnLootMore(state, signal)) || this.dmnPace(state, signal, { steps: [2, 3], lookMs: 1_200 });
       }
-      if (signal.aborted) return;
-      if (!did) await this.clock.sleep(DMN_IDLE_MS, signal).catch(() => undefined);
+      case "idle":
+        await this.releaseBody("reflex_idle");
+        return true;
     }
   }
 
-  private async dmnRound(action: DmnAction, state: PlayerState, signal: AbortSignal): Promise<boolean> {
-    switch (action) {
-      case "stand_still":
-        await this.releaseBody("dmn_stand_still");
-        await this.clock.sleep(DMN_IDLE_MS, signal).catch(() => undefined);
-        return true;
-      case "sit_rest":
-        await this.releaseBody("dmn_sit_rest");
-        return this.dmnSitRest(signal);
-      case "cautious_drift":
-        return this.dmnDrift(state, signal);
-      case "tidy_home":
-        // nothing to tidy: a slow turn about the room beats standing in it
-        await this.releaseBody("dmn_tidy_home");
-        return (await this.dmnTidyHome(state, signal)) || this.dmnPace(state, signal, { steps: [2, 3], lookMs: 1_200 });
-      case "loot_more":
-        await this.releaseBody("dmn_loot_more");
-        return (await this.dmnLootMore(state, signal)) || this.dmnPace(state, signal, { steps: [2, 3], lookMs: 1_200 });
+  /** A retreat is the cerebellum's own scored arc (or the compass direction the script chose); a fight is a pocket order, with the best carried weapon in the hands first. */
+  private async reflexCombat(action: Extract<ReflexAction, { type: "combat" }>, signal: AbortSignal): Promise<boolean> {
+    const order = await this.combatOrder({ type: "combat", stance: action.stance, ...(action.dir ? { direction: action.dir } : {}), ...(action.maxZombies !== undefined ? { maxZombies: action.maxZombies } : {}), ...(action.staminaFloor !== undefined ? { staminaFloor: action.staminaFloor } : {}), ...(action.stance === "peel_retreat" ? { distance: KITE_SPRINT_DISTANCE } : {}) });
+    if ("blocked" in order) {
+      this.log("reflex_combat_blocked", { stance: action.stance, code: order.blocked.code });
+      return false;
+    }
+    if (action.stance === "peel_retreat") {
+      const end = await this.drive(order.intent, signal, { deadlineMs: COMBAT_DEADLINE_MS });
+      if (end.kind !== "fuse") await this.releaseBody("kite_done");
+      return true;
+    }
+    await this.ensureWeapon(signal);
+    const before = (await this.bridge.state().catch(() => null))?.zombieKills ?? 0;
+    let end: BodyEnd;
+    try {
+      end = await this.drive(order.intent, signal, { calmMs: this.body.timing.calmMs, emptyMs: this.body.timing.emptyMs, idleMs: this.body.timing.idleMs, deadlineMs: COMBAT_DEADLINE_MS });
+    } finally {
+      await this.tallyKills(before);
+    }
+    if (end.kind !== "fuse") await this.releaseBody("while_fight_done");
+    return end.kind !== "calm" || end.sawZombies;
+  }
+
+  private async reflexNavigate(action: Extract<ReflexAction, { type: "navigate" }>, source: "reflex" | "dmn", signal: AbortSignal): Promise<boolean> {
+    if (action.mode === "go_home") return (await this.goHome(signal)).ok;
+    if (action.mode === "go_room") return (await this.goRoom({ type: "go_room", room: action.room! }, signal)).ok;
+    const words = source === "dmn" ? { arrived: "向开阔处缓步走了一段", what: "戒备移动" } : { arrived: "避开前面的僵尸走了一段", what: "避让" };
+    this.log("plan_dmn_action", { action: source === "dmn" ? "cautious_drift" : "reflex_head", direction: action.dir, dist: action.dist ?? 8 });
+    const walked = await this.navigate("head", { dir: action.dir, dist: action.dist ?? 8 }, { run: action.run === true, timeoutMs: 20_000 }, signal, words);
+    return walked.ok;
+  }
+
+  /** Dress every bleeding wound; a standing zombie inside bite reach drops the dressing (the script then decides again). */
+  private async reflexBandage(signal: AbortSignal): Promise<boolean> {
+    const result = await this.dressWounds(signal);
+    this.pilot.invalidateBag();
+    return result === "done" || result === "bite";
+  }
+
+  /** The best carried melee weapon other than the one in the hands goes into them (the script chose the moment). */
+  private async equipSpare(signal: AbortSignal): Promise<boolean> {
+    const inventory = await this.bridge.inventory().catch(() => null);
+    const best = inventory ? bestMeleeWeapon(inventory.items.filter((item) => !item.equipped)) : null;
+    this.pilot.invalidateBag();
+    if (!best) return false;
+    try {
+      await this.releaseBody("equip_weapon");
+      await this.bridge.equipWeapon(best.item.id);
+      await this.waitIdle(signal, 15_000);
+    } catch (error) {
+      if (notInGame(error)) throw new AbortedError();
+      if (signal.aborted) throw error;
+      this.log("plan_equip_failed", { item: best.item.id, code: httpCode(error) });
+      return false;
+    }
+    this.log("plan_equip_verified", { item: best.item.id });
+    return true;
+  }
+
+  /** What the plan step is, in the words the script reads (`planKind` / `planStance` / `planTarget`). */
+  private planContextOf(action: DagAction): PlanContext {
+    switch (action.type) {
+      case "combat":
+        return { kind: "combat", stance: action.stance, target: "", dmnHint: "" };
+      case "head":
+        return { kind: "navigate", stance: "head", target: action.direction, dmnHint: "" };
+      case "go_room":
+        return { kind: "navigate", stance: "go_room", target: action.room, dmnHint: "" };
+      case "enter_building":
+        return { kind: "navigate", stance: "enter_building", target: action.buildingDefId, dmnHint: "" };
+      case "go_home":
+      case "move_to":
+      case "approach":
+        return { kind: "navigate", stance: action.type === "approach" ? "approach" : action.type === "go_home" ? "go_home" : "goto", target: "", dmnHint: "" };
+      default:
+        return { kind: "interact", stance: action.type, target: "", dmnHint: "" };
     }
   }
+
+  /** The plan step already is what the script asked for: a dressing under a dressing step, a retreat under a retreat step. */
+  private reflexAddressedBy(step: DagAction, action: ReflexAction): boolean {
+    // a fight step puts the best carried weapon in the hands itself before it starts
+    if (action.type === "equip_spare") return step.type === "combat";
+    if (action.type === "bandage") return step.type === "bandage";
+    if (action.type === "combat") return step.type === "combat" && step.stance === action.stance && (step.stance !== "peel_retreat" || action.dir === undefined);
+    return false;
+  }
+
+  /** The live event the thinking layer is told when the script pre-empts a step. */
+  private eventForReflex(snap: ReflexSnapshot): DagEvent {
+    if (snap.bleeding > 0) return "bleeding";
+    if (snap.standingReachable >= 2) return "zombie_2plus";
+    if (snap.zombiesReachable >= 1) return "zombie_1";
+    if (snap.endurance < 0.25) return "low_endurance";
+    return "blocked";
+  }
+
+  /** What the thinking layer sees on its screen for the body's immediate answer (the plan's own vocabulary). */
+  private whileLabelForReflex(action: ReflexAction): WhileThinkingAction {
+    if (action.type === "bandage") return "bandage_now";
+    if (action.type === "combat") return action.stance === "peel_retreat" ? "kite_sprint" : "shove_or_fight";
+    if (action.type === "navigate") return "kite_away";
+    return "stand_still";
+  }
+
+
+
+  // ---- the default-mode action (DMN) ------------------------------------------------------------------------------
+
+
+
 
   /** Sits down and stays down until the round is aborted; the character stands up again on the way out. */
   private async dmnSitRest(signal: AbortSignal): Promise<boolean> {
@@ -840,28 +951,6 @@ export class DagExecutor {
     }
   }
 
-  /**
-   * Outdoors: a slow smooth walk along the safest open compass heading (the bridge's 8-sector report: far clear distance, no zombies
-   * in the wedge, nothing hard right in front) — away from the nearest zombies when there are any, and a pace turning round the
-   * spot when no heading is open — instead of standing in the middle of the street.
-   */
-  private async dmnDrift(state: PlayerState, signal: AbortSignal): Promise<boolean> {
-    const zombies = state.nearestZombies.filter((zombie) => zombie.floor === state.z && zombie.distance <= DMN_DRIFT_ZOMBIE_RANGE && !isWalledOff(zombie));
-    const sectors = await this.bridge.sectors(15).catch(() => null);
-    if (signal.aborted) throw new AbortedError();
-    // a heading with room for a real leg first (8+ tiles clear), a shorter one only when nothing better is open
-    const direction = pickOpenDirection(sectors, { minClear: DMN_DRIFT_LEG_MIN }) ?? pickOpenDirection(sectors, { minClear: 4 });
-    if (!direction) return this.dmnPace(state, signal, { steps: [3, 4.5], lookMs: 900 });
-    // One long smooth leg per round (8-12 tiles, the farther end when zombies are about, never past what is clear): the bridge walks it
-    // as one order, and the next plan takes the hand over wherever the walk has got to.
-    const clear = Math.max(0, (sectors?.sectors.find((sector) => sector.dir === direction)?.clearDist ?? 6) - 1);
-    this.dmnDriftRound += 1;
-    const wanted = zombies.length > 0 ? DMN_DRIFT_LEG_MAX : DMN_DRIFT_LEG_MIN + (this.dmnDriftRound % (DMN_DRIFT_LEG_MAX - DMN_DRIFT_LEG_MIN + 1));
-    const dist = Math.max(3, Math.min(wanted, clear));
-    this.log("plan_dmn_action", { action: "cautious_drift", from: zombies.length, direction, dist });
-    const walked = await this.navigate("head", { dir: direction, dist }, { run: false, timeoutMs: 20_000 }, signal, { arrived: "向开阔处缓步走了一段", what: "戒备移动" });
-    return walked.ok;
-  }
 
   /**
    * A small, slow watch walk for the idle seconds when nothing else is to be done: a few tiles out on a compass heading that turns
@@ -994,7 +1083,28 @@ export class DagExecutor {
 
   // ---- one step ---------------------------------------------------------------------------------------------------
 
-  private async runNode(node: DagNode, generation: number): Promise<{ event: DagEvent; source: "result" | "live"; note: string; whileOverride?: WhileThinkingAction; finished?: boolean }> {
+  /**
+   * The 4 Hz script's safety watch over the running step: `reflex()` is asked about the picture of this moment, and a non-null answer
+   * pre-empts the step exactly like a live event does (the running action is stopped, the thinking layer is woken, and the script's
+   * answer is carried out at once by the waiting loop). A step that already is what the script asked for is left alone.
+   */
+  private async reflexGuard(node: DagNode, generation: number, signal: AbortSignal): Promise<{ event: DagEvent; note: string; whileLabel: WhileThinkingAction } | null> {
+    const state = this.lastState;
+    if (!state) return null;
+    let found: Awaited<ReturnType<ReflexPilot["guard"]>>;
+    try {
+      found = await this.pilot.guard(this.planContextOf(node.action), state);
+    } catch (error) {
+      if (notInGame(error)) throw new AbortedError("the game session ended");
+      return null;
+    }
+    this.assertCurrent(generation, signal);
+    if (!found || this.reflexAddressedBy(node.action, found.action)) return null;
+    const event = this.eventForReflex(found.snap);
+    return { event, whileLabel: this.whileLabelForReflex(found.action), note: `第 ${this.planValue!.nodes.indexOf(node) + 1} 步「${node.label}」遇到“${EVENT_LABELS[event]}”，反射先接管了身体（${reflexWords(found.action)}），停在原地等新安排` };
+  }
+
+  private async runNode(node: DagNode, generation: number): Promise<{ event: DagEvent; source: "result" | "live"; note: string; whileOverride?: WhileThinkingAction; finished?: boolean; noteOverride?: string }> {
     const abort = new AbortController();
     this.nodeAbort = abort;
     const signal = abort.signal;
@@ -1039,6 +1149,12 @@ export class DagExecutor {
             return { event: live, source: "live", note: `执行中遇到“${EVENT_LABELS[live]}”，停在原地等新安排`, ...(whileOverride ? { whileOverride } : {}) };
           }
         }
+        // The 4 Hz script's own watch over the step: a non-null answer pre-empts it the way a live event does.
+        const guarded = await this.reflexGuard(node, generation, signal);
+        if (guarded) {
+          await this.interrupt(abort);
+          return { event: guarded.event, source: "live", note: guarded.note, noteOverride: guarded.note, whileOverride: guarded.whileLabel };
+        }
         await Promise.race([actionPromise, this.clock.sleep(this.pollMs).catch(() => undefined)]);
         this.assertCurrent(generation, signal);
       }
@@ -1069,15 +1185,6 @@ export class DagExecutor {
     await this.bridge.stop().catch(() => undefined);
   }
 
-  /** A zombie in sight that is coming for the character (the kite in the thinking gap goes on while this holds). */
-  private async stillHunted(): Promise<boolean> {
-    try {
-      const state = await this.bridge.state();
-      return huntersWithin(state, SIGHT_RADIUS).length > 0;
-    } catch {
-      return false;
-    }
-  }
 
   /** What is new since the last look, most urgent first (empty when nothing is). Every poll moves the baseline on: what was reported is old news. */
   private async watchLive(generation: number, signal: AbortSignal): Promise<LiveEvent[]> {
@@ -1089,23 +1196,19 @@ export class DagExecutor {
       return [];
     }
     this.assertCurrent(generation, signal);
+    this.lastState = state;
     return this.monitor.step(snapshotOf(state));
   }
 
   // ---- the while-thinking actions ---------------------------------------------------------------------------------
 
+  /**
+   * The plan author's explicit orders for the thinking gap. Kiting, fighting and dressing are not in here any more: what the body
+   * does about zombies and wounds while the model thinks is the 4 Hz script's answer (see `suspend`).
+   */
   private async runWhileThinking(action: WhileThinkingAction, signal: AbortSignal): Promise<void> {
     this.log("plan_while_thinking", { action });
     switch (action) {
-      case "kite_away":
-        await this.kite(KITE_DISTANCE, signal);
-        return;
-      case "kite_sprint":
-        await this.kite(KITE_SPRINT_DISTANCE, signal);
-        return;
-      case "shove_or_fight":
-        await this.fightWhileThinking(signal);
-        return;
       case "close_nearest_door":
         await this.releaseBody("while_close_door");
         await this.closeNearestDoor(signal);
@@ -1119,42 +1222,12 @@ export class DagExecutor {
         await this.bridge.stop().catch(() => undefined);
         await this.clock.sleep(400, signal).catch(() => undefined);
         return;
-      case "hold_and_finish":
-        return;
-      case "bandage_now":
-        await this.bandageNow(signal);
+      default:
         return;
     }
   }
 
-  /**
-   * The thinking gap's retreat: the cerebellum backs the character off along the most open safe sector (its own scored arc with a
-   * look-ahead over walls, doors and fences) until it is clear, and a new plan replaces the order the moment it arrives.
-   */
-  private async kite(distance: number, signal: AbortSignal): Promise<void> {
-    const end = await this.drive({ kind: "combat", stance: "peel_retreat", params: { distance } }, signal, { deadlineMs: COMBAT_DEADLINE_MS });
-    if (end.kind !== "fuse") await this.releaseBody("kite_done");
-  }
 
-  /**
-   * The thinking gap's fight: the cerebellum clears the pocket (raised weapon, a step or a swing in every gap, the fallen pressed
-   * down) for as long as anything is on the character and no new plan has arrived — not two shoves and then standing. A fuse
-   * (stamina, a crowd, new bleeding) turns it into a retreat at once.
-   */
-  private async fightWhileThinking(signal: AbortSignal): Promise<void> {
-    const before = (await this.bridge.state().catch(() => null))?.zombieKills ?? 0;
-    let end: BodyEnd;
-    try {
-      end = await this.drive({ kind: "combat", stance: "clear_pocket" }, signal, { calmMs: this.body.timing.calmMs, emptyMs: this.body.timing.emptyMs, idleMs: this.body.timing.idleMs, deadlineMs: COMBAT_DEADLINE_MS });
-    } finally {
-      await this.tallyKills(before);
-    }
-    if (end.kind === "fuse") {
-      await this.kite(KITE_SPRINT_DISTANCE, signal);
-      return;
-    }
-    await this.releaseBody("while_fight_done");
-  }
 
   /** Kills made since `before` (`/state.zombieKills`), told to the shift's tally: three or more of them in one fight is a crowded one. */
   private async tallyKills(before: number): Promise<number> {
@@ -1165,42 +1238,6 @@ export class DagExecutor {
     return kills;
   }
 
-  /**
-   * The thinking gap of a bleeding character: dress the wound at once instead of bleeding for the ten seconds the model needs.
-   * With a standing zombie within arm's reach (a bite lands there) the dressing waits and the body sprints clear first; a wound
-   * with nothing to dress it with is not worth a minute of tearing cloth while the thinking layer is already on its way.
-   */
-  private async bandageNow(signal: AbortSignal): Promise<void> {
-    const state = await this.state(signal);
-    const bleeding = bleedingParts(state).length > 0;
-    // Stopping the blood outranks everything (soak-v2-final gen 32: bandage_now was deferred four times in a row "because a zombie stood
-    // at hand" and the character bled out at 3.2 hp/s). With a dressing in the pack the body is first pulled away from every walker to the
-    // safe dressing distance - the bridge's retreat for a bleeding character is over only at 7.5 tiles - and only then are all the wounds
-    // dressed in one go. A hunter that keeps up through BLEED_PEEL_ROUNDS retreats no longer holds it back unless it is within bite reach.
-    if (bleeding && this.standingInReach(state, BANDAGE_SAFE_RADIUS) && (await this.carriesDressing())) {
-      const close = this.standingInReach(state, BANDAGE_REACH_RADIUS);
-      if (close || this.bleedPeelRounds < BLEED_PEEL_ROUNDS) {
-        this.bleedPeelRounds += 1;
-        this.log("plan_bandage_now_deferred", { reason: "hunter within the safe dressing distance: pull away first", round: this.bleedPeelRounds, close });
-        await this.kite(KITE_SPRINT_DISTANCE, signal);
-        return;
-      }
-    } else if (bleeding && this.standingInReach(state, BANDAGE_REACH_RADIUS)) {
-      // nothing to dress with: no use in standing still next to a zombie either
-      this.log("plan_bandage_now_deferred", { reason: "zombie within reach" });
-      await this.kite(KITE_SPRINT_DISTANCE, signal);
-      return;
-    }
-    const result = await this.dressWounds(signal);
-    if (result === "bite") {
-      await this.kite(KITE_SPRINT_DISTANCE, signal);
-      return;
-    }
-    if (result === "none" || result === "clean") {
-      // nothing left to dress (or nothing to dress with): whatever is still coming for the character is what the body answers (suspend calls this again)
-      if (await this.stillHunted()) await this.kite(KITE_DISTANCE, signal);
-    }
-  }
 
   /**
    * Dresses every bleeding wound with what the character carries, one `/action/bandage` after the other until none is left bleeding
@@ -1230,7 +1267,6 @@ export class DagExecutor {
       }
       if (!dressed) {
         this.log("plan_bandage_now_none", {});
-        this.dressingFailed = true;
         return any ? "done" : "none";
       }
       const waited = await this.waitDressing(signal, 8_000).catch(() => "done" as const);
@@ -1241,57 +1277,11 @@ export class DagExecutor {
       any = true;
     }
     this.log("plan_bandage_now_done", {});
-    this.bleedPeelRounds = 0;
     return "done";
   }
 
-  /** The wound is still open and there is something to dress it with (and the last round did not find otherwise). */
-  private async stillBleeding(): Promise<boolean> {
-    if (this.dressingFailed) return false;
-    try {
-      return bleedingParts(await this.bridge.state()).length > 0 && (await this.carriesDressing());
-    } catch {
-      return false;
-    }
-  }
 
-  /** A bandage, a clean rag or a spare garment that can be torn into rags is in the pack (equipped clothing does not count). */
-  private async carriesDressing(): Promise<boolean> {
-    const inventory = await this.bridge.inventory().catch(() => null);
-    return inventory !== null && inventory.items.some((item) => isUsableBandage(item) || (!item.equipped && item.rippable !== undefined));
-  }
 
-  /**
-   * Ahead of a fight order (clear_pocket, lure_to_fence, hold_doorway): a character that bleeds and has a dressing stops the blood first -
-   * pulled away to the safe dressing distance, then every wound dressed - instead of fighting on bleeding (soak-v2-final gen 32: a new plan
-   * went straight to lure_to_fence with 3.2 hp/s going out). Returns the words to put in front of the step's own note ("" = nothing
-   * bled, or there was nothing to stop it with and the fight goes ahead as it always did).
-   */
-  private async stanchBeforeFight(stance: string, signal: AbortSignal): Promise<string> {
-    const first = await this.state(signal);
-    if (bleedingParts(first).length === 0 || !(await this.carriesDressing())) return "";
-    this.log("plan_bleed_first", { stance, bleeding: bleedingParts(first).length });
-    const startedAt = this.clock.now();
-    let peels = 0;
-    for (let round = 0; round < BLEED_FIRST_ROUNDS && this.clock.now() - startedAt < BLEED_FIRST_MS; round++) {
-      const state = await this.state(signal);
-      if (bleedingParts(state).length === 0) break;
-      if (this.standingInReach(state, BANDAGE_SAFE_RADIUS) && (peels < BLEED_PEEL_ROUNDS || this.standingInReach(state, BANDAGE_REACH_RADIUS))) {
-        peels += 1;
-        await this.kite(KITE_SPRINT_DISTANCE, signal);
-        continue;
-      }
-      const result = await this.dressWounds(signal);
-      if (result === "bite") {
-        await this.kite(KITE_SPRINT_DISTANCE, signal);
-        continue;
-      }
-      if (result === "none") break;
-    }
-    await this.releaseBody("bleed_first_done");
-    const left = bleedingParts(await this.state(signal)).length;
-    return left === 0 ? "（身上在流血，已经先拉开、把伤口包好了才动手）" : `（身上在流血，已经先拉开并尽力包扎过一轮，还有 ${left} 处没止住，才动手）`;
-  }
 
   /**
    * A standing zombie that can come at the character from within `radius`: one that hunts it (or is closer than 3.5 tiles whatever it is doing),
@@ -1871,9 +1861,7 @@ export class DagExecutor {
    * around for a moment, when a retreat is clear, or when a fuse blows — and the plan's own branch answers the fuse.
    */
   private async combat(action: Extract<DagAction, { type: "combat" }>, signal: AbortSignal): Promise<ActionOutcome> {
-    const first = action.stance === "peel_retreat" ? "" : await this.stanchBeforeFight(action.stance, signal);
-    const outcome = await this.combatRun(action, signal);
-    return first ? { ...outcome, note: `${first}${outcome.note}` } : outcome;
+    return this.combatRun(action, signal);
   }
 
   private async combatRun(action: Extract<DagAction, { type: "combat" }>, signal: AbortSignal): Promise<ActionOutcome> {

@@ -16,11 +16,12 @@ const bodyOf = (html: string) => /<body[^>]*>([\s\S]*)<\/body>/.exec(html)![1]!.
 describe("changelog.json: the release notes in the viewer's words", () => {
   const view = loadChangelog(DEFAULT_CHANGELOG_FILE, 1_000)!;
 
-  test("the newest release is v0.7.0 with two big lines, and the card recaps v0.6.2 (the live-room danmaku release)", () => {
-    expect(view.version).toBe("v0.7.0");
+  test("the newest release is v0.8.0 with two big lines, and the card recaps v0.7.0 (the melee and pathfinding release)", () => {
+    expect(view.version).toBe("v0.8.0");
     expect(view.date).toBe("12/01");
-    expect(view.items).toEqual(["近战边退边打，还会踩住倒地的僵尸，不让它再爬起来", "寻路按真实连通走：绕开锁死的门，不再翻矮护栏"]);
-    expect(view.prev).toEqual({ version: "v0.6.2", summary: "接入直播间实时弹幕回复，换代提速到 1 分钟内" });
+    expect(view.items).toEqual(["阵亡后会从教训里改进角色自己的应急反应", "新版先过模拟考才上线，接连出事就自动退回"]);
+    expect(view.items).toHaveLength(2);
+    expect(view.prev).toEqual({ version: "v0.7.0", summary: "近战更稳、进屋只走真正能进的门" });
     expect(view.startedAt).toBe(1_000);
   });
 

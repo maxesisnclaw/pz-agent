@@ -23,6 +23,16 @@ A standalone TypeScript daemon (Bun) that drives the local Project Zomboid clien
 * **L2 brain** (LLM): an `@earendil-works/pi-coding-agent` session with a byte-constant system prompt and only the
   game tools (`submit_plan` first). It is woken only by merged events and never touches the game except through L1.
 
+Since V2 stage 4 the body is run by **three layers with three clocks** (details: "V2 stage 4" below):
+
+```
+ L2 brain (text-only, llmCalls = 1)   30-60 s tactics and survival planning; after every death it rewrites the script below, asynchronously
+        │  submit_plan                                                           ▲ evolveAfterDeath (own request, never the main history)
+ 4 Hz script layer  reflex-script/   sandboxed JS the runtime hot-swaps:  reflex(snap, mem)  every ~250 ms while a plan runs / is awaited
+        │  one whitelisted action                                                  dmn(snap, mem)    every ~250 ms when idle and reflex is silent
+ 60 Hz spine (Bridge 0.7.0, Java)     physics input, kite-and-crush melee, fence kills, 3D stairs A*, bleed / collision hardware fuses
+```
+
 ## Layout
 
 ```
@@ -51,6 +61,12 @@ runtime/
     body.ts            the lease on the bridge's 60 Hz cerebellum (/ctl/intent, /ctl/state, /ctl/release)   terrain.ts   pure readers of /topology /sectors /fences
     map-ledger.ts      this life's map: entered / searched out / locked / clues / what home holds          changelog.ts  release notes of the overlay's version card
     (runtime/changelog.json is the card's text, read once when the daemon starts)
+  src/reflex-script/   the 4 Hz hot-swappable script layer (V2 stage 4)
+    types.ts           snapshot shape, the whitelisted actions, validateAction     sandbox.ts   node:vm sandbox: static scan, 5 ms timeout, frozen snap, mem bag
+    snapshot.ts        builds the snapshot from /state + /ctl/state + /sectors      default-script.ts   the factory script v0
+    gate.ts            the 4 Hz simulator + the two-layer gate (public 8 + held-out 4)   store.ts   versions, active.js, meta.json, rollback accounting
+    runtime.ts         the running engine: fault fuse, hot swap, counters           evolver.ts   the async single-flight evolution after a death
+    pilot.ts           snapshot per tick + the driver that carries answers out      surface.ts   the read model of /control/status.reflex and /control/reflex
   public/              index.html · app.js · styles.css   (the console; zero build, served by control-server.ts)
                        overlay.html/.js/.css · standby.html/.js/.css · live.js/.css   (stream pages for OBS browser sources)
   test/                bun test (fake bridge in fake-bridge.ts, DOM-driven page tests with happy-dom)
@@ -87,6 +103,7 @@ Copy `runtime/.env.example` to `runtime/.env`. Only three keys are required.
 | `PZ_HEARTBEAT_MS` | `600000` | idle heartbeat event |
 | `PZ_TICK_MS` | `350` | L0/L1 tick |
 | `PZ_RESPAWN_DELAY_MS` | `30000` | death → next generation countdown (the safe logout starts with it; the stream stays on `PZ-Standby` throughout) |
+| `PZ_REFLEX_EVOLVE` | `true` | after a death the live 4 Hz script is rewritten by the model in the background (own request, same endpoint, no effect on the respawn); `false` / `0` / `off` switches the automatic evolution off (tests, offline) |
 | `OBS_WS_URL` | – (off) | e.g. `ws://127.0.0.1:4455`; unset = scene control does nothing |
 | `OBS_WS_PASSWORD` | – | obs-websocket password (leave unset when OBS has authentication off) |
 | `OBS_SCENE_AI` / `OBS_SCENE_HUMAN` / `OBS_SCENE_STANDBY` | `PZ-AI-Live` / `PZ-Human-Live` / `PZ-Standby` | scene names to switch to |
@@ -388,9 +405,7 @@ bridge 0.7.0   Cerebellum: BridgeInputComponent each rendered frame · edge-sema
 * **When the hand goes back.** The cerebellum force-stops any timed action the game is running as soon as it holds a move input, so `/ctl/release` is sent: before every step that
   works through the game's own queue (door, loot, store, bandage, sleep, interact, craft, wait), when a plan is stopped or finishes, when a replacing plan starts with such a step,
   when a combat step ended calm or at its deadline, and at the end of a thinking-gap order that was not replaced. Two body steps in a row never release between them (the second order replaces the first in place), and an order the bridge ended itself needs no release (`BodyLink.held`).
-* **The thinking gap and the idle seconds (default-mode action) use the same body.** `shove_or_fight` is `clear_pocket` until the new plan arrives or the pocket is empty (a fuse turns it into a retreat);
-  `kite_away` / `kite_sprint` are `peel_retreat` (12 / 25 tiles), repeated while something still hunts the character; `bandage_now` with a zombie in reach is a `peel_retreat` first; DMN `cautious_drift` heads along the
-  safest open sector of `/sectors` (the most clear distance, no zombies in the wedge) in 4–6 tiles, and the watch walk is `head` on a heading that turns 135° a round with a `goto` back to where the idle began.
+* **The thinking gap and the idle seconds (default-mode action) use the same body, and the 4 Hz script decides what it does** ("V2 stage 4" below). The executor keeps the primitives (a `peel_retreat` of 25 tiles, a `clear_pocket` fight with the best carried weapon in the hands first, a dressing of every wound, equipping the spare, a box opened, a sit, a `head` leg); the choice between them, every ~250 ms, is `reflex()` / `dmn()`. The plan's own while-thinking words (`kite_away`, `shove_or_fight`, `bandage_now`, ...) are what the model and the screen are told; only the three explicit orders of the plan's author — `close_nearest_door`, `climb_escape_window`, `stand_still` — are carried out once, ahead of the script's answers.
 * **The picture (`situation.ts`, `terrain.ts`).** `/topology`, `/sectors` and `/fences` are read next to the older lists (an older bridge's 404 drops those lines and falls back to the plain building line):
   `位置拓扑` (building and room, the rooms reachable through open edges and unlocked doors with their zombies, the exits with their real state), `八方向通畅` (open directions best first, zombies, what is shut right beside the character),
   `战术地形` (fences / climbable windows with coordinates, the side the zombies are on and the side to stand on), `周边建筑` (id, bearing, how many unlocked doors can *really* be reached, windows, zombies in and around, and the ledger's mark
@@ -404,20 +419,55 @@ bridge 0.7.0   Cerebellum: BridgeInputComponent each rendered frame · edge-sema
 
 ### Bleeding outranks fighting, and a walk the body ended is an event (soak-v2-final gens 30-32)
 
-* **`bandage_now` is "pull away, then dress everything"** (`dag-executor.ts`: `bandageNow`, `dressWounds`, `stanchBeforeFight`). With a dressing in the pack (a bandage, a clean rag, or a
-  spare garment that can be torn: `carriesDressing`) and a hunter - standing, hunting the character or closer than 3.5 tiles, not shut out behind a wall - within
-  `BANDAGE_SAFE_RADIUS` (7 tiles), the round is a `peel_retreat` (the bridge ends a bleeding character's retreat only at 7.5 tiles from every reachable zombie, fallen ones
-  included), and only the next round dresses: `/action/bandage` queues a dressing for every bleeding wound it has a bandage for, rags are torn for the rest, up to three rounds
-  until nothing bleeds. A hunter that keeps up through `BLEED_PEEL_ROUNDS` (3) retreats no longer holds the dressing back unless it is within `BANDAGE_REACH_RADIUS` (2.5); a dressing
-  under way is dropped when a hunter comes within `BANDAGE_ABORT_RADIUS` (2.4). The thinking gap keeps going while the wound is open and a dressing is in the pack, hunters in sight or
-  not (`stillBleeding`), so the retreat is never the last thing a bleeding character does.
-* **A fight step is held back for it**: a `combat` step of any stance but `peel_retreat` first runs the same protocol when the character bleeds and carries a dressing, and the
-  step's note starts with what was done ("身上在流血，已经先拉开、把伤口包好了才动手"): the model that wrote `lure_to_fence` on a bleeding character hears about it in the result (event `plan_bleed_first`).
+* **"Pull away, then dress everything" is the factory script's rule 1** (`reflex-script/default-script.ts`; the primitive is `dressWounds` in `dag-executor.ts`). With a dressing in the pack (a bandage, a clean rag, or a
+  spare garment that can be torn: `snap.hasBandage`) and a hunter - hunting the character or closer than 3.5 tiles, not walled off - within 7.5 tiles, `reflex()` answers `peel_retreat` (the bridge ends a bleeding character's retreat only at 7.5 tiles from every reachable zombie, fallen ones
+  included), and only when everything is farther does it answer `bandage`: `/action/bandage` queues a dressing for every bleeding wound it has a bandage for, rags are torn for the rest, up to three rounds
+  until nothing bleeds. Hunters that keep up through three retreat rounds (the script counts them from `snap.bodyOrder`) no longer hold the dressing back unless one is within 2.5 tiles; a dressing
+  under way is dropped by the primitive when a hunter comes within `BANDAGE_ABORT_RADIUS` (2.4), and the script decides again. The waiting loop keeps asking every tick, so the retreat is never the last thing a bleeding character does.
+* **A fight step is held back for it by pre-emption**: the same rule runs as the 4 Hz watch over the running step, so a `combat` step of any stance but `peel_retreat` on a bleeding character with a dressing is pre-empted at the first tick (retreat, dressing; the model is woken with `bleeding` and the words "反射先接管了身体").
 * **`body.ts`**: a `peel_retreat` order is never reported as a fuse, except `trapped_indoors`: the bridge's `combat.fused` flag stays set until the next order is configured, so every re-posted
   retreat of a bleeding character used to "fuse" at once (four deferrals in a second) and never got anywhere. `no_progress` (the bridge's stalled-fight fuse) is the fuse kind `stalled`: the step is
   `blocked` with `fuse_no_progress`.
 * **Navigation guards reach the plan as events** (`navOutcome`): `bleed_new` (a new bleeding wound or 4 health lost during a walk) -> `bleeding` (the default answer is `bandage_now`), `blocked_by_zombies`
   (two standing zombies within 4 tiles ahead or closing, or one within 2.2) -> `zombie_2plus` / `zombie_1` by the pocket's live count - never a plain `blocked`.
+
+## V2 stage 4: the 4 Hz hot-swappable script layer (`src/reflex-script/`)
+
+The emergency decisions that used to be hard-coded in the executor (the thinking gap's `kite_away` / `shove_or_fight` / `bandage_now` / the `plan_guard` watch, the DMN's drift and tidy rules) are now **one sandboxed script the model rewrites after every death**,
+evaluated about every 250 ms. Nothing was kept beside it: there is no second set of rules to conflict with it.
+
+```
+60 Hz spine      Bridge 0.7.0 (Java, unchanged): input, kite-and-crush melee, fence kills, 3D stairs A*, bleed / collision hardware fuses
+4 Hz script      reflex(snap, mem) / dmn(snap, mem)  → null | one whitelisted action  → ReflexPilot → the same cerebellum orders and timed actions as before
+L2 brain         plain text, one call per run; after a death it asks for a better script (own request)
+```
+
+* **The contract (`types.ts`).** Pure JS, no imports, two global functions. `reflex(snap, mem)` runs every tick while a plan step runs (as the safety watch) and while the thinking layer has not delivered the next plan; `null` = hands off, an action = pre-empt
+  the step (the running action is stopped, the thinking layer is woken with the event the picture shows — `bleeding` / `zombie_2plus` / `zombie_1` / `low_endurance` / `blocked` — and the words 「反射先接管了身体（…）」). A step that already is what the script asked for
+  (a dressing under `bandage`, a retreat under `peel_retreat`, a fight step under `equip_spare`) is left alone. `dmn(snap, mem)` runs when nothing is running — the plan ended well, or the model is still thinking — and `reflex` was silent.
+  `snap` is a frozen, plain-JSON picture rebuilt every tick from `/state`, `/ctl/state`, `/sectors` and the zombies around: the character (`hp` 0-100, `bleeding` parts, `bleedingRate`, `endurance` 0-1, `panic`, `hasBandage`, `weaponBroken`, `hasSpareWeapon`, `indoors`, `room`, `x y z`, `busy`),
+  the intent (`planKind` `combat | navigate | interact | idle | waiting_plan`, `planStance`, `planTarget`, `bodyOrder` `kind/stance`, `fusedReason`, `dmnHint`, `heading`), the threats (`zombies[]` with `id dx dy dist speed down crawling walled dormant targetPlayer`,
+  `zombiesReachable`, `standingReachable`, `zombiesAhead`, `nearestAnyDist`, `nearestStandingDist`, `shoveReady`) and the ground (`sectors.N…NW` with `clearDist zombies nearestZombie`, `nearestFence`).
+  The only outputs are `combat{stance: clear_pocket|lure_to_fence|hold_doorway|peel_retreat, dir?, maxZombies?, staminaFloor?}`, `navigate{mode: head|go_home|go_room, dir?, dist?, room?, run?}`, `bandage`, `equip_spare`, `dmn_loot`, `dmn_tidy`, `dmn_rest`, `idle` and `null`;
+  `reflex` may not return the `dmn_*` ones and `dmn` may not return `combat` / `bandage` / `equip_spare`. Anything else is refused and counted as a fault. The same answer every tick is a continuation (the pilot compares the key-sorted JSON), a different one replaces the running order in place.
+* **The sandbox (`sandbox.ts`).** A `node:vm` context over a null-prototype global with code generation from strings and wasm off; nothing of the host is injected (the only extra is a frozen `Math` without `random`); the snapshot goes in as JSON and is deep-frozen inside, the answer and `mem` come out as JSON,
+  so no host object ever crosses. A static scan runs first and refuses `require import process eval Function globalThis global fetch Bun Deno Buffer Proxy Reflect constructor __proto__ prototype Date Promise async setTimeout …`, `Math.random`, `while (true)` / `for (;;)` (comments are stripped before the scan);
+  every tick runs under `vm`'s 5 ms hard timeout inside a try/catch; `mem` is limited to 4 KB of pure JSON and wiped when it is not (and at every new life and every new version). **The fuse** (`runtime.ts`): three faults in a row (exception, timeout, invalid output), or five within ten seconds, roll the live version back to the last known good one (or the factory `v0`) on the spot.
+* **`v0`, the factory script (`default-script.ts`).** What stages 3C / 3E taught on the real game: (1) bleeding with a dressing — hunters within 7.5 tiles → `peel_retreat` (outdoors toward the most open zombie-free sector, indoors leaving the exit to the bridge), farther → `bandage`, never greedy; (2) a broken weapon with a spare →
+  `equip_spare` in the gap of distance or while everything is down, `peel_retreat` to make that gap; (3) while navigating, an unwalled group (or a face-to-face zombie) in the 100° cone ahead → turn to the safest sector, or fight one healthy and armed; (4) endurance below 25 % with hunters near → disengage; (5) in the thinking gap, active reachable hunters (walled ones excluded): one or two, healthy and armed → `clear_pocket`, else `peel_retreat`;
+  idle time: outdoors one smooth 9–12 tile leg along the most open sector (keeping the heading, never a short step, a leash-walk round the spot when every heading is shut), indoors rest / loot / tidy by need and by the plan's `dmnHint`.
+* **The gate (`gate.ts`).** A deterministic 4 Hz simulator (250 ms ticks, plain geometry, walls and doors, zombies that bite after a 0.5 s windup, shoves, dressings and equipping as locks) runs the very same sandbox over two layers: the **public set** — S1 bleeding while navigating, S2 bleeding at 45 % with two zombies just shoved, S3 kiting away from a horde and not walking back into a sleeping pack,
+  S4 broken weapon + spare, R1 two walled zombies must not cause a flight, R2 a full-health 1v1 is fought, R3 a smooth outdoor patrol, R4 three zombies in a shut room: no dead loop — and the **held-out set** (the same skills in other geometry): H1 two zombies closing at an angle + light bleeding, H2 low endurance in the open against three,
+  H3 walled zombies plus one inside the room, H4 twenty seconds of patrol facing a dead wall. A script is hot-swapped only with the static scan clean, **both sets 100 %**, zero faults in any tick and every tick under 5 ms; `v0` passes 12/12. A public failure is fed back to the model as a replay (what the character did, second by second); a held-out failure is only told as
+  「留出回归集未通过：第 N 类泛化失稳（类别名）」 — never a scenario's numbers — so the model must improve the behaviour in general instead of memorising the public eight.
+* **Versions on disk (`store.ts`, `${dataDir}/reflex/`).** `active.js` (what the engine loads), `history/v0.js, v1.js, …` (never rewritten), `meta.json` (active / last known good, per-version record: summary, generation, gate result, `activatedAt`, `earlyDeaths`, `status` `active | good | reverted`, plus the last 24 evolution attempts). The first start writes `v0`; a new version
+  replaces `active.js` atomically (temp file + rename). **Rollback**: a death within ten minutes of the live version going live (or of the life starting on it) is an *early death*; two in a row, or a sandbox fuse at run time, mark the version `reverted`, put the last known good one back and reload the engine at once. A life that lasts longer clears the count; the factory version is never rolled back.
+* **Evolution after a death (`evolver.ts`, fully asynchronous).** `handleDeath` (daemon) counts the death against the live version and then fires `evolveAfterDeath` in the background — the 30-second respawn never waits: the new life starts on `active.js` at once. One evolution at a time (`evolving`; a death that comes while one runs is logged as skipped).
+  It is an independent streamed request to the production endpoint (the main brain's history is untouched) carrying the contract, the real cause of death and the last minute of telemetry and actions, and the live script, with the instruction to improve in general and not to write constants for one scenario. The candidate goes through the gate; failures are fed back (at most two retries); 12/12 →
+  `history/v{N+1}.js`, `active.js` replaced, `runtime.reload()` so the very next tick runs it, a one-sentence plain-words summary written into `generations.json` (`reflex[]`, shown as `应急反应更新（第 N 代教训）：…`) and into `broadcast.evolution.reflex`; otherwise the draft is thrown away, the live version stays, and the reason is on record.
+  `PZ_REFLEX_EVOLVE=false` switches it off. Token use goes into the 24 h ledger like every other call.
+* **Control surface.** `GET /control/status` → `reflex: { version, activeSource (builtin | evolved), summary, ticks, overrides, faults, fuses, lastFault, lastAction, evolving, evolveEnabled, revertedVersions, lastEvolution }`. `GET /control/reflex[?full=1][&gate=0]` → the live source (preview, or whole), the version history with each version's gate result,
+  the evolution log and the live script run through both gate layers right now. `POST /control/reflex/rollback {reason?}` puts the last known good version back at once (409 `nothing_to_roll_back` on the factory version).
 
 ## Control surface (`0.0.0.0:18899`, `Authorization: Bearer <PZ_CONTROL_TOKEN>`)
 
@@ -429,7 +479,9 @@ bridge 0.7.0   Cerebellum: BridgeInputComponent each rendered frame · edge-sema
 | `POST /control/stream/start` | asks Livehime for its local RTMP relay (`0x68` → `0x69`), writes it into OBS (`rtmp_custom`) and starts the stream; 200 `{ok, server, streaming}`, 409 off/not connected/already streaming, 504 no address within 5 s, 502 OBS refused. The stream key is never echoed |
 | `POST /control/stream/stop` | `StopStream` on OBS; 200 `{ok, streaming:false}` (also when nothing was running: `alreadyStopped`), 409 OBS off/not connected, 502 OBS refused |
 | `POST /control/livehime/ping` | read-only `0x66` → `0x67` round trip; 200 `{ok, latencyMs, status}`, 504 no pong, 409 link off or not connected. `{"timeoutMs": n}` optional |
-| `GET /control/status[?ack=1]` | character, L1 task/guard/ledger state, L2 context use / runs / decisions / compactions, unread alerts, policy, `view`, `radar`, `strategy`, `feed`, `neighborhood`, `broadcast`, `obs`, `livehime` |
+| `GET /control/status[?ack=1]` | character, L1 task/guard/ledger state, L2 context use / runs / decisions / compactions, unread alerts, policy, `view`, `radar`, `strategy`, `feed`, `neighborhood`, `broadcast`, `obs`, `livehime`, `reflex` |
+| `GET /control/reflex[?full=1][&gate=0]` | the 4 Hz script layer: live source (preview / full), version history with gate results, evolution log, the live script gated now (501 without a surface) |
+| `POST /control/reflex/rollback` | `{"reason"?}` puts the last known good script version back at once; 200 `{rolledBack:{from,to,reason}, reflex}`, 409 `nothing_to_roll_back` on the factory version |
 | `GET /control/events` | live event stream (`text/event-stream`), auth by header **or** `?token=` (this route only): `hello`, `status`, `policy`, `feed_snapshot`, then `status` every 2 s plus `policy` / `feed` / `alert` as they happen |
 | `POST /control/policy` | body = partial policy (or `{"replace":true,"policy":{…}}`); an owner edit: any item, locked or not; 200 `{version, changedKeys}`, 400 `{issues[]}` |
 | `POST /control/policy/lock` | `{"field":"scavengeRadius","locked":true}` or `{"locks":{…}}`; fields: `focus scavengeRadius wishlist curfew tvSchedule noSmashGlass` |

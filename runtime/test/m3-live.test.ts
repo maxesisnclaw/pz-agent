@@ -1068,7 +1068,7 @@ describe("what the stream pages are given: the v2 fields", () => {
   test("a living generation carries its question as `currentExperiment`; no ledger means every column is simply null", async () => {
     const cycle = livingCycle(2);
     expect((await awayBroadcast(cycle)).evolution).toMatchObject({ generation: 2, nextGeneration: 3, dead: false, champion: null, cause: null, adjustment: null, currentExperiment: EXPERIMENT_POOL[0]!.text, nextExperiment: null });
-    expect((await awayBroadcast(null)).evolution).toEqual({ generation: null, nextGeneration: null, dead: false, champion: null, cause: null, adjustment: null, currentExperiment: null, nextExperiment: null });
+    expect((await awayBroadcast(null)).evolution).toEqual({ generation: null, nextGeneration: null, dead: false, champion: null, cause: null, adjustment: null, currentExperiment: null, nextExperiment: null, reflex: null });
   });
 
   test("engine words never reach a viewer, in any column", () => {

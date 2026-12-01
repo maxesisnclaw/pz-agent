@@ -63,6 +63,19 @@ export interface ExperimentRecord {
   result: string | null;
 }
 
+/** One change of the live 4 Hz script: a new version the model wrote after a death went live, or a rollback to an older one. */
+export interface ReflexEventRecord {
+  at: string;
+  /** The generation whose death caused it. */
+  generation: number;
+  kind: "adopted" | "rolled_back";
+  version: number;
+  /** One plain-words sentence about what changed (or why it was rolled back). */
+  summary: string;
+}
+
+export const MAX_REFLEX_EVENTS = 8;
+
 export interface EvolutionState {
   version: 1;
   generation: number;
@@ -73,6 +86,8 @@ export interface EvolutionState {
   nextExperiment: ExperimentRecord | null;
   /** Experiment ids some generation already took on. */
   tried: string[];
+  /** The latest changes of the live reflex script (newest last). */
+  reflex?: ReflexEventRecord[];
   updatedAt: string;
 }
 
@@ -96,6 +111,8 @@ export interface EvolutionView {
   adjustment: string | null;
   currentExperiment: string | null;
   nextExperiment: string | null;
+  /** The latest change of the emergency-reaction script in the viewer's words (an upgrade after a death, or a rollback), null when it never changed. */
+  reflex: string | null;
 }
 
 /** Experiments to hand out, one per generation. Each is a question about this world, not a rule. */
@@ -322,6 +339,14 @@ export class EvolutionLedger {
     return record;
   }
 
+  /** The live reflex script changed (a version went live after a death, or it was rolled back): the sentence goes into `generations.json`. */
+  addReflexEvent(record: Omit<ReflexEventRecord, "at"> & { at?: string }): ReflexEventRecord {
+    const full: ReflexEventRecord = { ...record, at: record.at ?? nowIso(), summary: record.summary.trim().slice(0, 120) };
+    this.data.reflex = [...(this.data.reflex ?? []), full].slice(-MAX_REFLEX_EVENTS);
+    this.persist();
+    return full;
+  }
+
   /** A wall that more than one generation ran into; single sightings are not bottlenecks. */
   addBottleneck(text: string, generation: number): void {
     const wanted = text.trim();
@@ -397,6 +422,7 @@ export class EvolutionLedger {
       adjustment: withRule ? `${withRule.condition} → ${withRule.instead}` : null,
       currentExperiment: this.data.currentExperiment?.text ?? null,
       nextExperiment: this.data.nextExperiment?.text ?? null,
+      reflex: reflexLine(this.data.reflex?.at(-1)),
     };
   }
 
@@ -425,6 +451,12 @@ export class EvolutionLedger {
     writeFileSync(temp, `${JSON.stringify(this.data, null, 2)}\n`, "utf8");
     renameSync(temp, this.file);
   }
+}
+
+/** `应急反应更新（第 3 代教训）：…` / `应急反应已退回旧版：…` — the one line the stream shows for the latest script change. */
+function reflexLine(event: ReflexEventRecord | undefined): string | null {
+  if (!event) return null;
+  return event.kind === "adopted" ? `应急反应更新（第 ${event.generation} 代教训）：${event.summary}` : `应急反应已退回旧版：${event.summary}`;
 }
 
 const championOrder = (a: ChampionRecord, b: ChampionRecord): number =>
