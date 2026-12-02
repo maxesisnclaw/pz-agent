@@ -2276,7 +2276,10 @@ export class DagExecutor {
     const dress = async (): Promise<void> => {
       const since = await this.actionCursor();
       await this.bridge.bandage({ emergency: false });
-      const wait = await this.waitActionOutcome(since, signal);
+      // the full treatment is several actions per part (unbind, get the glass out, dress again): one part can take 18 s and two
+      // feet 36 s, so the base wait is 20 s and a queue that is still moving may run to 45 s (live 12/02 17:21: a shard pull was
+      // reported as 「包扎超时」 after 15 s while the game was still working through it)
+      const wait = await this.waitActionOutcome(since, signal, 20_000, 45_000);
       if (wait.status === "cancelled") {
         cancelled = true;
         notes.push("包扎被游戏取消了（被打断，或没包成）");
