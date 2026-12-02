@@ -6,6 +6,7 @@ import pzagent.http.ApiException;
 import pzagent.http.Request;
 import pzagent.json.Json;
 import se.krka.kahlua.vm.KahluaTable;
+import se.krka.kahlua.vm.KahluaTableIterator;
 import zombie.Lua.LuaManager;
 import zombie.characters.SurvivorDesc;
 import zombie.characters.SurvivorFactory;
@@ -13,13 +14,18 @@ import zombie.characters.professions.CharacterProfessionDefinition;
 import zombie.core.GameMode;
 import zombie.gameStates.LoadingQueueState;
 import zombie.gameStates.MainScreenState;
+import zombie.inventory.InventoryItem;
+import zombie.inventory.InventoryItemFactory;
 import zombie.iso.IsoWorld;
 import zombie.scripting.objects.CharacterProfession;
+import zombie.scripting.objects.ItemBodyLocation;
+import zombie.scripting.objects.ResourceLocation;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * POST /debug/new_singleplayer: builds a brand-new single-player world from the main menu, the way the menu does it.
@@ -106,7 +112,72 @@ public final class NewGameAction {
             desc.setProfessionSkills(unemployed);
             desc.setCharacterProfession(unemployed.getType());
         }
+        dressDefaultOutfit(desc);
         return desc;
+    }
+
+    /**
+     * Mirrors {@code CharacterCreationMain:randomGenericOutfit()} for the default clothing pool so new characters
+     * spawn in vanilla starter clothes and shoes rather than naked and barefoot.
+     */
+    private static void dressDefaultOutfit(SurvivorDesc desc) {
+        KahluaTable definitions;
+        try {
+            definitions = Lua.table("ClothingSelectionDefinitions");
+        } catch (Lua.LuaCallException e) {
+            return;
+        }
+        Object defaultObj = definitions.rawget("default");
+        if (!(defaultObj instanceof KahluaTable defaultTable)) {
+            return;
+        }
+        Object genderObj = defaultTable.rawget(desc.isFemale() ? "Female" : "Male");
+        if (!(genderObj instanceof KahluaTable genderTable)) {
+            return;
+        }
+        if (desc.getWornItems() != null) {
+            desc.getWornItems().clear();
+        }
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        KahluaTableIterator it = genderTable.iterator();
+        while (it.advance()) {
+            Object key = it.getKey();
+            Object val = it.getValue();
+            if (!(key instanceof String bodyLocation) || !(val instanceof KahluaTable spec)) {
+                continue;
+            }
+            Object chanceObj = spec.rawget("chance");
+            if (chanceObj instanceof Number chance) {
+                double c = chance.doubleValue();
+                if (c <= 0.0 || rng.nextInt(100) >= c) {
+                    continue;
+                }
+            }
+            Object itemsObj = spec.rawget("items");
+            if (!(itemsObj instanceof KahluaTable itemsTable)) {
+                continue;
+            }
+            List<String> candidates = new ArrayList<>();
+            int len = itemsTable.len();
+            for (int i = 1; i <= len; i++) {
+                Object entry = itemsTable.rawget(i);
+                if (entry instanceof String s && !s.isEmpty()) {
+                    candidates.add(s);
+                }
+            }
+            if (candidates.isEmpty()) {
+                continue;
+            }
+            String chosen = candidates.get(rng.nextInt(candidates.size()));
+            InventoryItem item = InventoryItemFactory.CreateItem(chosen);
+            if (item == null) {
+                continue;
+            }
+            ItemBodyLocation location = ItemBodyLocation.get(ResourceLocation.of(bodyLocation));
+            if (location != null) {
+                desc.setWornItem(location, item);
+            }
+        }
     }
 
     private static GameMode gameMode(String preset) {
