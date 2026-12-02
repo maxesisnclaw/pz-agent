@@ -10,6 +10,7 @@ import { ChatOutbox } from "./chat";
 import type { RuntimeConfig } from "./config";
 import { startControlServer } from "./control-server";
 import { EventQueue } from "./events";
+import { evaluateEvolutionHealth, evolutionMonitorStatus } from "./evolution-monitor";
 import { ExploredBuildings } from "./explored";
 import {
   EvolutionLedger,
@@ -338,10 +339,28 @@ export async function startDaemon(config: RuntimeConfig) {
     // script is rewritten in the background once a few generations share a cause — the 30-second respawn does not wait for any of it
     const counted = reflexRuntime.recordDeath({ aliveMs: death.aliveMs });
     log("reflex_death_counted", { version: counted.version, early: counted.early, earlyDeaths: counted.earlyDeaths, rolledBack: counted.rolledBack });
+    ledger.recordRun({
+      generation,
+      endedAt: new Date().toISOString(),
+      aliveMs: death.aliveMs,
+      gameDays: death.gameDays,
+      zombieKills: death.zombieKills,
+      clearedHouses: death.clearedHouses,
+      storedItems: death.storedItems,
+      reflexVersion: counted.version,
+      earlyDeath: counted.early,
+    });
     void reflexEvolver
       .evolveAfterDeath({ generation, aliveMs: death.aliveMs, cause: death.cause, deathText: deathFactsText(death), rolledBack: Boolean(counted.rolledBack) })
       .then((outcome) => log("reflex_evolve_done", { outcome: outcome.outcome, version: outcome.version, attempts: outcome.attempts, reason: outcome.reason }))
       .catch((error: Error) => log("reflex_evolve_crashed", { error: error.message }));
+    // the monitor only rings the doorbell: the 4 Hz evolution started above runs on, whatever it finds
+    const monitorAlert = evaluateEvolutionHealth({ runs: ledger.runs(), versions: reflexStore.versions(), evolutions: reflexStore.evolutions(), monitor: ledger.monitorState() });
+    if (monitorAlert) {
+      log("evolution_monitor_alert", { generation, kind: monitorAlert.kind, reasons: monitorAlert.reasons, summary: monitorAlert.summary, metrics: monitorAlert.metrics });
+      ledger.recordMonitorAlert({ generation, at: new Date().toISOString(), kind: monitorAlert.kind, summary: monitorAlert.summary });
+      maintainerPing.trigger({ senderId: "pz-monitor", senderName: "PZ 进化监控", text: monitorAlert.pingText, bypassCooldown: true });
+    }
   }
 
   const server = startControlServer({
@@ -361,6 +380,7 @@ export async function startDaemon(config: RuntimeConfig) {
     livehime,
     danmaku: { status: () => danmaku.status(), reply: () => inbox.currentReply() },
     maintainerPing: () => maintainerPing.status(),
+    evolutionMonitor: () => evolutionMonitorStatus(ledger.runs(), ledger.monitorState()),
     reflex: reflexSurface,
     changelog: loadChangelog(undefined, Date.now(), log),
     log,

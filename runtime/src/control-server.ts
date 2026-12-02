@@ -16,6 +16,7 @@ import type { DanmakuStatus } from "./bilibili-danmaku";
 import type { MaintainerPingStatus } from "./maintainer-ping";
 import type { GenerationStatus } from "./generations";
 import type { ReflexSurface } from "./reflex-script/surface";
+import type { EvolutionMonitorStatus } from "./evolution-monitor";
 import { silentLog, type LogFn } from "./infra";
 import type { ObsController } from "./obs-controller";
 import type { LivehimeLink, LivehimeStreamStatus } from "./livehime-ipc";
@@ -54,6 +55,8 @@ export interface ControlDeps {
   maintainerPing?: () => MaintainerPingStatus;
   /** The 4 Hz script layer: `/control/status` → `reflex`, `GET /control/reflex`, `POST /control/reflex/rollback`; absent = 501 on the two routes. */
   reflex?: ReflexSurface;
+  /** Cross-generation health for `/control/status` → `evolutionMonitor` (read-only); absent = null. */
+  evolutionMonitor?: () => EvolutionMonitorStatus;
   /** The release notes of this build (`changelog.json`, read at daemon start): the overlay's version card. */
   changelog?: ChangelogView | null;
   log?: LogFn;
@@ -195,6 +198,8 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
       ...livePicture(),
       strategy: strategyView(policy.get()),
       reflex: deps.reflex?.status() ?? null,
+      /** Cross-generation health: how many lives the monitor has seen and when it last rang (read-only). */
+      evolutionMonitor: deps.evolutionMonitor ? deps.evolutionMonitor() : null,
       feed: feed.recent(120),
       neighborhood: { summary: explored.summary(), ledger: explored.list() },
     };

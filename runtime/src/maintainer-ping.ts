@@ -49,6 +49,20 @@ export interface MaintainerPingStatus {
 
 export type PingOutcome = "cooldown" | "no_url" | "sent";
 
+/**
+ * Who rings and what they say. The brain's own press passes nothing (fixed `ping`), so nothing it could write ever leaves
+ * the install; only the daemon's evolution monitor fills this in, with a numeric report it generated itself.
+ */
+export interface PingOverride {
+  senderId?: string;
+  senderName?: string;
+  text?: string;
+  /** Skip the 10-minute L2 cooldown (the monitor has its own six-generation window). */
+  bypassCooldown?: boolean;
+}
+
+export const DEFAULT_SENDER = { id: "pz-l2", name: "PZ L2" } as const;
+
 export interface MaintainerPingDeps {
   config: PingConfig;
   /** Conversation target of the signal: the live room id, or `singleplayer` when there is none. */
@@ -73,10 +87,10 @@ export class MaintainerPing {
   }
 
   /** Presses the doorbell. Never throws and never waits for the network: the HTTP exchange runs in the background. */
-  trigger(): PingOutcome {
+  trigger(override?: PingOverride): PingOutcome {
     const at = this.now();
     const { config } = this.deps;
-    if (this.lastAt !== null && at - this.lastAt < config.cooldownMs) {
+    if (!override?.bypassCooldown && this.lastAt !== null && at - this.lastAt < config.cooldownMs) {
       this.log("maintainer_ping", { sent: false, outcome: "cooldown", retryInMs: config.cooldownMs - (at - this.lastAt) });
       return "cooldown";
     }
@@ -86,7 +100,7 @@ export class MaintainerPing {
       this.log("maintainer_ping", { sent: false, outcome: "no_url" });
       return "no_url";
     }
-    void this.send(config.url, at);
+    void this.send(config.url, at, override);
     return "sent";
   }
 
@@ -94,19 +108,20 @@ export class MaintainerPing {
     return { enabled: this.deps.config.url !== null, count: this.count, lastAt: this.lastAt, cooldownSec: Math.round(this.deps.config.cooldownMs / 1000) };
   }
 
-  private async send(url: string, at: number): Promise<void> {
+  private async send(url: string, at: number, override?: PingOverride): Promise<void> {
     const { config } = this.deps;
     const room = this.deps.roomId();
     this.seq += 1;
+    const text = override?.text?.trim() ? override.text.trim().slice(0, 400) : "ping";
     const body = {
       source: "pz-agent",
       tag: config.tag,
       messageId: `pz-ping-${at}-${this.seq}`,
       occurredAt: at,
       conversation: { type: "live", targetId: room === null || room === "" ? "singleplayer" : String(room), displayName: "PZ Live" },
-      sender: { id: "pz-l2", name: "PZ L2" },
+      sender: { id: override?.senderId ?? DEFAULT_SENDER.id, name: override?.senderName ?? DEFAULT_SENDER.name },
       kind: "text",
-      text: "ping",
+      text,
     };
     try {
       const response = await this.fetchImpl(url, {

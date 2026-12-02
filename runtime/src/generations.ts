@@ -76,6 +76,32 @@ export interface ReflexEventRecord {
 
 export const MAX_REFLEX_EVENTS = 8;
 
+/** How many lives the monitor keeps: six is the shortest window it compares, thirty covers a whole reset cycle. */
+export const MAX_RUN_HISTORY = 30;
+
+/** One finished life as the cross-generation monitor reads it. */
+export interface GenerationRunRecord {
+  generation: number;
+  endedAt: string;
+  aliveMs: number;
+  gameDays: number;
+  zombieKills: number;
+  clearedHouses: number;
+  storedItems: number;
+  reflexVersion: number;
+  earlyDeath: boolean;
+}
+
+/** The monitor's own memory: what it last rang about and when, so one bad stretch does not ring on every death. */
+export interface EvolutionMonitorState {
+  lastAlertGen: number | null;
+  lastAlertAt: string | null;
+  lastAlertKind: "regression" | "stagnation" | null;
+  lastAlertSummary: string | null;
+}
+
+const emptyMonitor = (): EvolutionMonitorState => ({ lastAlertGen: null, lastAlertAt: null, lastAlertKind: null, lastAlertSummary: null });
+
 export interface EvolutionState {
   version: 1;
   generation: number;
@@ -88,6 +114,10 @@ export interface EvolutionState {
   tried: string[];
   /** The latest changes of the live reflex script (newest last). */
   reflex?: ReflexEventRecord[];
+  /** The last lives, one record per generation (newest last, at most {@link MAX_RUN_HISTORY}); the monitor's input. */
+  runs?: GenerationRunRecord[];
+  /** When the evolution monitor last rang, and why. */
+  monitor?: EvolutionMonitorState;
   updatedAt: string;
 }
 
@@ -305,6 +335,8 @@ export class EvolutionLedger {
     this.data.pitfalls = trimPitfalls([...(this.data.pitfalls ?? [])]);
     this.data.bottlenecks = trimBottlenecks([...(this.data.bottlenecks ?? [])]);
     this.data.tried = [...new Set(this.data.tried ?? [])];
+    this.data.runs = [...(this.data.runs ?? [])].sort((a, b) => a.generation - b.generation).slice(-MAX_RUN_HISTORY);
+    this.data.monitor = { ...emptyMonitor(), ...(this.data.monitor ?? {}) };
   }
 
   get state(): EvolutionState {
@@ -345,6 +377,26 @@ export class EvolutionLedger {
     this.data.reflex = [...(this.data.reflex ?? []), full].slice(-MAX_REFLEX_EVENTS);
     this.persist();
     return full;
+  }
+
+  /** One life's numbers, one record per generation (a repeated death updates its row), newest last, at most thirty. */
+  recordRun(run: GenerationRunRecord): void {
+    const kept = (this.data.runs ?? []).filter((entry) => entry.generation !== run.generation);
+    this.data.runs = [...kept, { ...run }].sort((a, b) => a.generation - b.generation).slice(-MAX_RUN_HISTORY);
+    this.persist();
+  }
+
+  runs(): GenerationRunRecord[] {
+    return (this.data.runs ?? []).map((run) => ({ ...run }));
+  }
+
+  monitorState(): EvolutionMonitorState {
+    return { ...emptyMonitor(), ...(this.data.monitor ?? {}) };
+  }
+
+  recordMonitorAlert(alert: { generation: number; at: string; kind: "regression" | "stagnation"; summary: string }): void {
+    this.data.monitor = { lastAlertGen: alert.generation, lastAlertAt: alert.at, lastAlertKind: alert.kind, lastAlertSummary: alert.summary.trim().slice(0, 200) };
+    this.persist();
   }
 
   /** A wall that more than one generation ran into; single sightings are not bottlenecks. */

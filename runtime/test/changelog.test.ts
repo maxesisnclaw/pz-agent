@@ -16,12 +16,12 @@ const bodyOf = (html: string) => /<body[^>]*>([\s\S]*)<\/body>/.exec(html)![1]!.
 describe("changelog.json: the release notes in the viewer's words", () => {
   const view = loadChangelog(DEFAULT_CHANGELOG_FILE, 1_000)!;
 
-  test("the newest release is v0.8.2 with two big lines, and the card recaps v0.8.0 (the self-evolving reflex release)", () => {
-    expect(view.version).toBe("v0.8.2");
+  test("the newest release is v0.8.3 with two big lines, and the card recaps v0.8.2 (the reflex baseline release)", () => {
+    expect(view.version).toBe("v0.8.3");
     expect(view.date).toBe("12/02");
-    expect(view.items).toEqual(["修补近身僵尸漏检导致的反复包扎问题", "应急反应重置回干净基线，改为攒满多代共同死因再进化，禁止脚本自我压缩"]);
+    expect(view.items).toEqual(["新增跨代存活与发展监控：连续几代活得越来越短或发展停滞时，自动通知维护排查", "监控只在门铃上提醒，不会自动暂停应急反应的进化"]);
     expect(view.items).toHaveLength(2);
-    expect(view.prev).toEqual({ version: "v0.8.0", summary: "应急反应会跟着阵亡教训自己进化，改坏了自动退回" });
+    expect(view.prev).toEqual({ version: "v0.8.2", summary: "修好近身僵尸漏看导致的瞎包扎，应急反应回到干净基线，只在多代同因时才改" });
     expect(view.startedAt).toBe(1_000);
   });
 
