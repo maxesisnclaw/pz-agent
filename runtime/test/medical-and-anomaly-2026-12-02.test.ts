@@ -277,6 +277,11 @@ describe("runtime 0.8.4: the unattended anomaly watch", () => {
     expect(stalled).toBeNull(); // only the first stall, not eight
   });
 
+  test("an unstitched deep wound draining health is a known cause, not a mystery", () => {
+    const watch = new RuntimeAnomalyWatch();
+    expect(decline(watch, 1_000_000, { deepWounds: 2 })).toBeNull();
+  });
+
   test("status carries the numbers the control page shows", () => {
     const watch = new RuntimeAnomalyWatch();
     decline(watch, 1_000_000);

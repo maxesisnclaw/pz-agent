@@ -47,6 +47,8 @@ export interface BodySample {
   wounds: number;
   /** Parts with a shard still in them. */
   glass: number;
+  /** Unstitched deep wounds (walking on a bandaged deep wound still drains health: a known cause, not a mystery). */
+  deepWounds?: number;
   /** Standing zombies inside bite reach. */
   huntersNear: number;
   /** `inventoryWeight / maxWeight`. */
@@ -129,8 +131,15 @@ export class RuntimeAnomalyWatch {
     if (this.last && (s.wounds > this.last.wounds || s.unbandagedBleeding > this.last.unbandagedBleeding)) {
       this.decline = null;
     }
-    // anything that explains the loss is not a mystery: a bite-range zombie, load, hunger, thirst, bleeding
-    const clean = s.alive && s.unbandagedBleeding === 0 && s.huntersNear === 0 && s.weightRatio <= 1 && s.hunger < NEEDS_HIGH && s.thirst < NEEDS_HIGH;
+    // anything that explains the loss is not a mystery: a bite-range zombie, load, hunger, thirst, bleeding, unstitched deep wound
+    const clean =
+      s.alive &&
+      s.unbandagedBleeding === 0 &&
+      (s.deepWounds ?? 0) === 0 &&
+      s.huntersNear === 0 &&
+      s.weightRatio <= 1 &&
+      s.hunger < NEEDS_HIGH &&
+      s.thirst < NEEDS_HIGH;
     if (!clean) {
       this.decline = null;
     } else if (!this.decline) {

@@ -201,6 +201,7 @@ export async function startDaemon(config: RuntimeConfig) {
       unbandagedBleeding: state.injuries.filter((injury) => injury.bleeding === true && injury.bandaged !== true).length,
       wounds: work.wounds,
       glass: work.glass.length,
+      deepWounds: state.injuries.filter((injury) => (injury.deepWounded === true || (injury.deepWoundTime ?? 0) > 0) && injury.stitched !== true).length,
       huntersNear: close.length,
       weightRatio: weightRatio(state),
       hunger: state.hunger,
