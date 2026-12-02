@@ -2380,7 +2380,10 @@ export class DagExecutor {
         } else notes.push(`包扎：${httpCode(error) ? codeWord(httpCode(error)!) : (error as Error).message}`);
       }
     }
-    if (!bandage) return { ok: true, note: "身上没有要包的伤" };
+    if (!bandage) {
+      const dressedDeep = state.injuries.some((injury) => injury.bandaged === true && (injury.deepWounded === true || (injury.deepWoundTime ?? 0) > 0) && injury.stitched !== true);
+      return { ok: true, note: dressedDeep ? "伤口已包着干净绷带，无需重复包扎（未缝合深伤请少走动静养或找缝合针缝合）" : "身上没有要包的伤" };
+    }
     return { ok: done > 0, note: done > 0 ? notes.join("；") : `什么也没做成：${notes.join("；")}`, code: done > 0 ? undefined : cancelled ? "action_cancelled" : "needs_failed" };
   }
 

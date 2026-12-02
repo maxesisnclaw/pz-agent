@@ -364,7 +364,7 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     // bridge 0.7.4: the wound itself still has to close — a part whose surface scabbed over but whose deep wound has not run
     // out is not healed, and taking its bandage off opens it again
     const deep = state.injuries.filter((injury) => (injury.deepWoundTime ?? 0) > 0)
-      .map((injury) => `${injury.part}（深伤未愈）`);
+      .map((injury) => `${injury.part}（深伤未愈${injury.bandaged === true && !dirtyBandage(injury) ? "，绷带尚干净别反复包扎，少走动静养或找缝合针缝合" : ""}）`);
     const extra = [...glass, ...fractures, ...weak, ...deep];
     if (bleeding.length === 0 && wounds.length === 0 && aching.length === 0 && extra.length === 0) lines.push("伤势：没有伤口");
     else {
