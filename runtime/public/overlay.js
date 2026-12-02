@@ -271,6 +271,71 @@ export function renderChangelogCard(doc, broadcast, now = Date.now(), force = fa
   prev.hidden = card.prev === null;
 }
 
+/** The main objective, in the card's own line (approved proto-C-v2): title, then where it is from here. */
+export function renderMacro(doc, broadcast) {
+  const box = doc.getElementById("ov-macro");
+  if (!box) return;
+  const goal = broadcast?.macroGoal;
+  box.hidden = !goal || typeof goal.title !== "string" || goal.title.trim() === "";
+  if (box.hidden) return;
+  doc.getElementById("ov-macro-title").textContent = scrubKeys(goal.title);
+  doc.getElementById("ov-macro-dist").textContent = typeof goal.distanceText === "string" ? scrubKeys(goal.distanceText) : "";
+  box.classList.toggle("urgent", goal.urgent === true);
+}
+
+/** A line stays bright this long, then fades out over the next `TOAST_FADE_MS` (the page is the one removing it). */
+export const TOAST_HOLD_MS = 3500;
+export const TOAST_FADE_MS = 2000;
+/** The first five lines in reading order, the newest brightest. */
+export const TOAST_OPACITY = [1, 0.88, 0.74, 0.58, 0.42];
+export const TOAST_MAX_SHOWN = 5;
+
+/**
+ * The bottom-left lines of this instant, newest first, at most five: what is old enough to be gone is dropped, and each
+ * row's opacity is its place in the column (1.0, 0.88, 0.74, 0.58, 0.42) faded out between 3.5 s and 5.5 s. Pure.
+ */
+export function toastRows(broadcast, now = Date.now()) {
+  const list = Array.isArray(broadcast?.actionToasts) ? broadcast.actionToasts : [];
+  const rows = [];
+  for (const toast of list) {
+    if (!toast || typeof toast.text !== "string" || typeof toast.at !== "number") continue;
+    const text = scrubKeys(toast.text).trim();
+    if (text === "") continue;
+    const age = now - toast.at;
+    if (age < -1000 || age >= TOAST_HOLD_MS + TOAST_FADE_MS) continue;
+    const keep = TOAST_OPACITY[rows.length] ?? TOAST_OPACITY[TOAST_OPACITY.length - 1];
+    const fade = age <= TOAST_HOLD_MS ? 1 : Math.max(0, 1 - (age - TOAST_HOLD_MS) / TOAST_FADE_MS);
+    rows.push({ id: toast.id, text, kind: toast.kind === "gain" ? "gain" : toast.kind === "warn" ? "warn" : "act", fresh: rows.length === 0, opacity: Math.round(keep * fade * 100) / 100 });
+    if (rows.length >= TOAST_MAX_SHOWN) break;
+  }
+  return rows;
+}
+
+/**
+ * Paints the column. The DOM is rebuilt only when the set of lines changes (a new line, one removed); the per-tick work is
+ * the opacity, so a fade never restarts a line's animation or flashes the column.
+ */
+export function renderToasts(doc, broadcast, now = Date.now()) {
+  const box = doc.getElementById("ov-toasts");
+  if (!box) return;
+  if (doc.body.dataset.mode === "hidden" || broadcast?.mode === "standby") {
+    if (box.dataset.key !== "") box.textContent = "";
+    box.dataset.key = "";
+    box.hidden = true;
+    return;
+  }
+  const rows = toastRows(broadcast, now);
+  box.hidden = rows.length === 0;
+  const key = rows.map((row) => `${row.id}:${row.fresh ? "f" : "-"}:${row.text}`).join("|");
+  if (box.dataset.key !== key) {
+    box.textContent = "";
+    for (const row of rows) box.append(el(doc, "div", `toast ${row.kind}${row.fresh ? " fresh" : ""}`, row.text));
+    box.dataset.key = key;
+  }
+  const nodes = box.children;
+  for (let index = 0; index < nodes.length; index++) nodes[index].style.opacity = `${rows[index]?.opacity ?? 0}`;
+}
+
 /** Paints one broadcast picture. `root` is the document; everything is plain text, nothing from the server is parsed as HTML. */
 export function renderOverlay(doc, broadcast, now = Date.now(), options = {}) {
   const body = doc.body;
@@ -282,6 +347,8 @@ export function renderOverlay(doc, broadcast, now = Date.now(), options = {}) {
   $("ov-status").textContent = capsuleText(broadcast);
   $("ov-clock").textContent = gameClockText(broadcast.header.gameDay, broadcast.header.clock);
   $("ov-region").textContent = broadcast.header.region || "未知";
+  renderMacro(doc, broadcast);
+  renderToasts(doc, broadcast, now);
   if (hidden) {
     renderDanmakuCard(doc, { danmakuReply: null }, now);
     renderChangelogCard(doc, { changelog: null }, now);
@@ -337,6 +404,11 @@ function start() {
     renderDanmakuCard(doc, lastBroadcast);
     if (doc.body.dataset.mode === "ai") renderChangelogCard(doc, lastBroadcast, Date.now(), forceChangelog);
   }, 1000);
+  // the small action lines live on their own clock: they are bright for 3.5 s and gone by 5.5 s, whatever the picture's own rhythm is
+  setInterval(() => {
+    if (!lastBroadcast) return;
+    renderToasts(doc, lastBroadcast, Date.now());
+  }, 250);
   // the little line under the active step follows the real box: a window resize moves it
   globalThis.addEventListener?.("resize", () => alignAnchor(doc));
 }

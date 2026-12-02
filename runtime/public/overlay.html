@@ -28,6 +28,7 @@
         <span class="clock" id="ov-clock"></span>
         <span class="region" id="ov-region"></span>
       </div>
+      <div class="macro-inline" id="ov-macro" hidden><span class="macro-k">主线</span><span class="macro-v" id="ov-macro-title"></span><span class="macro-d num" id="ov-macro-dist"></span></div>
     </header>
 
     <!-- bottom right: one column, anchored in the corner; the danmaku reply card always floats 18 px above the AI card, whatever height that card has.
@@ -80,6 +81,7 @@
       <div class="vitals" id="hm-vitals"></div>
     </section>
     </div>
+    <div class="toasts" id="ov-toasts" aria-live="polite"></div>
   </main>
   <div class="note" id="ov-note" hidden></div>
   <script type="module" src="/overlay.js"></script>

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { silentLog, type LogFn } from "./infra";
+import type { MacroGoal } from "./macro-goal";
 
 /**
  * Survival across generations: what earlier lives proved works (champions), how they died and what to do instead
@@ -116,6 +117,10 @@ export interface EvolutionState {
   reflex?: ReflexEventRecord[];
   /** The last lives, one record per generation (newest last, at most {@link MAX_RUN_HISTORY}); the monitor's input. */
   runs?: GenerationRunRecord[];
+  /** The main objective of this life (`macro-goal.ts`); null or absent = none yet. Reset when a new life starts. */
+  macroGoal?: MacroGoal | null;
+  /** Ids of the main objectives this life already closed (so the same trip is not proposed twice in one life). */
+  completedGoals?: string[];
   /** When the evolution monitor last rang, and why. */
   monitor?: EvolutionMonitorState;
   updatedAt: string;
@@ -442,9 +447,37 @@ export class EvolutionLedger {
   /** A new life begins on the question proposed at the end of the last one. */
   advanceGeneration(generation: number): ExperimentRecord {
     this.data.generation = generation;
+    // a new life starts its own main objective: the dead one's trip is not carried over, nor is what it closed
+    this.data.macroGoal = null;
+    this.data.completedGoals = [];
     const experiment = this.assignExperiment(generation);
     this.persist();
     return experiment;
+  }
+
+  /** The main objective of this life (`macro-goal.ts`), or null when none was set yet (an older `generations.json`). */
+  macroGoal(): MacroGoal | null {
+    return this.data.macroGoal ?? null;
+  }
+
+  /** Writes the main objective (null clears it). */
+  setMacroGoal(goal: MacroGoal | null): void {
+    this.data.macroGoal = goal;
+    this.persist();
+  }
+
+  /** The objectives this life already closed. */
+  completedGoals(): string[] {
+    return [...(this.data.completedGoals ?? [])];
+  }
+
+  /** Closes an objective: its id is remembered for this life, and it stops being the main one. */
+  completeMacroGoal(id: string): void {
+    const completed = new Set(this.data.completedGoals ?? []);
+    completed.add(id);
+    this.data.completedGoals = [...completed];
+    if (this.data.macroGoal?.id === id) this.data.macroGoal = { ...this.data.macroGoal, status: "done", updatedAt: nowIso() };
+    this.persist();
   }
 
   /** The brief the in-game prompt and the console both read. */

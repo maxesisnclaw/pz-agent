@@ -173,7 +173,7 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
       radar: buildRadar(state, current, buildingsCache.list, explored),
       task: engineStatus.task ? { kind: engineStatus.task.kind, label: currentActionLabel(engineStatus.task), startedAt: engineStatus.task.startedAt } : null,
       alertsUnread: alerts.unread().length,
-      broadcast: buildBroadcast({ status: engineStatus, state, policy: current, feed: feed.recent(120), explored, shift: shift.summary(), cost24h, generation, danmakuReply: deps.danmaku?.reply() ?? null, changelog: deps.changelog ?? null }),
+      broadcast: buildBroadcast({ status: engineStatus, state, policy: current, feed: feed.recent(120), explored, shift: shift.summary(), cost24h, generation, danmakuReply: deps.danmaku?.reply() ?? null, changelog: deps.changelog ?? null, macroGoal: engineStatus.macroGoal, actionToasts: engineStatus.actionToasts }),
       obs: obs ? obs.status() : { enabled: false, connected: false, currentScene: null, targetScene: null },
       /** Livehime link state; the stream key itself is never part of it. */
       livehime: livehime ? livehime.status() : livehimeOff,

@@ -515,9 +515,9 @@ describe("stream page files", () => {
     expect(read("live.css")).toMatch(/html\s*{\s*font-size:\s*min\(1\.25vw,\s*2\.2222vh\)/);
     const sizes = [...css.matchAll(/font-size:\s*([\d.]+)rem/g)].map((match) => Number(match[1]));
     expect(Math.min(...sizes)).toBeGreaterThanOrEqual(0.7); // only the preview-only HUD labels are this small
-    // the biggest type on the page is the danmaku reply (25 px at 1920, 1.6667rem), then the version card's two lines (20 px, 1.3333rem); everything else stays at or under 1.25rem
+    // the biggest type on the page is the danmaku reply (25 px at 1920, 1.6667rem), then the action lines (proto-A-v2: 20 px, 1.34rem fresh 22 px 1.46rem) and the version card's two lines (20 px, 1.3333rem)
     expect(Math.max(...sizes)).toBeLessThanOrEqual(1.6667);
-    expect(sizes.filter((size) => size > 1.25).sort()).toEqual([1.3333, 1.6667]);
+    expect(sizes.filter((size) => size > 1.25).sort()).toEqual([1.3333, 1.34, 1.46, 1.6667]);
     // top right: 290 px wide at 15 px type, 40 px from the top (2.6667rem: under the game's own ~32 px top bar with the container
     // counter such as 冰箱 0/40), 200 px from the right edge (10.4167% of 1920): right of it the game's own speed strip
     // (x 1750..1910, y 6..40) keeps every pixel; never anchored on the left

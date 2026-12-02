@@ -14,6 +14,8 @@ import { EVENT_LABELS, planView, type CompiledPlan, type InteractionRef, type Pl
 import { prefetchNative, skippedPrefetch, type PrefetchedFixture, type PrefetchedItemGroup, type PrefetchOptions, type PrefetchResult, type PrefetchStats, type RefEntry } from "./prefetch";
 import { isApplianceContainer, isFloorContainer, isPrescriptionGlasses, isUsableBandage, isVehicleContainer } from "./items";
 import { clueLabel, type MapLedger } from "./map-ledger";
+import { nearbyLandmarks, type Landmark } from "./landmarks";
+import { macroBearing, type MacroGoal } from "./macro-goal";
 import { compassWordOf, fenceAnchors, fenceLine, reachableEntrances, sectorLines, topologyLines } from "./terrain";
 import type { Safehouse } from "./policy";
 import { bleedingParts, distance2d, gameDayOf, inSafehouse, isShutOut, isWalledOff, round, untreatedWounds, weightRatio } from "./world";
@@ -32,6 +34,10 @@ export interface SituationOptions {
   prefetch?: boolean | PrefetchOptions;
   /** The map ledger: read for the 已搜空 / 全锁 marks, and taught what this look sees (visits, boxes, clues, what the safehouse holds). */
   ledger?: MapLedger | null;
+  /** The town around the safehouse (`landmarks.ts`), for the 周边城镇地标 block. */
+  landmarks?: readonly Landmark[];
+  /** The main objective of this life, for the 当前主线 line (and the helicopter alarm). */
+  macroGoal?: MacroGoal | null;
 }
 
 export interface Situation {
@@ -283,6 +289,34 @@ export function sameSideOfWalls(state: PlayerState | null, topology: TopologyRep
     return inside === null ? loose : String(inside.buildingDefId) === own;
   };
 }
+/** The alarm at the very top of `[现场]` while the helicopter is over the character (bridge 0.7.5). */
+export function helicopterBanner(state: Pick<PlayerState, "helicopter">): string {
+  const dist = typeof state.helicopter?.dist === "number" ? `${Math.round(state.helicopter.dist)} 格` : "很近";
+  return `⚠ 紧急：直升机正在上空盘旋（距离 ${dist}），立刻进屋关门拉帘隐蔽，绝不在室外晃悠引尸潮！`;
+}
+
+/**
+ * `当前主线` and the town around the character: what the character is working toward, and the high-value places within
+ * walking distance with what each holds — the cure for a life that keeps circling the same three houses by the safehouse.
+ */
+export function mainGoalLines(state: PlayerState, macroGoal: MacroGoal | null, landmarks: readonly Landmark[]): string[] {
+  const out: string[] = [];
+  if (macroGoal && macroGoal.status === "active") {
+    const bearing = macroBearing(macroGoal, state.x, state.y);
+    const at = bearing && typeof macroGoal.targetX === "number" && typeof macroGoal.targetY === "number"
+      ? `（目标 ${Math.round(macroGoal.targetX)},${Math.round(macroGoal.targetY)}，${bearing.direction} ${Math.round(bearing.distance)} 格）`
+      : "";
+    out.push(`当前主线：${macroGoal.title}${at}`);
+  }
+  const near = nearbyLandmarks(landmarks, state.x, state.y, { limit: 6, maxDist: 400 });
+  if (near.length > 0) {
+    out.push("周边城镇地标（最近 6 个；补给够、状态好、白天时间充裕，就沿街向地标推进远征，别一直窝在家门口几栋民宅打转）：");
+    for (const entry of near) out.push(` - ${entry.landmark.name}｜${entry.direction} ${Math.round(entry.distance)} 格｜${entry.landmark.value}`);
+    out.push("提示：要去 100 格外的地方就分几段 head 沿街稳步推进；路过有怪绕开，体力或疲劳见黄先找临屋歇脚，实在不行先回安全屋。");
+  }
+  return out;
+}
+
 /**
  * Read the live picture (things behind a wall are left out, see `sameSideOfWalls`). Every endpoint is optional in practice (an older bridge, a momentarily busy game): a failed
  * look leaves that section out instead of failing the whole picture.
@@ -343,7 +377,9 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
   if (state) {
     const where = state.isOutside ? "室外" : state.roomName ? `室内（${state.roomName}）` : "室内";
     const home = inSafehouse(state, options.safehouse ?? null) ? "，自家安全屋" : "";
+    if (state.helicopter?.active === true) lines.push(helicopterBanner(state));
     lines.push(`现场：第 ${gameDayOf(state)} 天 ${String(Math.floor(state.timeOfDay)).padStart(2, "0")}:${String(Math.round((state.timeOfDay % 1) * 60)).padStart(2, "0")}，${where}${home}，坐标 ${round(state.x)},${round(state.y)}，楼层 ${state.z}`);
+    lines.push(...mainGoalLines(state, options.macroGoal ?? null, options.landmarks ?? []));
     const heavy = weightRatio(state) >= 0.85 ? (weightRatio(state) > 1 ? "，已超载：走得极慢还容易卡住，先放下东西" : "，接近上限：别再往身上拿，先放进箱子") : "";
     const weight = `${round(state.inventoryWeight, 1)}/${round(state.maxWeight, 1)} 公斤（${percent(weightRatio(state))}${heavy}）`;
     const flags = [state.running ? "在跑" : null, state.sneaking ? "蹲着" : null, state.sitting ? "坐着" : null, state.isAsleep ? "睡着" : null].filter(Boolean);

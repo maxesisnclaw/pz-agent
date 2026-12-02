@@ -1,3 +1,4 @@
+import { ActionToastLog, HELICOPTER_TOAST, killToast, type ActionToast } from "./action-toasts";
 import { BridgeError } from "./bridge-client";
 import type { BridgeApi, BridgeHealth, ChatMessage, PlayerState } from "./bridge-types";
 import { briefTaskEnd, briefTaskStart } from "./briefs";
@@ -9,9 +10,11 @@ import type { TelemetrySample } from "./generations";
 import { evaluateIntent, type GuardVerdict, type Intent, type RejectReason } from "./guard";
 import { DagExecutor, type PlanWake } from "./dag-executor";
 import type { MapLedger } from "./map-ledger";
+import type { Landmark } from "./landmarks";
+import { macroArrived, macroGoalView, recommendMacroGoal, type MacroGoal, type MacroGoalPort, type MacroGoalView } from "./macro-goal";
 import { AbortedError, CooldownLedger, silentLog, systemClock, type Clock, type LogFn } from "./infra";
 import { describeOpportunity, describeSpot, OpportunisticScanner } from "./opportunistic";
-import { compilePlan, DMN_LABELS, EVENT_LABELS, type CompiledPlan, type InteractionRef, type PlanView, type WhileThinkingAction } from "./plan-dag";
+import { compilePlan, DMN_LABELS, EVENT_LABELS, type CompiledPlan, type InteractionRef, type MacroGoalDraft, type PlanView, type WhileThinkingAction } from "./plan-dag";
 import { plainWords } from "./plain";
 import { activeCurfew, type CurfewWindow, type Policy, type PolicyStore } from "./policy";
 import { safehouseFromState, scanStorage } from "./safehouse";
@@ -74,6 +77,10 @@ export interface EngineDeps {
   onPlanNode?: (end: import("./dag-executor").PlanNodeEnd) => void;
   /** The 4 Hz script engine the plan executor runs (reflex / dmn); an in-memory one on the factory script when none is given. */
   reflex?: import("./reflex-script/runtime").ReflexRuntime;
+  /** The main objective of this life (`macro-goal.ts`): read, written and closed through this port (the daemon backs it with `generations.json`). */
+  macro?: MacroGoalPort;
+  /** The town around the safehouse (`landmarks.ts`), read once by the daemon; empty = the main objective never leaves the house. */
+  landmarks?: readonly Landmark[];
 }
 
 /** Everything the death report (and the L2 autopsy on top of it) is written from. */
@@ -142,6 +149,10 @@ export interface EngineStatus {
   lastReflex: string | null;
   /** The plan being walked, as the screen shows it (single player: the only thing that moves the character). */
   plan: PlanView | null;
+  /** The main objective of this life, as the right-top card shows it (null when there is none). */
+  macroGoal: MacroGoalView | null;
+  /** The small actions of the last seconds (`+1 断线钳`, `关上大门`), newest first — the bottom-left of the stream. */
+  actionToasts: ActionToast[];
 }
 
 const NOT_AN_ESCAPE = (kind: TaskKind) => kind !== "shelter_and_lock" && kind !== "fight";
@@ -154,6 +165,16 @@ export class L1Engine {
   readonly shift: ShiftTracker;
   /** Single player: the whole of "what the character does". Nothing else may move it there. */
   readonly dag: DagExecutor;
+  /** The small actions of the last seconds (`+1 断线钳`, `关上大门`): the plan executor writes it, the stream reads it. */
+  readonly toasts: ActionToastLog;
+  /** The town around the safehouse, read once when the daemon starts (`landmarks.ts`); empty is a life with no map. */
+  readonly landmarks: readonly Landmark[];
+  private readonly macroPort: MacroGoalPort | null;
+  /** The objective a helicopter interrupted, put back when it leaves. */
+  private macroPrior: MacroGoal | null = null;
+  /** Kills as of the last tick (null until the first look): the edge is the `击杀僵尸` line. */
+  private lastKills: number | null = null;
+  private lastHelicopter = false;
   private readonly tvDone = new Set<string>();
   private readonly changeListeners = new Set<() => void>();
   private lastChangeKey = "";
@@ -202,6 +223,9 @@ export class L1Engine {
     this.clock = deps.clock ?? systemClock;
     this.log = deps.log ?? silentLog;
     this.options = { ...DEFAULT_ENGINE_OPTIONS, ...deps.options };
+    this.toasts = new ActionToastLog(() => this.clock.now());
+    this.landmarks = deps.landmarks ?? [];
+    this.macroPort = deps.macro ?? null;
     this.ledger = new CooldownLedger(() => this.clock.now(), 20_000, 10 * 60_000);
     this.scanner = new OpportunisticScanner(() => this.policyStore.get());
     this.feed = deps.feed ?? new FeedLog();
@@ -221,6 +245,7 @@ export class L1Engine {
       ...(deps.reflex ? { reflex: deps.reflex } : {}),
       onNote: (text) => this.feed.push("assistant", text, { tag: "task" }),
       onPlanNode: (end) => this.deps.onPlanNode?.(end),
+      onToast: (text, kind) => this.toasts.push(text, kind),
     });
   }
 
@@ -318,6 +343,8 @@ export class L1Engine {
       character: state ? compactState(state, policy) : null,
       lastReflex: this.lastReflex,
       plan: this.dag.planView,
+      macroGoal: macroGoalView(this.macroPort?.get() ?? null, state),
+      actionToasts: this.toasts.view(this.clock.now()),
     };
   }
 
@@ -338,6 +365,8 @@ export class L1Engine {
       progress: this.dag.progress(),
       prefetch: options.prefetch,
       ledger: this.deps.ledger ?? null,
+      landmarks: this.landmarks,
+      macroGoal: this.macroPort?.get() ?? null,
     });
   }
 
@@ -398,6 +427,7 @@ export class L1Engine {
     }
     // A plan takes over at once, whatever the body was doing (a step, or the default-mode action while this plan was written).
     this.dag.load(compiled.plan);
+    this.applyMacroGoalDraft(compiled.plan.macroGoal ?? null);
     // The plan that was just handed in answers every plan wake-up still waiting in the queue (a step that came back "blocked"
     // while the model was thinking): left there they start a fresh run on a plan that is already gone, and that run's answer
     // cuts the new plan after a few milliseconds. Chat, directives and the L0 reports stay.
@@ -741,6 +771,9 @@ export class L1Engine {
       }
       this.setOnline(true);
       this.setSnapshot(state, health);
+      this.trackHelicopter(state);
+      this.trackKills(state);
+      this.refreshMacroGoal(state);
       this.recordTelemetry(state);
       await this.adoptStartingBuilding(state);
       await this.dismissSurvivalGuideOnce();
@@ -818,6 +851,104 @@ export class L1Engine {
     this.shift.observeState(state);
     const policy = this.policyStore.get();
     if (!inSafehouse(state, policy.safehouse)) this.lockedInSafehouse = false;
+  }
+
+  /**
+   * The helicopter arriving is news, not a plan condition (bridge 0.7.5): the moment it shows up it is a warning line at
+   * the bottom-left and a high-priority wake-up for the thinking layer — being outdoors under it is what draws the horde.
+   */
+  private trackHelicopter(state: PlayerState): void {
+    const active = state.helicopter?.active === true;
+    const before = this.lastHelicopter;
+    this.lastHelicopter = active;
+    if (!active || before) return;
+    this.toasts.push(HELICOPTER_TOAST, "warn");
+    const dist = typeof state.helicopter?.dist === "number" ? `（距离 ${Math.round(state.helicopter.dist)} 格）` : "";
+    const text = state.isOutside
+      ? `⚠ 紧急：直升机正在上空盘旋${dist}，立刻进屋关门拉帘隐蔽，绝不在室外晃悠引尸潮！`
+      : `直升机在上空盘旋${dist}：待在屋里，关好门窗拉上窗帘，别出门。`;
+    this.log("helicopter_sighted", { outside: state.isOutside, dist: state.helicopter?.dist ?? null, targetsPlayer: state.helicopter?.targetPlayer === true });
+    this.pushEvent("HELICOPTER", text, "helicopter");
+  }
+
+  /** Kills counted by the game (`/state.zombieKills`): one line per rise, `击杀僵尸 +N`. */
+  private trackKills(state: PlayerState): void {
+    const kills = typeof state.zombieKills === "number" ? state.zombieKills : null;
+    if (kills === null) return;
+    const before = this.lastKills;
+    this.lastKills = kills;
+    if (before === null || kills <= before) return;
+    const line = killToast(kills - before);
+    if (line) this.toasts.push(line, "warn");
+  }
+
+  /**
+   * The main objective: closed when the character reaches its place, put back after a helicopter, and otherwise proposed
+   * by the ladder in `macro-goal.ts` — unless the thinking layer or the owner set one themselves (only a helicopter
+   * overrides those).
+   */
+  private refreshMacroGoal(state: PlayerState): void {
+    const port = this.macroPort;
+    if (!port) return;
+    const current = port.get();
+    if (current && current.status === "active" && current.id !== "helicopter" && macroArrived(current, state, this.landmarks)) {
+      port.complete(current.id);
+      this.toasts.push(`到达${current.landmark ?? "目标"}`, "act");
+      this.log("macro_goal_done", { id: current.id, landmark: current.landmark ?? null });
+    }
+    const active = port.get();
+    const heli = state.helicopter?.active === true;
+    if (heli) {
+      if (active && active.status === "active" && active.id === "helicopter") return;
+      if (active && active.status === "active") this.macroPrior = active;
+      const goal = this.recommendGoal(state, port);
+      if (goal) port.set(goal);
+      return;
+    }
+    if (active && active.status === "active" && active.id === "helicopter") {
+      const prior = this.macroPrior;
+      this.macroPrior = null;
+      port.set(prior && prior.status === "active" ? prior : null);
+      return;
+    }
+    if (active && active.status === "active" && active.setBy !== "auto") return;
+    const goal = this.recommendGoal(state, port);
+    if (!goal) {
+      if (active && active.status === "active") port.set(null);
+      return;
+    }
+    if (!active || active.status !== "active" || active.id !== goal.id || active.title !== goal.title || active.targetX !== goal.targetX || active.targetY !== goal.targetY || active.setBy !== goal.setBy) {
+      port.set(goal);
+      this.log("macro_goal_set", { id: goal.id, title: goal.title, targetX: goal.targetX ?? null, targetY: goal.targetY ?? null });
+    }
+  }
+
+  private recommendGoal(state: PlayerState, port: MacroGoalPort): MacroGoal | null {
+    return recommendMacroGoal({ state, landmarks: this.landmarks, completed: port.completed() });
+  }
+
+  /** `submit_plan.macro_goal`: the thinking layer changes the main objective itself (only a helicopter outranks it). */
+  private applyMacroGoalDraft(draft: MacroGoalDraft | null): void {
+    const port = this.macroPort;
+    if (!port || !draft) return;
+    if (draft.done) {
+      const current = port.get();
+      if (current && current.status === "active") port.complete(current.id);
+      return;
+    }
+    const goal: MacroGoal = {
+      id: `l2:${draft.landmark ?? draft.title}`,
+      title: draft.title,
+      landmark: draft.landmark ?? null,
+      targetX: draft.targetX ?? null,
+      targetY: draft.targetY ?? null,
+      reason: "thinking layer",
+      status: "active",
+      setBy: "l2",
+      updatedAt: new Date().toISOString(),
+    };
+    port.set(goal);
+    this.log("macro_goal_set", { id: goal.id, title: goal.title, setBy: "l2" });
   }
 
   /** One tick's worth of what the death report needs: where, how hurt, how many zombies, what was running. */

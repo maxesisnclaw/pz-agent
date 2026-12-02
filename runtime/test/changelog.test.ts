@@ -16,16 +16,16 @@ const bodyOf = (html: string) => /<body[^>]*>([\s\S]*)<\/body>/.exec(html)![1]!.
 describe("changelog.json: the release notes in the viewer's words", () => {
   const view = loadChangelog(DEFAULT_CHANGELOG_FILE, 1_000)!;
 
-  test("the newest release is v0.8.5 (the five no-bleed instincts), and the card recaps v0.8.4", () => {
-    expect(view.version).toBe("v0.8.5");
+  test("the newest release is v0.8.6 (the little actions, the main objective and the helicopter), and the card recaps v0.8.5", () => {
+    expect(view.version).toBe("v0.8.6");
     expect(view.date).toBe("12/02");
     expect(view.items).toEqual([
-      "砸碎没清玻璃的窗户不翻，地上碎玻璃不光脚踩；灌木和树林里只走不跑",
-      "推开门先看一眼门后，门后有僵尸就不进；几只僵尸靠近时提前拉开，不等贴脸",
-      "屋里有僵尸就不站着翻柜子；困了、喘不上气或背太重先脱身；鞋磨穿、深伤没好都会提示",
+      "画面左下新增实时小操作淡出提示，拿了什么、做了什么一眼看清",
+      "右上角角色卡多一行当前主线，还会标出周边城镇地标和值得跑一趟的物资",
+      "直升机盘旋时会报警提醒进屋关门拉帘避险，不再在室外乱走",
     ]);
     expect(view.items).toHaveLength(3);
-    expect(view.prev).toEqual({ version: "v0.8.4", summary: "包扎更完整：拔玻璃、换脏绷带、拆旧绷带；掉血原因分得清；出异常会自己叫人" });
+    expect(view.prev).toEqual({ version: "v0.8.5", summary: "加了五条不受伤的本能，鞋和伤口的真实状态也看得见了" });
     expect(view.startedAt).toBe(1_000);
   });
 

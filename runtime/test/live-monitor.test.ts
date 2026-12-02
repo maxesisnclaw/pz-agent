@@ -4,13 +4,14 @@ import { edges, emptySnapshot, LiveMonitor, LOW_ENDURANCE, PAIR_RADIUS, SIGHT_RA
 import { FakeBridge } from "./fake-bridge";
 
 /** A snapshot with only the given parts filled in. */
-const snap = (parts: { pair?: number[]; touch?: number[]; chasing?: number[]; seen?: number[]; bleeding?: string[]; low?: boolean } = {}): LiveSnapshot => ({
+const snap = (parts: { pair?: number[]; touch?: number[]; chasing?: number[]; seen?: number[]; bleeding?: string[]; low?: boolean; heli?: boolean } = {}): LiveSnapshot => ({
   pairIds: new Set(parts.pair ?? []),
   touchIds: new Set(parts.touch ?? []),
   chasingIds: new Set(parts.chasing ?? []),
   seenIds: new Set(parts.seen ?? []),
   bleedingParts: new Set(parts.bleeding ?? []),
   lowEndurance: parts.low ?? false,
+  helicopterActive: parts.heli ?? false,
 });
 
 describe("edges: only what is new since the baseline", () => {

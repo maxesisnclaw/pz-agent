@@ -230,6 +230,8 @@ export interface PlanSubmission {
   danmaku_reply?: { user: string; question: string; reply: string };
   /** `true` presses the content-free "come and take a look" doorbell for the maintainer; the plan itself ignores it (the tool hands it on). */
   ping_maintainer?: boolean;
+  /** Sets (or closes, with `done: true`) the main objective of this life as the plan changes stage (`macro_goal`). */
+  macro_goal?: { title?: unknown; landmark?: unknown; target_x?: unknown; target_y?: unknown; done?: unknown } | unknown;
   nodes: unknown[];
 }
 
@@ -242,6 +244,35 @@ export interface CompiledPlan {
   nodes: DagNode[];
   /** Human-readable notes about what normalisation changed (empty when the model wrote it exactly). */
   notes: string[];
+  /** The main objective this plan wants set (or closed) as it changes stage; applied by the engine after the plan loads. */
+  macroGoal?: MacroGoalDraft | null;
+}
+
+/** What `submit_plan.macro_goal` may carry: a new main objective, or `done: true` to close the current one. */
+export interface MacroGoalDraft {
+  title: string;
+  landmark?: string | null;
+  targetX?: number | null;
+  targetY?: number | null;
+  done?: boolean;
+}
+
+/** `macro_goal` is optional; a title that is missing, too long or reads like engine talk is dropped with a note. */
+export function parseMacroGoalSubmission(raw: unknown): { draft?: MacroGoalDraft; note?: string } {
+  if (raw === undefined || raw === null) return {};
+  if (!isObject(raw)) return { note: "macro_goal 不是对象，已忽略（要写 {title, landmark?, target_x?, target_y?, done?}）" };
+  if (raw.done === true) return { draft: { title: "", done: true } };
+  const titleRaw = typeof raw.title === "string" ? raw.title.trim() : "";
+  if (!titleRaw) return { note: "macro_goal 没有 title，已忽略" };
+  if (/[A-Za-z]/.test(titleRaw) || hasDevWords(titleRaw)) return { note: `macro_goal 的 title“${titleRaw}”夹了英文或内部词，已忽略；用大白话写` };
+  const title = titleRaw.length > 18 ? titleRaw.slice(0, 18) : titleRaw;
+  const landmark = typeof raw.landmark === "string" && raw.landmark.trim() !== "" ? raw.landmark.trim().slice(0, 24) : null;
+  const targetX = toNumber(raw.target_x ?? raw.targetX);
+  const targetY = toNumber(raw.target_y ?? raw.targetY);
+  return {
+    draft: { title, landmark, targetX: targetX ?? null, targetY: targetY ?? null },
+    ...(title !== titleRaw ? { note: `macro_goal 的 title 超过 18 字，截成“${title}”` } : {}),
+  };
 }
 
 /** Keys that actually exist in the situation, so a hallucinated one is refused with a reason rather than acted on. */
@@ -1042,7 +1073,9 @@ export function compilePlan(raw: unknown, context: CompileContext = {}): Compile
 
   const title = trimLabel(body.title) ?? "下一步";
   const reason = typeof body.reason === "string" ? stripRefs(body.reason).replace(/\s+/g, " ").trim().slice(0, 120) : "";
-  return { ok: true, plan: { title, reason, defaultWhileThinking, dmn, nodes, notes }, notes };
+  const macro = parseMacroGoalSubmission(body.macro_goal ?? body.macroGoal);
+  if (macro.note) notes.push(macro.note);
+  return { ok: true, plan: { title, reason, defaultWhileThinking, dmn, nodes, notes, ...(macro.draft ? { macroGoal: macro.draft } : {}) }, notes };
 }
 
 // ---- what the screen shows -------------------------------------------------------------------------------------------

@@ -40,9 +40,11 @@ export interface LiveSnapshot {
   seenIds: ReadonlySet<number>;
   bleedingParts: ReadonlySet<string>;
   lowEndurance: boolean;
+  /** bridge 0.7.5: the lone helicopter is in the sky over the character right now. */
+  helicopterActive: boolean;
 }
 
-export const emptySnapshot = (): LiveSnapshot => ({ pairIds: new Set(), touchIds: new Set(), chasingIds: new Set(), seenIds: new Set(), bleedingParts: new Set(), lowEndurance: false });
+export const emptySnapshot = (): LiveSnapshot => ({ pairIds: new Set(), touchIds: new Set(), chasingIds: new Set(), seenIds: new Set(), bleedingParts: new Set(), lowEndurance: false, helicopterActive: false });
 
 /** The picture of this instant. A zombie the bridge gave no id (an old bridge) is told apart by its place in the list. */
 export function snapshotOf(state: PlayerState): LiveSnapshot {
@@ -61,6 +63,7 @@ export function snapshotOf(state: PlayerState): LiveSnapshot {
     seenIds: ids(seen),
     bleedingParts: new Set(bleedingParts(state).map((injury) => injury.part)),
     lowEndurance: (state.endurance ?? 1) < LOW_ENDURANCE,
+    helicopterActive: state.helicopter?.active === true,
   };
 }
 
@@ -81,6 +84,14 @@ export function edges(before: LiveSnapshot, next: LiveSnapshot): LiveEvent[] {
   if (next.chasingIds.size === 0 && gained(before.seenIds, next.seenIds)) out.push("zombie_unaware");
   if (!before.lowEndurance && next.lowEndurance) out.push("low_endurance");
   return out;
+}
+
+/**
+ * The helicopter arriving is its own alarm, not a plan condition: no branch inside a running plan answers it, it is news
+ * for the thinking layer (and for the screen) the moment it appears. True only on the edge.
+ */
+export function helicopterEdge(before: LiveSnapshot, next: LiveSnapshot): boolean {
+  return !before.helicopterActive && next.helicopterActive;
 }
 
 export class LiveMonitor {

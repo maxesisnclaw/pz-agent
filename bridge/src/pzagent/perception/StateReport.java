@@ -17,6 +17,7 @@ import zombie.inventory.types.HandWeapon;
 import zombie.inventory.types.InventoryContainer;
 import zombie.iso.BuildingDef;
 import zombie.iso.IsoGridSquare;
+import zombie.iso.IsoWorld;
 import zombie.network.GameClient;
 import zombie.scripting.objects.ItemBodyLocation;
 
@@ -52,6 +53,7 @@ public final class StateReport {
         report.putAll(location(player));
         report.putAll(vitals(player));
         report.put("injuries", injuries(player));
+        report.put("helicopter", helicopter(player));
         report.putAll(gameTime());
         report.putAll(threats(player));
         report.put("nearbyPlayers", nearbyPlayers(player));
@@ -186,6 +188,23 @@ public final class StateReport {
         return part.bleeding() || part.scratched() || part.isCut() || part.deepWounded() || part.bitten()
                 || part.isBurnt() || part.bandaged() || part.IsInfected() || part.stitched()
                 || part.haveGlass() || part.getFractureTime() > 0f || part.isSplint();
+    }
+
+    /**
+     * bridge 0.7.5: the lone helicopter event. The chopper is only in the world while the event runs; when it hovers
+     * over the character its presence is what draws a horde, so the runtime needs to see it before the zombies arrive.
+     */
+    private static Map<String, Object> helicopter(IsoPlayer player) {
+        zombie.iso.Helicopter h = IsoWorld.instance == null ? null : IsoWorld.instance.helicopter;
+        if (h == null || !h.isActive()) {
+            return Json.obj("active", false);
+        }
+        return Json.obj(
+                "active", true,
+                "targetPlayer", h.target == player,
+                "dist", Round.one(Math.hypot(h.x - player.getX(), h.y - player.getY())),
+                "x", Round.one(h.x),
+                "y", Round.one(h.y));
     }
 
     private static Map<String, Object> gameTime() {

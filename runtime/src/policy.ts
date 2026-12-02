@@ -178,7 +178,9 @@ export const DEFAULT_POLICY: Policy = {
   noSmashGlass: true,
   locks: { focus: false, scavengeRadius: false, wishlist: false, curfew: true, tvSchedule: false, noSmashGlass: true },
   changeMeta: { focus: initialMeta(), scavengeRadius: initialMeta(), wishlist: initialMeta(), curfew: initialMeta(), tvSchedule: initialMeta(), noSmashGlass: initialMeta() },
-  scavengeRadius: 80,
+  // 260 tiles covers every key landmark around one town (fire station, school, market, police, clinic, junkyard):
+  // the search is no longer locked to the eighty tiles around the safehouse
+  scavengeRadius: 260,
   scavengeIgnore: ["^Empty ", "Garbage", "Napkin", "Tissue", "Toilet ?Paper", "Flier", "Brochure", "Invitation", "^Letter", "ID ?Card", "Index ?Card"],
   minZombieClearance: 8,
   storageMap: {

@@ -140,6 +140,45 @@ body[data-who="human"] .topbar .capsule {
   overflow-wrap: anywhere;
 }
 
+/* ---- the main objective, merged into the card (approved proto-C-v2): one thin line under the clock ---- */
+.topbar .macro-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.1rem 0.6em;
+  margin-top: 0.2667rem;
+  padding-top: 0.4rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  min-width: 0;
+}
+
+.topbar .macro-inline .macro-k {
+  flex: none;
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.topbar .macro-inline.urgent .macro-k {
+  color: var(--warn);
+}
+
+.topbar .macro-inline .macro-v {
+  min-width: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.topbar .macro-inline .macro-d {
+  flex: none;
+  margin-left: auto;
+  font-size: 0.9rem;
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
 body[data-mode="hidden"] .topbar {
   display: none;
 }
@@ -690,4 +729,53 @@ body[data-mode="ai"] .cl-card:not([hidden]) {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* ---- bottom left: what the character just did (approved proto-A-v2). No plate, no border: bold white words with a hard
+   black outline, so they read over grass, asphalt and a rainstorm alike. The newest line is a little bigger; gains are
+   warm gold, warnings amber. The page fades every line out on its own clock (overlay.js), so nothing here animates by CSS
+   alone and `prefers-reduced-motion` only costs the transition. ---- */
+.toasts {
+  position: absolute;
+  left: 5.2%;
+  bottom: 6.2%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.34rem;
+  pointer-events: none;
+}
+
+.toasts .toast {
+  font-size: 1.34rem;
+  font-weight: 800;
+  color: #ffffff;
+  paint-order: stroke fill;
+  -webkit-text-stroke: 3px rgba(0, 0, 0, 0.86);
+  text-shadow: 0 2px 5px rgba(0, 0, 0, 0.95), 0 0 10px rgba(0, 0, 0, 0.72);
+  line-height: 1.15;
+  white-space: nowrap;
+  transition: opacity 0.24s linear;
+}
+
+.toasts .toast.fresh {
+  font-size: 1.46rem;
+}
+
+.toasts .toast.gain {
+  color: #ffe27a;
+}
+
+.toasts .toast.warn {
+  color: #ffb347;
+}
+
+body[data-mode="hidden"] .toasts {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toasts .toast {
+    transition: none;
+  }
 }

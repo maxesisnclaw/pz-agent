@@ -81,6 +81,7 @@ export const SUBMIT_PLAN_DESCRIPTION = [
   "只能往后跳（不能指自己或更早的步骤）；不写的分支自动补：正常做完走下一步，突发默认交给 ask_l2。",
   "dmn 是图走完之后、你想下一张图的那几秒身体顺手做的事（loot_more / tidy_home / cautious_drift / sit_rest / stand_still），别让角色在原地干站着；sit_rest 只在耐力见底时用。",
   "只能引用现场清单里给出的门窗 key、容器 key、物品编号和 #编号；编出来的会被当场拒绝并列出可用的。",
+  "macro_goal 是右上角的当前主线：换了阶段（备齐穿戴 → 出城远征 → 换下一个地标）或到了里程碑时写上 title（最多 18 字大白话，例如 去消防局拿消防斧），可带 landmark 和 target_x/target_y；当前主线已经做完就写 {done:true}，系统会自己推进下一条。平时不用写。",
   ACTION_GRAMMAR,
 ].join("\n");
 
@@ -110,6 +111,18 @@ export const SUBMIT_PLAN_PARAMETERS = Type.Object({
     }),
   ),
   danmaku_reply: Type.Optional(DANMAKU_REPLY_SCHEMA),
+  macro_goal: Type.Optional(
+    Type.Object(
+      {
+        title: Type.String({ description: "新的主线，一句大白话，最多 18 个字，不要英文和内部词（会显示在直播画面右上角）" }),
+        landmark: Type.Optional(Type.String({ description: "主线要去的地方，照抄 [现场] 周边城镇地标里的名字，例如 消防局" })),
+        target_x: Type.Optional(numberish),
+        target_y: Type.Optional(numberish),
+        done: Type.Optional(Type.Boolean({ description: "true = 当前主线已经做完（到达并搜完、或拿到要的东西），交给系统推进下一条" })),
+      },
+      { description: "可选：换阶段或达成里程碑时更新右上角的主线目标；和这张图一起交，不需要就整个省略" },
+    ),
+  ),
   ping_maintainer: Type.Optional(
     Type.Boolean({
       description:

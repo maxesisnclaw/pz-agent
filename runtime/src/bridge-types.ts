@@ -41,6 +41,9 @@ export interface ZombieSighting {
   meleeReachable?: boolean;
 }
 
+/** The helicopter event as `/state.helicopter` reports it (bridge 0.7.5): where it is, how far from the character, and whether it follows them. */
+export interface HelicopterSighting { active: boolean; targetPlayer?: boolean; dist?: number; x?: number; y?: number }
+
 export interface InjuryEntry {
   part: string;
   bleeding?: boolean;
@@ -145,6 +148,11 @@ export interface PlayerState {
    */
   shoesCondition?: number | null;
   injuries: InjuryEntry[];
+  /**
+   * The lone helicopter event (bridge 0.7.5): `active` while the chopper is in the sky, with its own distance from the
+   * character, where it is, and whether the character is the one it is following. Absent on an older bridge.
+   */
+  helicopter?: HelicopterSighting | null;
   gameTime: string;
   /** Fractional hour of day, 0..24. */
   timeOfDay: number;

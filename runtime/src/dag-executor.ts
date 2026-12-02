@@ -17,6 +17,7 @@
  * plan is stopped.
  */
 
+import { doorToast, equipToast, gainToasts, medicalToast, storeToast, type ToastKind } from "./action-toasts";
 import { BridgeError } from "./bridge-client";
 import type { ActionEnd, BridgeApi, CtlIntentRequest, DoorEntry, GameItem, InteractInvokeReply, InteractOption, NavVerb, PlayerState, RipClothingReply, WorldContainer } from "./bridge-types";
 import { BodyLink, type BodyEnd, type BodyTiming, type RunOptions } from "./body";
@@ -100,6 +101,8 @@ export interface DagExecutorDeps {
   onNote?: (text: string) => void;
   /** Every plan step that finished, for the daemon's unattended anomaly watch (`anomaly-watch.ts`); a throw here never breaks a plan. */
   onPlanNode?: (end: PlanNodeEnd) => void;
+  /** One small thing the body just did, in the viewer's words (`+1 断线钳`, `关上大门`); shown at the bottom-left of the stream. */
+  onToast?: (text: string, kind: ToastKind) => void;
   /** Whether the character stands in its registered safehouse (the tidy-home DMN only puts loot away there). */
   inSafehouse?: (state: PlayerState) => boolean;
   /** The registered safehouse (`go_home` walks there). */
@@ -987,6 +990,7 @@ export class DagExecutor {
       return false;
     }
     this.log("plan_equip_verified", { item: best.item.id });
+    this.toast(equipToast("换", best.item.name), "act");
     return true;
   }
 
@@ -1133,6 +1137,7 @@ export class DagExecutor {
       try {
         await this.bridge.doorToggle({ objectKey: open.objectKey, op: "close", preferSide: open.insideSquare ? "inside" : "any" });
         await this.waitIdle(signal, 8_000);
+        this.toast(doorToast("close"), "act");
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
         if (signal.aborted) throw error;
@@ -1160,6 +1165,7 @@ export class DagExecutor {
       }
     }
     if (stored > 0) this.log("plan_dmn_action", { action: "tidy_home", stored, box: box.containerKey });
+    this.toast(storeToast(stored), "act");
     return stored > 0;
   }
 
@@ -1174,6 +1180,7 @@ export class DagExecutor {
       try {
         await this.bridge.wearItem(wear.id);
         await this.waitIdle(signal, 15_000);
+        this.toast(equipToast(wear.bag ? "背" : "穿", wear.name), "act");
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
         if (signal.aborted) throw error;
@@ -1189,19 +1196,24 @@ export class DagExecutor {
     if (!target) return false;
     this.dmnLooted.add(target.containerKey);
     let taken = 0;
+    const takenItems: GameItem[] = [];
     for (const item of target.items.filter(worthTaking).slice(0, 3)) {
       if (signal.aborted) throw new AbortedError();
       const now = await this.state(signal);
       if (now.maxWeight > 0 && (now.inventoryWeight + item.weight) / now.maxWeight > DMN_LOOT_WEIGHT_STOP) continue;
       try {
         await this.bridge.transferItem({ itemId: item.id, from: target.containerKey, to: CARRIED });
-        if (await this.waitIdle(signal, 8_000)) taken += 1;
+        if (await this.waitIdle(signal, 8_000)) {
+          taken += 1;
+          takenItems.push(item);
+        }
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
         if (httpCode(error) === "no_room") break;
       }
     }
     this.log("plan_dmn_action", { action: "loot_more", box: target.containerKey, taken });
+    for (const line of gainToasts(takenItems)) this.toast(line, "gain");
     return true;
   }
 
@@ -1654,8 +1666,10 @@ export class DagExecutor {
       if (reply.fed?.includes("confirm")) {
         const asleep = await this.waitAsleep(signal, SLEEP_WAIT_MS);
         if (!asleep) return { ok: false, note: `「${shownName}」之后一直没睡着`, code: "sleep_stalled" };
+        this.toast("上床睡觉", "act");
         return { ok: true, note: `做了「${shownName}」，睡着了` };
       }
+      this.toast(action.label ?? null, "act");
       return { ok: true, note: `做了「${shownName}」${ovenNote}${tvNote}` };
     } finally {
       // cut or replaced while the call was in flight: the windows it opened must not outlive the step
@@ -1762,6 +1776,7 @@ export class DagExecutor {
     // a craft consumes or yields items: a pack that is exactly as it was (same items, same count) means nothing was made
     const packAfter = await this.packSignature();
     if (packBefore !== null && packAfter !== null && packBefore === packAfter) return { ok: false, event: "blocked", note: `「制作${shownName}」的动作做完了，可背包里什么都没变，没做成`, code: "craft_no_effect" };
+    this.toast(action.label ? `制作${action.label}` : null, "act");
     return { ok: true, note: `做完了「制作${shownName}」` };
   }
 
@@ -2066,6 +2081,7 @@ export class DagExecutor {
       }
     }
     this.log(usableWeapon(state) ? "plan_equip_verified" : "plan_equip_unverified", { item: best.item.id, name: state.equippedWeapon?.name ?? null });
+    if (state.equippedWeapon?.id === best.item.id) this.toast(equipToast("换", best.item.name), "act");
   }
 
   /** The cerebellum order of one combat step: the stance's anchor and parameters come from the bridge's own reports of the ground. */
@@ -2165,7 +2181,10 @@ export class DagExecutor {
     let entry: DoorEntry | undefined;
     for (let look = 0; look < 3; look++) {
       entry = (await this.bridge.doors(12).catch(() => null))?.doors.find((candidate) => candidate.objectKey === action.key);
-      if (entry && doorReached(action.op, entry)) return { ok: true, note: `${action.key} 的${action.op}做完了` };
+      if (entry && doorReached(action.op, entry)) {
+        this.toast(doorToast(action.op), "act");
+        return { ok: true, note: `${action.key} 的${action.op}做完了` };
+      }
       if (look < 2) await this.clock.sleep(this.pollMs, signal);
     }
     return { ok: false, event: "blocked", code: "door_no_effect", note: entry ? DOOR_NO_EFFECT[action.op] : `${action.key} 这扇门窗现场里读不到了，不知道动作成没成` };
@@ -2196,7 +2215,10 @@ export class DagExecutor {
       await this.clock.sleep(this.pollMs, signal);
       const after = await this.bridge.state();
       // the position is the proof of a climb (the climb itself is an animation that may never show in the queue) and wins over everything
-      if (crossed(after)) return { ok: true, note: `翻过了 ${key}` };
+      if (crossed(after)) {
+        this.toast("翻过窗户", "act");
+        return { ok: true, note: `翻过了 ${key}` };
+      }
       // the engine ended the walk, the opening or the climb unfinished: the window was not crossed and will not be
       const lost = lostSince(after, since);
       if (lost.length > 0) {
@@ -2243,6 +2265,8 @@ export class DagExecutor {
     let taken = 0;
     let cancelled = 0;
     const notes: string[] = [];
+    // what really went into the pack, by name: the three or four small lines the stream shows at the bottom-left
+    const gained: GameItem[] = [];
     for (const itemId of wanted.slice(0, limit)) {
       if (signal.aborted) throw new AbortedError();
       const state = await this.state(signal);
@@ -2264,8 +2288,11 @@ export class DagExecutor {
           cancelled += 1;
           notes.push(`${itemId} 没进到背包（游戏把这次拿取取消了：隔着墙、够不着或被打断）`);
         } else if (wait.status === "timeout") notes.push(`${itemId} 拿取超时`);
-        else if ((await this.carries(itemId)) === true) taken += 1;
-        else notes.push(`${itemId} 没进到背包（隔着墙或够不着，游戏把这次拿取取消了）`);
+        else if ((await this.carries(itemId)) === true) {
+          taken += 1;
+          const item = target.items.find((candidate) => candidate.id === itemId);
+          if (item) gained.push(item);
+        } else notes.push(`${itemId} 没进到背包（隔着墙或够不着，游戏把这次拿取取消了）`);
       } catch (error) {
         if (notInGame(error)) throw new AbortedError();
         const code = httpCode(error);
@@ -2276,6 +2303,7 @@ export class DagExecutor {
     const note = taken > 0 ? `从 ${target.containerKey} 拿了 ${taken} 件${notes.length ? `（${notes.join("；")}）` : ""}` : `一件也没拿到：${notes.join("；") || "箱子是空的"}`;
     // the map ledger learns what this box still holds: a house whose boxes are all empty is 已搜空 and is not walked into again
     if (before.buildingDefId && !before.isOutside) this.deps.ledger?.recordLoot(before.buildingDefId, { containerKey: target.containerKey, taken, left: Math.max(0, target.items.filter((item) => !item.food?.rotten).length - taken) });
+    for (const line of gainToasts(gained)) this.toast(line, "gain");
     const overweight = taken === 0 && notes.some((entry) => entry.includes("负重") || entry.includes("太重"));
     return { ok: taken > 0, note, code: taken > 0 ? undefined : overweight ? "overweight" : cancelled > 0 ? "action_cancelled" : "nothing_taken" };
   }
@@ -2311,6 +2339,7 @@ export class DagExecutor {
         this.log("plan_store_failed", { item: item.id, code });
       }
     }
+    this.toast(storeToast(stored), "act");
     return { ok: stored > 0, note: stored > 0 ? `把 ${stored} 件东西放进了 ${target.containerKey}` : cancelled > 0 ? `游戏把放进 ${target.containerKey} 的动作取消了（够不着、隔着墙或被打断）` : `一件也没放进去（${target.containerKey} 满了或打不开）`, code: stored > 0 ? undefined : cancelled > 0 ? "action_cancelled" : "nothing_stored" };
   }
 
@@ -2343,6 +2372,7 @@ export class DagExecutor {
         if (eased !== null) {
           done += 1;
           notes.push(eased);
+          this.toast(medicalToast(eased), "act");
         } else notes.push("包扎的动作做完了，可伤情没有好转（玻璃还在、脏绷带没换，或伤口没包上）");
       }
     };
@@ -2467,6 +2497,7 @@ export class DagExecutor {
     if (!idle) return { ok: false, note: "撕布条一直没做完" };
     const inventory = await this.bridge.inventory().catch(() => null);
     const rags = inventory ? inventory.items.filter((entry) => entry.medical?.canBandage === true && !/Dirty/i.test(entry.fullType)).length : null;
+    this.toast("撕出碎布条", "act");
     return { ok: true, note: `${tookOff ? `脱下 ${tookOff} 后` : ""}把 ${reply.itemName} 撕成了碎布条${rags !== null ? `（身上现有 ${rags} 条能当绷带的布）` : ""}` };
   }
   private async sleep(bedKey: string | undefined, signal: AbortSignal): Promise<ActionOutcome> {
@@ -2475,6 +2506,7 @@ export class DagExecutor {
     const beds = (await this.bridge.beds(16, state.buildingDefId ?? null).catch(() => null))?.beds ?? [];
     const bed = bedKey ? beds.find((entry) => entry.objectKey === bedKey) : beds.filter((entry) => entry.inside).sort((a, b) => a.distance - b.distance)[0] ?? beds.sort((a, b) => a.distance - b.distance)[0];
     if (!bed) return { ok: false, note: bedKey ? `现场没有 ${bedKey} 这张床` : "附近没有床", code: "no_bed" };
+    this.toast("上床睡觉", "act");
     await this.bridge.sleep(bed.objectKey);
     const deadline = this.clock.now() + 30_000;
     while (this.clock.now() < deadline) {
@@ -2534,6 +2566,16 @@ export class DagExecutor {
   private onNote(text: string): void {
     this.log("plan_note", { text });
     this.deps.onNote?.(text);
+  }
+
+  /** One small action, as the bottom-left of the stream shows it; a missing listener is silence, never a thrown step. */
+  private toast(text: string | null | undefined, kind: ToastKind = "act"): void {
+    if (!text) return;
+    try {
+      this.deps.onToast?.(text, kind);
+    } catch (error) {
+      this.log("toast_failed", { error: (error as Error).message });
+    }
   }
 }
 

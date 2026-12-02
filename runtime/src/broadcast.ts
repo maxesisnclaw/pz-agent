@@ -1,4 +1,5 @@
 import type { PlayerState } from "./bridge-types";
+import type { ActionToast } from "./action-toasts";
 import { isSystemChat } from "./chat-filter";
 import type { ChangelogView } from "./changelog";
 import type { ExploredBuildings } from "./explored";
@@ -173,6 +174,10 @@ export interface BroadcastView {
   danmakuReply: DanmakuReplyView | null;
   /** The version card of the overlay (what changed in this build, a recap of the last one and when the daemon started); null without a changelog file. */
   changelog: ChangelogView | null;
+  /** The main objective of this life, as the line under the top-right card shows it; null when there is none. */
+  macroGoal: { title: string; distanceText: string | null; urgent?: boolean } | null;
+  /** The small actions of the last seconds (`+1 断线钳`), newest first — the bottom-left of the stream. */
+  actionToasts: ActionToast[];
 }
 
 /** A live-room danmaku the model answered: shown big above the AI card for 30 s, in the viewer's words. `at` is the real time it was written. */
@@ -240,6 +245,10 @@ export interface BroadcastInput {
   danmakuReply?: DanmakuReplyView | null;
   /** The release notes read once at daemon start (see `changelog.ts`). */
   changelog?: ChangelogView | null;
+  /** The main objective of this life (see `macro-goal.ts`), already in the viewer's words. */
+  macroGoal?: { title: string; distanceText: string | null; urgent?: boolean } | null;
+  /** The small actions of the last seconds (see `action-toasts.ts`), newest first. */
+  actionToasts?: ActionToast[];
   now?: number;
 }
 
@@ -320,6 +329,8 @@ export function buildBroadcast(input: BroadcastInput): BroadcastView {
     generation: input.generation ?? null,
     danmakuReply: shownReply(input.danmakuReply ?? null, now),
     changelog: input.changelog ?? null,
+    macroGoal: input.macroGoal ?? null,
+    actionToasts: input.actionToasts ?? [],
   };
 }
 

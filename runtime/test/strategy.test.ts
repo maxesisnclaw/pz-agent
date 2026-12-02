@@ -14,7 +14,7 @@ const fixedClock = (iso: string) => () => new Date(iso);
 describe("shared strategy blackboard: defaults", () => {
   test("focus, radius, curfew, TV schedule and the glass rule start the way the brief asks", () => {
     expect(DEFAULT_POLICY.focus).toBe("scavenge");
-    expect(DEFAULT_POLICY.scavengeRadius).toBe(80);
+    expect(DEFAULT_POLICY.scavengeRadius).toBe(260);
     expect(DEFAULT_POLICY.wishlist).toEqual([]);
     expect(DEFAULT_POLICY.curfew).toEqual({ enabled: true, startHour: 20, endHour: 6 });
     expect(DEFAULT_POLICY.tvSchedule.enabled).toBe(true);

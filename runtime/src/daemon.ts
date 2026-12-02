@@ -24,6 +24,8 @@ import {
   type RespawnPort,
 } from "./generations";
 import { createLogger } from "./infra";
+import { loadLandmarks } from "./landmarks";
+import type { MacroGoal, MacroGoalPort } from "./macro-goal";
 import { L1Engine, type DeathFacts } from "./l1-engine";
 import { MapLedger } from "./map-ledger";
 import { L2Brain } from "./l2-brain";
@@ -116,6 +118,16 @@ export async function startDaemon(config: RuntimeConfig) {
   const ledger = new EvolutionLedger(join(config.dataDir, GENERATIONS_FILE));
   // generation 0 means a fresh install: the first life is generation 1 and gets the first experiment
   ledger.advanceGeneration(Math.max(1, ledger.generation));
+  // the main objective of this life lives in generations.json (`macro-goal.ts`); the engine reads and writes it through this port
+  const macro: MacroGoalPort = {
+    get: () => ledger.macroGoal(),
+    set: (goal: MacroGoal | null) => ledger.setMacroGoal(goal),
+    completed: () => ledger.completedGoals(),
+    complete: (id: string) => ledger.completeMacroGoal(id),
+  };
+  // the town around the safehouse, read once from the map's zone list; a file that is not there is an empty list, never a failed start
+  const landmarks = loadLandmarks();
+  log("landmarks_loaded", { count: landmarks.length, kinds: new Set(landmarks.map((landmark) => landmark.kind)).size });
 
   // the 4 Hz script layer: the live version is whatever `reflex/active.js` holds (the factory v0 on the first start). It is hot-swapped when the
   // evolver (below) commits a new version after a death, and rolled back when two lives in a row end early on it or the sandbox fuse blows.
@@ -236,6 +248,8 @@ export async function startDaemon(config: RuntimeConfig) {
     explored,
     ledger: mapLedger,
     reflex: reflexRuntime,
+    macro,
+    landmarks,
     options: { tickMs: config.tickMs },
     onDeath: (facts) => void handleDeath(facts),
     onPlanNode: (end) => observePlanNode(end),
