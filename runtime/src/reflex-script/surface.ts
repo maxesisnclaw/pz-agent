@@ -20,6 +20,8 @@ export interface ReflexStatusView {
   lastAction: string | null;
   evolving: boolean;
   evolveEnabled: boolean;
+  /** Deaths of the live version waiting for the next evolution run. */
+  pendingDeaths: number;
   revertedVersions: number[];
   lastEvolution: EvolutionRecord | null;
 }
@@ -70,7 +72,7 @@ export class ReflexSurface {
   status(): ReflexStatusView {
     const engine = this.runtime.status();
     const evolver = this.evolver?.status() ?? { enabled: false, evolving: false, lastEvolution: this.runtime.store.lastEvolution };
-    return { ...engine, evolving: evolver.evolving, evolveEnabled: evolver.enabled, lastEvolution: evolver.lastEvolution };
+    return { ...engine, evolving: evolver.evolving, evolveEnabled: evolver.enabled, pendingDeaths: this.runtime.store.pendingDeaths().length, lastEvolution: evolver.lastEvolution };
   }
 
   detail(options: { full?: boolean; gate?: boolean } = {}): ReflexDetailView {

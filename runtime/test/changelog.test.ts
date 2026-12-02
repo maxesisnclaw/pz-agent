@@ -16,12 +16,12 @@ const bodyOf = (html: string) => /<body[^>]*>([\s\S]*)<\/body>/.exec(html)![1]!.
 describe("changelog.json: the release notes in the viewer's words", () => {
   const view = loadChangelog(DEFAULT_CHANGELOG_FILE, 1_000)!;
 
-  test("the newest release is v0.8.0 with two big lines, and the card recaps v0.7.0 (the melee and pathfinding release)", () => {
-    expect(view.version).toBe("v0.8.0");
-    expect(view.date).toBe("12/01");
-    expect(view.items).toEqual(["阵亡后会从教训里改进角色自己的应急反应", "新版先过模拟考才上线，接连出事就自动退回"]);
+  test("the newest release is v0.8.2 with two big lines, and the card recaps v0.8.0 (the self-evolving reflex release)", () => {
+    expect(view.version).toBe("v0.8.2");
+    expect(view.date).toBe("12/02");
+    expect(view.items).toEqual(["修补近身僵尸漏检导致的反复包扎问题", "应急反应重置回干净基线，改为攒满多代共同死因再进化，禁止脚本自我压缩"]);
     expect(view.items).toHaveLength(2);
-    expect(view.prev).toEqual({ version: "v0.7.0", summary: "近战更稳、进屋只走真正能进的门" });
+    expect(view.prev).toEqual({ version: "v0.8.0", summary: "应急反应会跟着阵亡教训自己进化，改坏了自动退回" });
     expect(view.startedAt).toBe(1_000);
   });
 

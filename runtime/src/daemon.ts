@@ -335,11 +335,11 @@ export async function startDaemon(config: RuntimeConfig) {
     const status = await cycle.onDeath(death, report);
     log("generation_after_death", { generation: status.generation, dead: status.dead, endsAt: status.countdownEndsAt, remainingSec: status.countdownRemainingSec });
     // the script layer: the death is counted against the live version (two early deaths in a row roll it back, the engine switches at once), then the
-    // script is rewritten in the background from this very death — the 30-second respawn does not wait for any of it
+    // script is rewritten in the background once a few generations share a cause — the 30-second respawn does not wait for any of it
     const counted = reflexRuntime.recordDeath({ aliveMs: death.aliveMs });
     log("reflex_death_counted", { version: counted.version, early: counted.early, earlyDeaths: counted.earlyDeaths, rolledBack: counted.rolledBack });
     void reflexEvolver
-      .evolveAfterDeath({ generation, cause: death.cause, deathText: deathFactsText(death) })
+      .evolveAfterDeath({ generation, aliveMs: death.aliveMs, cause: death.cause, deathText: deathFactsText(death), rolledBack: Boolean(counted.rolledBack) })
       .then((outcome) => log("reflex_evolve_done", { outcome: outcome.outcome, version: outcome.version, attempts: outcome.attempts, reason: outcome.reason }))
       .catch((error: Error) => log("reflex_evolve_crashed", { error: error.message }));
   }

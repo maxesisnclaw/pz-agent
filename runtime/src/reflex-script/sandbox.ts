@@ -18,6 +18,20 @@ export const MAX_SOURCE_CHARS = 24_000;
 export const MAX_MEM_CHARS = 4_096;
 const MAX_OUTPUT_CHARS = 1_200;
 
+// readability limits: the evolved script is read by the next model and by people; compressed soup hides its own strategies
+export const MAX_LINE_CHARS = 280;
+export const MAX_STATEMENTS_PER_LINE = 6;
+export const MAX_FUNCTIONS = 28;
+const MIN_FUNCTION_NAME_CHARS = 3;
+const SHORT_VARIABLE_LIMIT = 8;
+const SHORT_VARIABLE_RATIO = 0.35;
+
+/** Ordinary short names that read fine; anything else of 1–2 characters counts as compressed. */
+const SHORT_NAME_WHITELIST = new Set([
+  "i", "j", "k", "n", "m", "x", "y", "z", "dx", "dy", "dz", "dt", "vx", "vy", "id", "ok", "to", "at", "hp", "ms", "ax", "ay", "px", "py", "fn", "it",
+]);
+
+
 /** Words the script may not even contain (checked after comments are stripped, strings kept). */
 const FORBIDDEN = [
   "require",
@@ -104,7 +118,44 @@ export interface StaticCheck {
   problems: string[];
 }
 
-/** The static gate: size, forbidden words and loops, and the two function definitions the contract needs. */
+/** A statement's worth of semicolons on one line; `for (…; …; …)` heads and string contents do not count. */
+const statementsOf = (line: string): number => (line.replace(/for\s*\([^)]*\)/g, "for()").match(/;/g) ?? []).length;
+
+const withoutStringLiterals = (code: string): string => code.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, "''");
+
+/** Declared names of `var` / `let` / `const` (a multi-declarator line counts every name). */
+function declaredNames(code: string): string[] {
+  const names: string[] = [];
+  for (const match of code.matchAll(/\b(?:var|let|const)\s+([^;\n]+)/g)) {
+    for (const part of match[1]!.split(",")) {
+      const name = /^\s*([A-Za-z_$][\w$]*)/.exec(part)?.[1];
+      if (name) names.push(name);
+    }
+  }
+  return names;
+}
+
+/** The readability half of the gate: no compressed one-liners, no soup of two-letter functions, no mass-renamed variables. */
+function readabilityProblems(code: string): string[] {
+  const problems: string[] = [];
+  const lines = code.split("\n");
+  const longLine = lines.findIndex((line) => line.length > MAX_LINE_CHARS);
+  if (longLine >= 0) problems.push(`第 ${longLine + 1} 行有 ${lines[longLine]!.length} 个字符（上限 ${MAX_LINE_CHARS}）：不要把多条语句压成一行，按正常缩进分行写`);
+  const denseLine = lines.findIndex((line) => statementsOf(line) > MAX_STATEMENTS_PER_LINE);
+  if (denseLine >= 0) problems.push(`第 ${denseLine + 1} 行有 ${statementsOf(lines[denseLine]!)} 个分号（上限 ${MAX_STATEMENTS_PER_LINE}）：一行不要写这么多语句，拆成多行`);
+  const functions = [...code.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)].map((match) => match[1]!);
+  if (functions.length > MAX_FUNCTIONS) problems.push(`定义了 ${functions.length} 个函数（上限 ${MAX_FUNCTIONS}）：不要靠堆重复的扫描函数解决，合并或删掉冗余的`);
+  const badNames = [...new Set(functions.filter((name) => name.length < MIN_FUNCTION_NAME_CHARS && name !== "reflex" && name !== "dmn"))];
+  if (badNames.length > 0) problems.push(`函数名太短：${badNames.join(", ")}（函数名至少 ${MIN_FUNCTION_NAME_CHARS} 个字符，用能看懂用途的名字）`);
+  const names = declaredNames(withoutStringLiterals(code));
+  const shortNames = names.filter((name) => name.length <= 2 && !SHORT_NAME_WHITELIST.has(name));
+  if (shortNames.length >= SHORT_VARIABLE_LIMIT && shortNames.length > names.length * SHORT_VARIABLE_RATIO) {
+    problems.push(`变量名被压缩混淆：${shortNames.length}/${names.length} 个声明是 1-2 个字母（如 ${[...new Set(shortNames)].slice(0, 8).join(", ")}），请用完整单词命名`);
+  }
+  return problems;
+}
+
+/** The static gate: size, forbidden words and loops, readability, and the two function definitions the contract needs. */
 export function checkScriptStatic(code: string): StaticCheck {
   const problems: string[] = [];
   if (typeof code !== "string" || code.trim() === "") return { ok: false, problems: ["empty script"] };
@@ -114,6 +165,7 @@ export function checkScriptStatic(code: string): StaticCheck {
   for (const match of stripped.matchAll(FORBIDDEN_WORDS)) words.add(match[0]);
   for (const word of words) problems.push(`forbidden word: ${word}`);
   for (const { re, what } of FORBIDDEN_PATTERNS) if (re.test(stripped)) problems.push(`forbidden construct: ${what}`);
+  problems.push(...readabilityProblems(stripped));
   for (const name of ["reflex", "dmn"]) {
     if (!new RegExp(`function\\s+${name}\\s*\\(|(?:var|let|const)\\s+${name}\\s*=`).test(stripped)) problems.push(`the script must define function ${name}(snap, mem)`);
   }

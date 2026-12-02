@@ -117,21 +117,6 @@ export interface SnapshotInput {
 /** Same building but no line and no melee reach (a solid inner wall, a shut inner door): the bridge counts it as walled whatever `sameBuilding` says. */
 const sealedOff = (zombie: ZombieSighting): boolean => zombie.visible === false && zombie.meleeReachable === false;
 
-/** The bridge's pocket scan reaches this far (`Cerebellum.java`: `threats.scan(.., 15f)`). */
-export const POCKET_SCAN_RADIUS = 15;
-
-/**
- * The 60 Hz bridge is the authority: it counts walled-off zombies in `pocket.walled` and leaves them out of `pocket.zombies`. A zombie
- * inside the scan radius that the pocket does not list, while the pocket counts walled ones, is one of them (the caller has already
- * limited the list to the player's floor).
- */
-function bridgeWalled(zombie: ZombieSighting, id: number, ctl: CtlState | null): boolean {
-  const pocket = ctl?.pocket;
-  if (!pocket || !((pocket.walled ?? 0) > 0)) return false;
-  if (zombie.distance > POCKET_SCAN_RADIUS) return false;
-  return !pocket.zombies?.some((entry) => entry.id === id);
-}
-
 /** A zombie of the `/state` list as the script sees it. */
 function snapZombie(state: PlayerState, zombie: ZombieSighting, index: number, ctl: CtlState | null, previous: PreviousTick | null | undefined): SnapZombie {
   const id = zombie.id ?? -(index + 1);
@@ -150,7 +135,7 @@ function snapZombie(state: PlayerState, zombie: ZombieSighting, index: number, c
     speed: round2(speed),
     down: down && !crawling,
     crawling,
-    walled: isWalledOff(zombie) || isShutOut(state, zombie) || sealedOff(zombie) || bridgeWalled(zombie, id, ctl),
+    walled: isWalledOff(zombie) || isShutOut(state, zombie) || sealedOff(zombie),
     dormant: !zombie.targetsPlayer && !down,
     targetPlayer: zombie.targetsPlayer === true,
   };

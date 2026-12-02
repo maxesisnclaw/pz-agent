@@ -19,6 +19,7 @@ export const EARLY_DEATH_MS = 10 * 60_000;
 /** This many early deaths in a row roll the version back. */
 export const EARLY_DEATHS_TO_ROLLBACK = 2;
 const MAX_EVOLUTION_LOG = 24;
+const MAX_PENDING_DEATHS = 10;
 
 export interface GateSummary {
   publicPassed: number;
@@ -51,7 +52,7 @@ export interface VersionRecord {
 export interface EvolutionRecord {
   at: string;
   generation: number;
-  outcome: "adopted" | "discarded" | "error" | "skipped";
+  outcome: "adopted" | "discarded" | "error" | "skipped" | "queued" | "noop";
   version: number | null;
   summary: string;
   attempts: number;
@@ -62,12 +63,23 @@ export interface EvolutionRecord {
   outputTokens?: number;
 }
 
+/** A death kept for the next evolution: one alone may be chance, several generations sharing a cause are a gap in the script. */
+export interface PendingDeath {
+  generation: number;
+  at: string;
+  aliveMs: number;
+  version: number;
+  cause: string;
+  deathText: string;
+}
+
 export interface ReflexMeta {
   version: 1;
   activeVersion: number;
   lastGoodVersion: number;
   versions: VersionRecord[];
   evolutions: EvolutionRecord[];
+  pendingDeaths: PendingDeath[];
   updatedAt: string;
 }
 
@@ -75,6 +87,12 @@ export interface RollbackResult {
   from: number;
   to: number;
   reason: string;
+}
+
+export interface ResetResult {
+  from: number;
+  to: number;
+  reverted: boolean;
 }
 
 export interface DeathRecordResult {
@@ -104,7 +122,7 @@ export class ReflexStore {
     private readonly dir: string | null,
     private readonly now: () => number,
   ) {
-    this.data = { version: 1, activeVersion: 0, lastGoodVersion: 0, versions: [builtinRecord()], evolutions: [], updatedAt: nowIso() };
+    this.data = { version: 1, activeVersion: 0, lastGoodVersion: 0, versions: [builtinRecord()], evolutions: [], pendingDeaths: [], updatedAt: nowIso() };
     this.activeText = DEFAULT_SCRIPT_V0;
     this.sources.set(0, DEFAULT_SCRIPT_V0);
   }
@@ -124,7 +142,9 @@ export class ReflexStore {
     if (existsSync(metaFile)) {
       try {
         const parsed = JSON.parse(readFileSync(metaFile, "utf8")) as ReflexMeta;
-        if (parsed.version === 1 && Array.isArray(parsed.versions) && parsed.versions.some((record) => record.version === parsed.activeVersion)) this.data = { ...this.data, ...parsed, evolutions: parsed.evolutions ?? [] };
+        if (parsed.version === 1 && Array.isArray(parsed.versions) && parsed.versions.some((record) => record.version === parsed.activeVersion)) {
+          this.data = { ...this.data, ...parsed, evolutions: parsed.evolutions ?? [], pendingDeaths: Array.isArray(parsed.pendingDeaths) ? parsed.pendingDeaths : [] };
+        }
       } catch {
         // a damaged meta file starts over from the factory version (the history files are still there)
       }
@@ -232,6 +252,8 @@ export class ReflexStore {
     const record: VersionRecord = { version, createdAt: nowIso(), source: "evolved", summary: info.summary, parent: previous.version, generation: info.generation, status: "active", activatedAt: this.now(), earlyDeaths: 0, gate: info.gate };
     this.data.versions.push(record);
     this.data.activeVersion = version;
+    // the deaths that motivated this version are answered by it; they do not carry over to the next one
+    this.data.pendingDeaths = [];
     this.persist();
     return record;
   }
@@ -253,6 +275,8 @@ export class ReflexStore {
     back.activatedAt = this.now();
     this.data.activeVersion = back.version;
     this.data.lastGoodVersion = back.version === 0 ? 0 : this.goodBelow(back.version);
+    // a reverted version's deaths must not be handed to the next evolution of a different version
+    this.data.pendingDeaths = [];
     this.activeText = text;
     if (this.dir) writeAtomic(join(this.dir, "active.js"), text);
     this.persist();
@@ -280,5 +304,51 @@ export class ReflexStore {
     this.data.evolutions.push(record);
     if (this.data.evolutions.length > MAX_EVOLUTION_LOG) this.data.evolutions.splice(0, this.data.evolutions.length - MAX_EVOLUTION_LOG);
     this.persist();
+  }
+
+  // ---- the deaths waiting for the next evolution ---------------------------------------------------------------------------
+
+  /** The deaths recorded against the live version, oldest first. */
+  pendingDeaths(): PendingDeath[] {
+    return this.data.pendingDeaths.map((entry) => ({ ...entry }));
+  }
+
+  /** Append one death for the next evolution: only the live version's, at most the last ten. */
+  recordPendingDeath(entry: PendingDeath): void {
+    const kept = this.data.pendingDeaths.filter((candidate) => candidate.version === this.data.activeVersion);
+    if (entry.version === this.data.activeVersion) kept.push({ ...entry });
+    this.data.pendingDeaths = kept.slice(-MAX_PENDING_DEATHS);
+    this.persist();
+  }
+
+  /** Drop everything queued (a version went live, was reverted, or the model said no change is needed). */
+  clearPendingDeaths(): void {
+    if (this.data.pendingDeaths.length === 0) return;
+    this.data.pendingDeaths = [];
+    this.persist();
+  }
+
+  /** Put the factory script back as the live version, whatever is live now; every archived version stays on disk. */
+  resetToBuiltin(reason: string): ResetResult {
+    const from = this.active;
+    if (from.version > 0) {
+      from.status = "reverted";
+      from.revertedAt = nowIso();
+      from.revertReason = reason;
+    }
+    const zero = this.record(0) ?? builtinRecord();
+    zero.status = "active";
+    zero.earlyDeaths = 0;
+    zero.activatedAt = this.now();
+    this.data.activeVersion = 0;
+    this.data.lastGoodVersion = 0;
+    this.data.pendingDeaths = [];
+    this.activeText = DEFAULT_SCRIPT_V0;
+    if (this.dir) {
+      writeAtomic(join(this.dir, "history", "v0.js"), DEFAULT_SCRIPT_V0);
+      writeAtomic(join(this.dir, "active.js"), DEFAULT_SCRIPT_V0);
+    }
+    this.persist();
+    return { from: from.version, to: 0, reverted: from.version > 0 };
   }
 }

@@ -13,7 +13,7 @@ import { silentLog, type LogFn } from "../infra";
 import type { LlmConfig } from "../llm";
 import { gateSummary, holdoutFeedback, publicFeedback, runGate, type GateReport } from "./gate";
 import type { ReflexRuntime } from "./runtime";
-import type { EvolutionRecord, GateSummary, ReflexStore } from "./store";
+import type { EvolutionRecord, GateSummary, PendingDeath, ReflexStore, VersionRecord } from "./store";
 
 export const EVOLVE_RETRIES = 2;
 const LLM_TIMEOUT_MS = 12 * 60_000;
@@ -111,7 +111,13 @@ null = 不介入。罗盘方向只能是 N NE E SE S SW W NW。peel_retreat 不�
 
 【验证】你的脚本会先过 12 个离线 4Hz 仿真场景：公开的 8 个失败时我会把回放给你，留出的 4 个只会告诉你「第几类泛化失稳」，不会给细节。所以要做通用的防御改进，不要针对某个场景写死坐标或常量，也不要在代码里写场景编号。必须保留原脚本已经正确的行为（流血先拉开再包扎、导航遇怪群转向、换备用武器、隔墙怪不误逃、空闲期平滑长段巡视等），只在死因暴露的缺口上改进。
 
-【输出格式】先一行「摘要：」后面用一句大白话（不超过 40 个字，不出现代码术语）说这次改了什么；再给一个 \`\`\`js 代码块，里面是完整的新脚本（不是补丁），不要写代码块以外的解释。`;
+【改之前先想清楚】
+1. 只改跨多代重复出现的共同反射缺口：同一种机制在这批阵亡里出现过至少两次才值得动；单次偶发（随机刷怪、运气差、L2 选错地点）不要为它堆特例。
+2. 如果几代死因各不相同，或者根因在 L2 战略（计划本身在冒险、去了不该去的地方）而不是 4Hz 反射，就不要改代码：只输出一行「结论：无需修改」，再输出一行「摘要：」用大白话说明为什么。
+3. 严禁为了塞进字数而压行、去掉缩进、用两字母缩写命名、把多个函数揉成一行。静态门禁红线：单行 ≤ 280 字符、每行分号 ≤ 6、函数 ≤ 28 个、函数名 ≥ 3 个字符、不许把变量名批量缩成 1-2 个字母。要改大就删掉过时的分支或合并真正重复的逻辑，不要混淆压缩。
+4. 下面会给出最近几版的变化与回滚原因：刚被回滚掉的改法不要再改回来，也不要在这两个方向之间来回横跳。
+
+【输出格式】先一行「摘要：」后面用一句大白话（不超过 40 个字，不出现代码术语）说这次改了什么；再给一个 \`\`\`js 代码块，里面是完整的新脚本（不是补丁），不要写代码块以外的解释。如果结论是无需修改，就只输出「结论：无需修改」和一行「摘要：…」，不要给代码块。`;
 
 export interface EvolveInput {
   generation: number;
@@ -119,27 +125,51 @@ export interface EvolveInput {
   cause: string;
   /** The death report: numbers, the last 60 s of telemetry, the last actions (see `deathFactsText`). */
   deathText: string;
+  /** This very death rolled the live version back: let the rolled-back version gather fresh samples first. */
+  rolledBack?: boolean;
+  /** How long the life lasted (the generation's age at death). */
+  aliveMs: number;
 }
 
-export function evolutionPrompt(input: EvolveInput, activeSource: string, version: number): string {
-  return [
-    `第 ${input.generation} 代刚刚阵亡。死因（引擎记录的事实）：${input.cause}`,
-    "",
-    "下面是真实的死亡尸检（最后 60 秒的精炼事件时间线，只引用它能证明的事实）：",
-    input.deathText,
-    "",
-    `当前正在运行的反射脚本（v${version}）：`,
-    "```js",
-    activeSource.trimEnd(),
-    "```",
-    "",
-    "请做通用的防御改进：找出这次死亡里脚本本可以更早、更稳处理的缺口，改进它；不要针对单个场景写死常量。输出完整的新脚本。",
-  ].join("\n");
+/** Each death alone may be chance; several generations sharing a cause are a gap in the script. */
+export const EVOLVE_MIN_DEATHS = 3;
+
+export interface EvolutionContext {
+  /** Every death in this batch, oldest first. */
+  deaths?: PendingDeath[];
+  /** The version changes so far (adopted and reverted ones carry their summary and reason). */
+  history?: VersionRecord[];
+}
+
+export function evolutionPrompt(input: EvolveInput, activeSource: string, version: number, context: EvolutionContext = {}): string {
+  const deaths = context.deaths && context.deaths.length > 0
+    ? context.deaths
+    : [{ generation: input.generation, at: new Date(0).toISOString(), aliveMs: input.aliveMs, version, cause: input.cause, deathText: input.deathText }];
+  const lines: string[] = [`这批攒下了 ${deaths.length} 代阵亡（都跑在这份脚本上），先找它们的共同点：`, ""];
+  for (const death of deaths) {
+    lines.push(`第 ${death.generation} 代（存活 ${Math.round(death.aliveMs / 1000)} 秒，当时运行 v${death.version}）：死因（引擎记录的事实）—— ${death.cause}`);
+    lines.push(death.deathText);
+    lines.push("");
+  }
+  const history = (context.history ?? []).filter((record) => record.version > 0).slice(-5);
+  if (history.length > 0) {
+    lines.push("最近 5 条版本变更历史（已采纳与已回滚；回滚掉的改法不要再改回来，也不要来回横跳）：");
+    for (const record of history) {
+      const state = record.status === "reverted" ? `已回滚${record.revertReason ? `（${record.revertReason}）` : ""}` : record.status === "active" ? "当前在用" : "已采纳";
+      lines.push(`- v${record.version} ${state}：${record.summary}`);
+    }
+    lines.push("");
+  }
+  lines.push(`当前正在运行的反射脚本（v${version}）：`, "```js", activeSource.trimEnd(), "```", "");
+  lines.push("请先判断这几代死亡有没有共同反射缺口：有就做通用改进；没有（死因各异，或根因在 L2 战略）就只输出「结论：无需修改」。不要针对单个场景写死常量。");
+  return lines.join("\n");
 }
 
 export interface ParsedReply {
   code: string | null;
   summary: string;
+  /** The model judged the deaths not a 4 Hz gap and asked for no change. */
+  noop: boolean;
 }
 
 /** The script (the last fenced block that defines `reflex`) and the one-line summary out of a model reply. */
@@ -148,11 +178,13 @@ export function parseReply(text: string): ParsedReply {
   const code = [...blocks].reverse().find((block) => /function\s+reflex\s*\(/.test(block)) ?? blocks.at(-1) ?? null;
   const line = /(?:^|\n)\s*(?:\*\*)?(?:摘要|SUMMARY|Summary)(?:\*\*)?\s*[:：]\s*(.+)/.exec(text);
   const summary = (line?.[1] ?? "").replace(/[*`]/g, "").trim().slice(0, 80);
-  return { code: code ? code.trim() + "\n" : null, summary };
+  const explicit = /结论\s*[:：]\s*无需修改/.test(text);
+  const prose = code === null && /(?:无需修改|不需要修改|无需改动)/.test(text);
+  return { code: code ? code.trim() + "\n" : null, summary, noop: explicit || prose };
 }
 
 export interface EvolutionOutcome {
-  outcome: "adopted" | "discarded" | "error" | "skipped";
+  outcome: "adopted" | "discarded" | "error" | "skipped" | "queued" | "noop";
   version: number | null;
   summary: string;
   attempts: number;
@@ -167,6 +199,8 @@ export interface EvolverOptions {
   llm: ReflexLlm | null;
   /** `PZ_REFLEX_EVOLVE`: false switches the automatic evolution off. */
   enabled?: boolean;
+  /** How many deaths of the live version gather before one evolution run (default `EVOLVE_MIN_DEATHS`). */
+  minDeaths?: number;
   log?: LogFn;
   now?: () => number;
   gate?: (code: string) => GateReport;
@@ -183,12 +217,14 @@ export class ReflexEvolver {
   private readonly now: () => number;
   private readonly gate: (code: string) => GateReport;
   private readonly enabled: boolean;
+  private readonly minDeaths: number;
 
   constructor(private readonly options: EvolverOptions) {
     this.log = options.log ?? silentLog;
     this.now = options.now ?? (() => Date.now());
     this.gate = options.gate ?? runGate;
     this.enabled = options.enabled ?? true;
+    this.minDeaths = Math.max(1, Math.floor(options.minDeaths ?? EVOLVE_MIN_DEATHS));
   }
 
   get evolving(): boolean {
@@ -204,20 +240,36 @@ export class ReflexEvolver {
   }
 
   /**
-   * Fire and forget: returns the running promise, but nothing may await it on the respawn path. Single flight — a death that comes
-   * while an evolution is still running is recorded as skipped and the running one carries on.
+   * Fire and forget: returns the running promise, but nothing may await it on the respawn path. Deaths of the live version queue up
+   * and only a full batch (default three generations) is analysed once; a death that comes while an evolution is still running is
+   * queued and the running one carries on.
    */
   evolveAfterDeath(input: EvolveInput): Promise<EvolutionOutcome> {
     if (!this.isEnabled) {
       return Promise.resolve({ outcome: "skipped", version: null, summary: "", attempts: 0, reason: this.enabled ? "no model" : "PZ_REFLEX_EVOLVE is off", gate: null });
     }
+    if (input.rolledBack === true) {
+      const skipped: EvolutionOutcome = { outcome: "skipped", version: null, summary: "", attempts: 0, reason: "这一代刚触发自动回滚，先让回滚后的版本重新攒样本", gate: null };
+      this.record(input.generation, skipped, 0);
+      this.log("reflex_evolve_skipped", { generation: input.generation, reason: "rolled_back" });
+      return Promise.resolve(skipped);
+    }
+    const store = this.options.store;
+    store.recordPendingDeath({ generation: input.generation, at: new Date(this.now()).toISOString(), aliveMs: input.aliveMs, version: store.activeVersion, cause: input.cause, deathText: input.deathText });
+    const pending = store.pendingDeaths();
+    if (pending.length < this.minDeaths) {
+      const queued: EvolutionOutcome = { outcome: "queued", version: null, summary: "", attempts: 0, reason: `已记录 ${pending.length}/${this.minDeaths} 代阵亡，攒满后一起分析共同死因`, gate: null };
+      this.record(input.generation, queued, 0);
+      this.log("reflex_evolve_queued", { generation: input.generation, pending: pending.length, minDeaths: this.minDeaths });
+      return Promise.resolve(queued);
+    }
     if (this.running) {
       this.log("reflex_evolve_busy", { generation: input.generation });
-      const skipped: EvolutionOutcome = { outcome: "skipped", version: null, summary: "", attempts: 0, reason: "上一次进化还在进行", gate: null };
+      const skipped: EvolutionOutcome = { outcome: "skipped", version: null, summary: "", attempts: 0, reason: "上一次进化还在进行（这一次的阵亡已经入队）", gate: null };
       this.record(input.generation, skipped, 0);
       return Promise.resolve(skipped);
     }
-    const run = this.run(input).finally(() => {
+    const run = this.run(input, pending).finally(() => {
       this.running = null;
     });
     this.running = run;
@@ -239,17 +291,17 @@ export class ReflexEvolver {
     });
   }
 
-  private async run(input: EvolveInput): Promise<EvolutionOutcome> {
+  private async run(input: EvolveInput, batch: PendingDeath[]): Promise<EvolutionOutcome> {
     const { store, runtime, llm } = this.options;
     const started = this.now();
     const baseVersion = store.activeVersion;
     const baseSource = store.activeSource();
-    const messages: ReflexLlmRequest["messages"] = [{ role: "user", content: evolutionPrompt(input, baseSource, baseVersion) }];
+    const messages: ReflexLlmRequest["messages"] = [{ role: "user", content: evolutionPrompt(input, baseSource, baseVersion, { deaths: batch, history: store.versions() }) }];
     const usage = { input: 0, output: 0 };
     let attempts = 0;
     let lastReport: GateReport | null = null;
     let reason = "没有拿到可用的脚本";
-    this.log("reflex_evolve_begin", { generation: input.generation, baseVersion });
+    this.log("reflex_evolve_begin", { generation: input.generation, baseVersion, deaths: batch.length });
     try {
       for (let attempt = 0; attempt <= EVOLVE_RETRIES; attempt++) {
         attempts += 1;
@@ -258,9 +310,17 @@ export class ReflexEvolver {
         usage.output += reply.usage.output;
         this.options.onUsage?.(reply.usage);
         const parsed = parseReply(reply.text);
+        if (parsed.noop) {
+          store.clearPendingDeaths();
+          const summary = parsed.summary || "这几代死因没有共同的反射缺口，不改脚本";
+          const outcome: EvolutionOutcome = { outcome: "noop", version: null, summary, attempts, reason: summary, gate: null };
+          this.record(input.generation, outcome, this.now() - started, usage);
+          this.log("reflex_evolve_noop", { generation: input.generation, summary });
+          return outcome;
+        }
         if (!parsed.code) {
           reason = "回复里没有 ```js 代码块";
-          messages.push({ role: "assistant", content: reply.text }, { role: "user", content: "回复里没有找到 ```js 代码块。请只输出「摘要：…」一行和一个包含完整脚本的 ```js 代码块。" });
+          messages.push({ role: "assistant", content: reply.text }, { role: "user", content: "回复里没有找到 ```js 代码块。请只输出「摘要：…」一行和一个包含完整脚本的 ```js 代码块；如果确实不需要改，只输出「结论：无需修改」和「摘要：…」。" });
           continue;
         }
         const report = this.gate(parsed.code);
@@ -284,6 +344,8 @@ export class ReflexEvolver {
           { role: "user", content: `你的脚本没有通过验证门禁（${gateSummary(report)}）。\n\n${feedback}\n\n请修正并输出完整的新脚本（同样的输出格式）。不要针对上面的单个场景写死常量。` },
         );
       }
+      // the batch was analysed and found no passable fix: those deaths are answered, do not hand them to the next run
+      store.clearPendingDeaths();
       const outcome: EvolutionOutcome = { outcome: "discarded", version: null, summary: "", attempts, reason: `草稿没有通过门禁，已丢弃，原版继续运行（${reason}）`, gate: lastReport };
       this.record(input.generation, outcome, this.now() - started, usage);
       this.log("reflex_evolve_discarded", { attempts, reason });

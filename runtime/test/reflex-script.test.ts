@@ -650,7 +650,7 @@ describe("the evolver: asynchronous, single flight, gated", () => {
   }
   const reply = (code: string, summary = "遇到成群的怪更早拉开距离") => `摘要：${summary}\n\n\`\`\`js\n${code}\n\`\`\``;
   const GOOD = `${DEFAULT_SCRIPT_V0}\n// evolved: keeps v0's behaviour\n`;
-  const input = { generation: 5, cause: "倒下时 3 只僵尸在 4 格内（最近 1.1 米），身体 0%，流血 2 处", deathText: "代：第 5 代\n死因：被围住\nT-3.0s 身体 40% 流血 2 处 最近僵尸 1.1 米" };
+  const input = { generation: 5, aliveMs: 180_000, cause: "倒下时 3 只僵尸在 4 格内（最近 1.1 米），身体 0%，流血 2 处", deathText: "代：第 5 代\n死因：被围住\nT-3.0s 身体 40% 流血 2 处 最近僵尸 1.1 米" };
 
   test("a good candidate on the first try: gated 12/12, committed as v1, hot-loaded, announced, logged; the main caller never waits for it", async () => {
     const store = ReflexStore.open(null);
@@ -659,7 +659,7 @@ describe("the evolver: asynchronous, single flight, gated", () => {
     model.hold();
     const adoptedEvents: Array<{ version: number; summary: string; generation: number }> = [];
     const usage: number[] = [];
-    const evolver = new ReflexEvolver({ store, runtime, llm: model.llm, onAdopted: (event) => adoptedEvents.push(event), onUsage: (u) => usage.push(u.output) });
+    const evolver = new ReflexEvolver({ store, runtime, minDeaths: 1, llm: model.llm, onAdopted: (event) => adoptedEvents.push(event), onUsage: (u) => usage.push(u.output) });
     const started = evolver.evolveAfterDeath(input);
     expect(evolver.evolving).toBe(true); // returned at once, the model call still open
     await sleep(5);
@@ -696,7 +696,7 @@ describe("the evolver: asynchronous, single flight, gated", () => {
     const store = ReflexStore.open(null);
     const runtime = new ReflexRuntime({ store });
     const model = fakeLlm([reply(SILENT_SCRIPT, "什么也不做"), reply(SILENT_SCRIPT, "还是什么也不做"), reply(GOOD, "第三次改好了")]);
-    const evolver = new ReflexEvolver({ store, runtime, llm: model.llm });
+    const evolver = new ReflexEvolver({ store, runtime, minDeaths: 1, llm: model.llm });
     const outcome = await evolver.evolveAfterDeath(input);
     expect(outcome).toMatchObject({ outcome: "adopted", attempts: 3, version: 1, summary: "第三次改好了" });
     expect(model.requests).toHaveLength(3);
@@ -713,7 +713,7 @@ describe("the evolver: asynchronous, single flight, gated", () => {
     const overfit = DEFAULT_SCRIPT_V0.replace("if (snap.endurance < 0.25 && threats.length > 0 && near < 6) return peel(snap, mem, threats);", "");
     expect(overfit).not.toBe(DEFAULT_SCRIPT_V0); // the rule is really cut out (a replace that matched nothing would hand v0 back, 12/12)
     const model = fakeLlm([reply(overfit, "只对公开题有效"), reply(GOOD)]);
-    const evolver = new ReflexEvolver({ store, runtime, llm: model.llm });
+    const evolver = new ReflexEvolver({ store, runtime, minDeaths: 1, llm: model.llm });
     const outcome = await evolver.evolveAfterDeath(input);
     expect(outcome).toMatchObject({ outcome: "adopted", attempts: 2 });
     const feedback = model.requests[1]!.messages.at(-1)!.content;
@@ -729,7 +729,7 @@ describe("the evolver: asynchronous, single flight, gated", () => {
       const store = ReflexStore.open(dir);
       const runtime = new ReflexRuntime({ store });
       const model = fakeLlm([reply(SILENT_SCRIPT)]);
-      const evolver = new ReflexEvolver({ store, runtime, llm: model.llm });
+      const evolver = new ReflexEvolver({ store, runtime, minDeaths: 1, llm: model.llm });
       const outcome = await evolver.evolveAfterDeath(input);
       expect(outcome.outcome).toBe("discarded");
       expect(outcome.attempts).toBe(3);
@@ -748,18 +748,18 @@ describe("the evolver: asynchronous, single flight, gated", () => {
   test("a model that errors out, answers with no code, or an evolver that is switched off, changes nothing", async () => {
     const store = ReflexStore.open(null);
     const runtime = new ReflexRuntime({ store });
-    const broken = new ReflexEvolver({ store, runtime, llm: async () => { throw new Error("HTTP 502"); } });
+    const broken = new ReflexEvolver({ store, runtime, minDeaths: 1, llm: async () => { throw new Error("HTTP 502"); } });
     expect(await broken.evolveAfterDeath(input)).toMatchObject({ outcome: "error" });
     expect(store.activeVersion).toBe(0);
     const prose = fakeLlm(["我觉得脚本很好，不用改。"]);
-    const noCode = new ReflexEvolver({ store, runtime, llm: prose.llm });
+    const noCode = new ReflexEvolver({ store, runtime, minDeaths: 1, llm: prose.llm });
     expect(await noCode.evolveAfterDeath(input)).toMatchObject({ outcome: "discarded", attempts: 3 });
     const never = fakeLlm([reply(GOOD)]);
-    const off = new ReflexEvolver({ store, runtime, llm: never.llm, enabled: false });
+    const off = new ReflexEvolver({ store, runtime, minDeaths: 1, llm: never.llm, enabled: false });
     expect(await off.evolveAfterDeath(input)).toMatchObject({ outcome: "skipped" });
     expect(never.requests).toHaveLength(0);
     expect(off.isEnabled).toBe(false);
-    const offline = new ReflexEvolver({ store, runtime, llm: null });
+    const offline = new ReflexEvolver({ store, runtime, minDeaths: 1, llm: null });
     expect(await offline.evolveAfterDeath(input)).toMatchObject({ outcome: "skipped" });
   });
 
@@ -773,7 +773,7 @@ describe("the evolver: asynchronous, single flight, gated", () => {
 
   test("the prompt is built from the real death and the live script, without a word of the held-out set", () => {
     const prompt = evolutionPrompt(input, "function reflex(snap, mem) { return null; }", 3);
-    expect(prompt).toContain("第 5 代刚刚阵亡");
+    expect(prompt).toContain("第 5 代（存活 180 秒");
     expect(prompt).toContain("v3");
     expect(prompt).not.toMatch(/H[1-4]/);
     expect(EVOLVER_SYSTEM).not.toMatch(/\bH[1-4]\b/);
@@ -788,8 +788,8 @@ describe("the death flow: counted against the live version, rolled back on the s
     const ledger = new EvolutionLedger(null);
     ledger.advanceGeneration(5);
     const model: ReflexLlm = async () => ({ text: `摘要：遇到成群的怪更早拉开距离\n\`\`\`js\n${DEFAULT_SCRIPT_V0}\n// v1\n\`\`\``, usage: { input: 1, output: 1, cacheRead: 0 }, ms: 1 });
-    const evolver = new ReflexEvolver({ store, runtime, llm: model, now: () => clock.now, onAdopted: ({ version, summary, generation }) => ledger.addReflexEvent({ generation, kind: "adopted", version, summary }) });
-    await evolver.evolveAfterDeath({ generation: 5, cause: "围住", deathText: "x" });
+    const evolver = new ReflexEvolver({ store, runtime, minDeaths: 1, llm: model, now: () => clock.now, onAdopted: ({ version, summary, generation }) => ledger.addReflexEvent({ generation, kind: "adopted", version, summary }) });
+    await evolver.evolveAfterDeath({ generation: 5, aliveMs: 60_000, cause: "围住", deathText: "x" });
     expect(runtime.version).toBe(1);
     expect(ledger.view().reflex).toBe("应急反应更新（第 5 代教训）：遇到成群的怪更早拉开距离");
     expect(JSON.parse(JSON.stringify(ledger.state)).reflex).toHaveLength(1);
@@ -823,7 +823,7 @@ describe("the control surface: status, GET /control/reflex, POST /control/reflex
     const rig = makeRig();
     const store = ReflexStore.open(null);
     const runtime = new ReflexRuntime({ store });
-    const evolver = new ReflexEvolver({ store, runtime, llm: null });
+    const evolver = new ReflexEvolver({ store, runtime, minDeaths: 1, llm: null });
     const surface = new ReflexSurface(runtime, evolver);
     const brain = { status: () => ({}) as never, kick: () => undefined, requestCompactWhenSafe: () => ({}) as never };
     const handle = createControlHandler({ token: "tok", engine: rig.engine, brain, policy: rig.policy, events: rig.events, alerts: new AlertLog(), ...(withSurface ? { reflex: surface } : {}) });

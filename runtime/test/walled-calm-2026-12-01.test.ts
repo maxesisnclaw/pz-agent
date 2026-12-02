@@ -51,17 +51,31 @@ describe("same-building zombie behind an inner wall / shut inner door", () => {
   });
 });
 
-describe("the bridge's pocket is the authority on walled", () => {
-  test("pocket.walled = 1 and the zombie missing from pocket.zombies -> walled; listed or out of range -> not", async () => {
-    const state = await stateWith([{ id: 3, distance: 3, visible: true, meleeReachable: true, sameBuilding: true }, { id: 4, distance: 20, visible: true, meleeReachable: true, sameBuilding: true }]);
-    const walledCtl = await withPocket(pocket({ walled: 1 }));
-    const snap = snapOf(state, walledCtl);
-    expect(snap.zombies.find((z) => z.id === 3)?.walled).toBe(true);
-    expect(snap.zombies.find((z) => z.id === 4)?.walled).toBe(false); // outside the 15-tile scan
-    const listed = await withPocket(pocket({ walled: 1, tracked: 1, standing: 1, zombies: [{ id: 3, x: 0, y: 0, dist: 3, prone: false }] }));
-    expect(snapOf(state, listed).zombies.find((z) => z.id === 3)?.walled).toBe(false);
-    expect(snapOf(state, await withPocket(pocket())).zombies.find((z) => z.id === 3)?.walled).toBe(false); // walled = 0: no verdict
-    expect(snapOf(state, null).zombies.find((z) => z.id === 3)?.walled).toBe(false);
+describe("a stale or cross-field pocket never marks a live zombie as walled", () => {
+  const open = { id: 3, distance: 3, visible: true, meleeReachable: true, sameBuilding: true, targetsPlayer: true };
+
+  test("pocket { tracked: 0, walled: 1, zombies: [] } left over from the last life does not blind the reflex", async () => {
+    const state = await stateWith([open]);
+    const snap = snapOf(state, await withPocket(pocket({ walled: 1, zombies: [] })));
+    expect(snap.zombies[0]?.walled).toBe(false);
+    expect(snap.zombiesReachable).toBe(1);
+    expect(snap.nearestAnyDist).toBe(3);
+  });
+
+  test("pocket ids from another field (zombieId vs getID) never line up, so a mismatched list changes nothing", async () => {
+    const state = await stateWith([open]);
+    const foreign = await withPocket(pocket({ walled: 1, tracked: 1, standing: 1, zombies: [{ id: 300000003, x: 0, y: 0, dist: 3, prone: false }] }));
+    const snap = snapOf(state, foreign);
+    expect(snap.zombies[0]?.walled).toBe(false);
+    expect(snap.zombiesReachable).toBe(1);
+  });
+
+  test("a 4 Hz script still reacts to it: no walled verdict, the pocket is untouched by the snapshot", async () => {
+    const state = await stateWith([open]);
+    const stale = await withPocket(pocket({ walled: 1, zombies: [] }));
+    const guard = scriptedReflex(`function reflex(snap, mem) {\n  if (snap.zombiesReachable > 0) return { type: "combat", stance: "clear_pocket" };\n  return null;\n}\nfunction dmn(snap, mem) { return null; }\n`);
+    expect(guard.tickReflex(snapOf(state, stale)).action).toMatchObject({ type: "combat", stance: "clear_pocket" });
+    expect(stale.pocket?.walled).toBe(1); // the snapshot only reads it
   });
 });
 
