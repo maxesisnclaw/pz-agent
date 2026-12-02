@@ -152,6 +152,12 @@ final class Edges {
             if (window.isBarricaded()) {
                 return WINDOW_BLOCKED;
             }
+            // 0.7.4: a smashed window whose glass is still in the frame is never a way through — climbing it cuts the
+            // hands and legs open (the engine's own IsoPlayer.updateFootInjuries / the climb's glass damage). Clearing the
+            // glass (the game's RemoveGlass interaction) makes it climbable, not the smash itself.
+            if (window.isSmashed() && !window.isGlassRemoved()) {
+                return WINDOW_BLOCKED;
+            }
             if (window.canClimbThrough(actor)) {
                 return WINDOW_CLIMB;
             }

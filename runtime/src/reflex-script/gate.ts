@@ -227,6 +227,8 @@ export function makeSnapshot(w: World): ReflexSnapshot {
     bleeding: w.bleedOn ? 1 : 0,
     bleedingRate: w.bleedOn ? sc.bleed : 0,
     endurance: sc.endurance,
+    fatigue: 0,
+    overweight: false,
     panic: 0,
     hasBandage: w.hasBandage,
     weaponBroken: w.weaponBroken,

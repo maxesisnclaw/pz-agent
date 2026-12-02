@@ -272,6 +272,12 @@ public final class WorldDoors {
         json.put("locked", isLocked(object));
         json.put("barricaded", isBarricaded(object));
         json.put("climbable", isClimbable(object));
+        // 0.7.4: a smashed window whose glass is still in the frame is no way through (climbing it cuts the body open):
+        // the runtime refuses a `climb_window` order on it and asks for the glass to be cleared first.
+        if (object instanceof IsoWindow window) {
+            json.put("smashed", window.isSmashed());
+            json.put("glassRemoved", window.isGlassRemoved());
+        }
         json.put("exterior", exteriorOf(object, sides));
         json.put("insideSquare", sides.inside() == null ? null : xyz(sides.inside()));
         json.put("hasCurtain", curtain != null || doorHasCurtain(object));

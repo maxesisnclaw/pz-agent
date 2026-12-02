@@ -181,6 +181,9 @@ export function buildSnapshot(input: SnapshotInput): ReflexSnapshot {
     bleeding,
     bleedingRate: bleedingRateOf(state),
     endurance: round2(state.endurance ?? 1),
+    fatigue: round2(state.fatigue ?? 0),
+    // bridge 0.7.4: over the pack's limit — the body is slow and cannot fight a fresh zombie
+    overweight: state.maxWeight > 0 && state.inventoryWeight > state.maxWeight,
     panic: round2(state.stress ?? 0),
     hasBandage: input.hasBandage,
     // nothing usable in the hands (worn to nothing, a gun, or bare hands): the plan's fights equip the best carried melee weapon first

@@ -427,6 +427,13 @@ export const isSurplusLoot = (item: GameItem): boolean =>
   !item.equipped && !item.favorite && item.weight >= 0.3 && item.food === undefined && item.fluid === undefined && item.medical === undefined && item.weapon === undefined && item.clothing === undefined && item.bag === undefined && item.drainable === undefined && item.book === undefined;
 
 /**
+ * Bridge 0.7.4: shoes at condition 0 are bare feet to the engine (`IsoPlayer.updateFootInjuries`) — walking outdoors or over
+ * broken glass keeps cutting them. Putting such a pair on is worse than keeping the slot; an older bridge sends no condition
+ * and is never called worn out.
+ */
+const isWornOutShoes = (item: GameItem): boolean => /^shoe|boot/i.test(item.clothing?.bodyLocation ?? "") && (item.clothing?.condition ?? 1) <= 0;
+
+/**
  * What the character is missing and has in the pack: a garment for a body slot nothing is worn on, a bag when it has none
  * (or a clearly bigger one than the one on its back). Items already tried are not tried again.
  */
@@ -436,7 +443,7 @@ export function pickWearable(state: Pick<PlayerState, "backBag">, items: GameIte
   const wornBag = worn.find((item) => item.bag?.canBeEquipped);
   // prescription glasses blur the picture of a character who is not short-sighted: never put on automatically
   const carried = items.filter((item) => !item.equipped && !tried.has(item.id) && !isPrescriptionGlasses(item));
-  const garment = carried.find((item) => item.clothing?.bodyLocation && !slots.has(item.clothing.bodyLocation) && item.bag === undefined);
+  const garment = carried.find((item) => item.clothing?.bodyLocation && !slots.has(item.clothing.bodyLocation) && item.bag === undefined && !isWornOutShoes(item));
   if (garment) return garment;
   const bags = carried.filter((item) => item.bag?.canBeEquipped).sort((a, b) => (b.bag?.capacity ?? 0) - (a.bag?.capacity ?? 0));
   const best = bags[0];
@@ -1428,6 +1435,35 @@ export class DagExecutor {
 
 
   /**
+   * Bridge 0.7.4: with a standing zombie in the room — same floor, same building, no wall and no shut door between — a
+   * station-keeping step (looting a cupboard, reading, the washing machine, a bed) is refused before it starts, instead of
+   * standing next to the box with the character's back to it. The rule: within 6 tiles, or hunting the character within 7.
+   * Null = nothing in the way.
+   */
+  private deskWorkBlocked(state: PlayerState): { event: DagEvent; note: string } | null {
+    if (state.isOutside) return null;
+    const near = zombiesWithin(state, 7).filter((zombie) => zombie.knockedDown !== true && zombie.sameBuilding !== false && !isShutOut(state, zombie));
+    const inTheWay = near.filter((zombie) => zombie.distance <= 6 || (zombie.targetsPlayer === true && zombie.distance <= 7));
+    if (inTheWay.length === 0) return null;
+    const nearest = Math.min(...inTheWay.map((zombie) => zombie.distance));
+    const hunting = inTheWay.some((zombie) => zombie.targetsPlayer === true);
+    return {
+      event: hunting ? "zombie_1" : "spotted",
+      note: `屋里 ${nearest.toFixed(1)} 格内还有 ${inTheWay.length} 只站着的僵尸（同栋、没隔墙），先清干净或拉开再翻东西/站桩`,
+    };
+  }
+
+  /** {@link deskWorkBlocked} against the latest `/state`; null when there is nothing in the way or no state at all. */
+  private async deskWorkGuard(): Promise<ActionOutcome | null> {
+    const state = await this.bridge.state().catch(() => null);
+    if (!state) return null;
+    const blocked = this.deskWorkBlocked(state);
+    if (!blocked) return null;
+    this.log("plan_desk_work_blocked", { event: blocked.event, note: blocked.note });
+    return { ok: false, event: blocked.event, code: "zombie_in_the_room", note: blocked.note };
+  }
+
+  /**
    * A standing zombie that can come at the character from within `radius`: one that hunts it (or is closer than 3.5 tiles whatever it is doing),
    * is not on the ground and is not shut out behind a wall or a shut door. (`meleeReachable` is not the test: it only says a blow at the zombie's
    * square would land, which is inside the weapon's 1.25 tiles - a hunter 6 tiles off is the one a dressing has to be done away from.)
@@ -1502,8 +1538,11 @@ export class DagExecutor {
         return this.door(action, signal);
       case "climb_window":
         return this.climbWindow(action.key, signal, action.into);
-      case "loot_nearby":
-        return this.lootNearby(action, signal);
+      case "loot_nearby": {
+        // bridge 0.7.4: never start going through a box with a standing zombie in the same room behind us
+        const blocked = await this.deskWorkGuard();
+        return blocked ?? this.lootNearby(action, signal);
+      }
       case "store_loot":
         return this.storeLoot(action, signal);
       case "bandage":
@@ -1512,8 +1551,16 @@ export class DagExecutor {
         return this.sleep(action.bedKey, signal);
       case "wait":
         return this.wait(action, signal);
-      case "interact":
+      case "interact": {
+        // bridge 0.7.4: a station-keeping menu entry (a cupboard, a book, a washing machine) is refused with a standing zombie
+        // in the same room; a dressing, a door and a quick wear / equip are not that (the first two have their own rules, and a
+        // wear is over in under two seconds with the step's own zombie branch on it)
+        if (!isDressingStep(action) && !/^(toggleDoor|OpenDoor|CloseDoor|ISOpenCloseDoor)|Wear|Equip/i.test(action.fn)) {
+          const blocked = await this.deskWorkGuard();
+          if (blocked) return blocked;
+        }
         return this.interact(action, signal, scope);
+      }
       case "craft":
         return this.craft(action, signal);
     }
@@ -2131,6 +2178,11 @@ export class DagExecutor {
     // Which side of the window the character stands on: the walk up to the window changes the coordinates too, so a changed
     // position alone is not a climb. Only the other side of the window (or the other side of the wall, or another floor) is.
     const opening = (await this.bridge.doors(20).catch(() => null))?.doors.find((candidate) => candidate.objectKey === key);
+    // bridge 0.7.4: a smashed window whose glass is still in the frame is no way through — climbing it cuts the body open.
+    // The game's own RemoveGlass interaction clears it; until then the step is refused instead of climbed.
+    if (opening?.smashed === true && opening.glassRemoved !== true) {
+      return { ok: false, event: "blocked", code: "window_glass_in_frame", note: "这扇窗玻璃砸碎了但还留在框上，翻过去会被割伤：先把碎玻璃清掉（RemoveGlass）再翻窗" };
+    }
     const sideOf = (state: Pick<PlayerState, "x" | "y">): number | null => (opening ? ((opening.north ? state.y - opening.y : state.x - opening.x) >= 0 ? 1 : -1) : null);
     const sideBefore = sideOf(before);
     const crossed = (after: PlayerState): boolean => after.z !== before.z || after.isOutside !== before.isOutside || (sideBefore !== null && sideOf(after) !== sideBefore);

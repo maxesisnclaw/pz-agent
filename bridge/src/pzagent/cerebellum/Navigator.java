@@ -14,6 +14,8 @@ import zombie.iso.objects.IsoDoor;
 import zombie.iso.objects.IsoThumpable;
 import zombie.iso.objects.IsoWindow;
 import zombie.iso.objects.IsoWindowFrame;
+import zombie.inventory.InventoryItem;
+import zombie.scripting.objects.ItemBodyLocation;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -138,6 +140,19 @@ final class Navigator {
     private long idxSinceNs;
     private int toggles;
     private long climbUntilNs;
+    /**
+     * 0.7.4: frames left of the look through a door that was just pushed open, standing still at the frame. A shut door hides the
+     * room behind it from {@link Threats}; the moment it swings open the guard can see in, so the body waits out this window
+     * (15 frames at 60 Hz) instead of walking in — and a standing zombie within {@link #DOOR_PEEK_DIST} ends the order as
+     * {@code blocked_by_zombies}.
+     */
+    private int doorPeekFrames;
+    private static final int DOOR_PEEK_FRAMES = 15;
+    private static final float DOOR_PEEK_DIST = 3.5f;
+    /** 0.7.4: no shoes, or shoes worn to condition 0 — what the engine itself counts as bare feet on glass. */
+    private boolean barefoot;
+    /** 0.7.4: the order is a way out of a house (peel_retreat / exit_building): a hazard may be crossed at a price. */
+    private boolean escapeWalk;
     /** 0.7.2: the stuck / stall rules (see StuckWatch). */
     private final StuckWatch watch = new StuckWatch();
     float distanceRemaining;
@@ -167,6 +182,7 @@ final class Navigator {
             reason = why;
         }
         pathLen = 0;
+        doorPeekFrames = 0;
     }
 
     /** The guard of the order (bleeding, zombies ahead) ends the walk: status failed, {@code why} is the reason the thinking layer reads. */
@@ -174,6 +190,7 @@ final class Navigator {
         status = FAILED;
         reason = why;
         pathLen = 0;
+        doorPeekFrames = 0;
     }
 
     /** Unit direction of the leg being walked (the waypoint, else the goal); (0, 0) when none is known yet. */
@@ -209,6 +226,7 @@ final class Navigator {
         pathLen = 0;
         idx = 0;
         blackCount = 0;
+        doorPeekFrames = 0;
     }
 
     boolean active() {
@@ -232,6 +250,9 @@ final class Navigator {
         timeoutMs = (long) Math.max(1000, Math.min(300_000, Intent.num(p, "timeoutMs", 60_000)));
         standoff = (float) Math.max(0, Intent.num(p, "standoff", 1.0));
         verb = in.stance;
+        // 0.7.4: a retreat out of a house may cross glass / a bush at a price; an ordinary walk goes round
+        escapeWalk = Intent.PEEL_RETREAT.equals(in.stance);
+        doorPeekFrames = 0;
         moveId++;
         startedNs = nowNs;
         replans = 0;
@@ -356,6 +377,8 @@ final class Navigator {
         clearance = 0;
         timeoutMs = 30_000;
         verb = Intent.GOTO;
+        escapeWalk = false;
+        doorPeekFrames = 0;
         stairsOk = false;
         goalZ = (int) Math.floor(player.getZ());
         moveId++;
@@ -393,6 +416,9 @@ final class Navigator {
         clearance = 0;
         timeoutMs = 20_000;
         verb = "exit_building";
+        // 0.7.4: a way out of a house is an escape: cut feet beat a bite
+        escapeWalk = true;
+        doorPeekFrames = 0;
         stairsOk = true;
         goalZ = 0;
         moveId++;
@@ -821,6 +847,39 @@ final class Navigator {
         }
     }
 
+    /**
+     * 0.7.4: what stepping onto {@code nb} costs beyond the edge itself. A bare foot takes {@link NavHazard#INF} on broken glass
+     * (the search then goes round: the body never walks a detour of forty tiles either, it simply refuses the tile), a shod one
+     * pays a small detour price, and a bush pays its own. An escape out of a house pays the price instead of refusing.
+     */
+    private float hazardCost(IsoGridSquare nb) {
+        boolean glass = nb.getBrokenGlass() != null;
+        boolean bush = nb.hasBush();
+        if (!glass && !bush) {
+            return 0f;
+        }
+        return NavHazard.tilePenalty(glass, barefoot, bush, escapeWalk);
+    }
+
+    /** 0.7.4: no shoes worn, or the worn pair at condition 0 — the engine's own bare-foot test (`IsoPlayer.updateFootInjuries`). */
+    private static boolean barefoot(IsoPlayer player) {
+        InventoryItem shoes = player.getWornItems() == null ? null : player.getWornItems().getItem(ItemBodyLocation.SHOES);
+        return shoes == null || shoes.getCondition() <= 0;
+    }
+
+    /**
+     * 0.7.4: never run through a bush or a wood — the branches cut. True while the body stands in a bush or a tree, is in trees
+     * ({@code IsoPlayer.isInTrees()}), or the waypoint it is walking to is a bush or a tree.
+     */
+    private boolean noRunHere(IsoPlayer player) {
+        IsoGridSquare here = player.getCurrentSquare();
+        IsoCell cell = IsoWorld.instance == null ? null : IsoWorld.instance.currentCell;
+        IsoGridSquare next = cell != null && idx < pathLen ? squareAt(cell, pathX[idx], pathY[idx], pathZ[idx]) : null;
+        return NavHazard.noRun(player.isInTrees(),
+                here != null && here.hasBush(), here != null && here.HasTree(),
+                next != null && next.hasBush(), next != null && next.HasTree());
+    }
+
     private void noteBlocked(IsoGridSquare a, int kind, int bx, int by) {
         if (blockedSeen.size() >= 12 || (kind != Edges.DOOR_LOCKED && kind != Edges.DOOR_BLOCKED
                 && kind != Edges.WINDOW_BLOCKED && kind != Edges.HOP_LOW)) {
@@ -852,6 +911,7 @@ final class Navigator {
         if (start == null) {
             return fail("player_unloaded");
         }
+        barefoot = barefoot(player);
         sNowNs = System.nanoTime();
         sStartX = start.getX();
         sStartY = start.getY();
@@ -986,6 +1046,12 @@ final class Navigator {
                     if (blacklisted(cx, cy, cz, nx, ny, cz, sNowNs)) {
                         continue;
                     }
+                    // 0.7.4: broken glass under a bare foot / a bush: walk round it (see NavHazard)
+                    float hazard = hazardCost(nb);
+                    if (hazard >= NavHazard.INF) {
+                        continue;
+                    }
+                    cost += hazard;
                 } else {
                     cost = diagonalCost(cell, cur, nb, cx, cy, DX[d], DY[d], player);
                     if (cost >= INF) {
@@ -995,6 +1061,11 @@ final class Navigator {
                     if (blacklisted(cx, cy, cz, nx, ny, cz, sNowNs)) {
                         continue;
                     }
+                    float hazard = hazardCost(nb);
+                    if (hazard >= NavHazard.INF) {
+                        continue;
+                    }
+                    cost += hazard;
                 }
                 if (avoidN > 0 && goalKind == GOAL_OUTSIDE) {
                     cost += avoidCost(nx, ny);
@@ -1161,6 +1232,18 @@ final class Navigator {
             hand.move = false;
             return;
         }
+        // 0.7.4: a door was just pushed open — stand at the frame and look through it before stepping in. The shut door hid
+        // whatever was behind it from the guard; now it can be seen, and a standing one within 3.5 tiles ends the order.
+        if (doorPeekFrames > 0) {
+            doorPeekFrames--;
+            if (threats.nearestStanding <= DOOR_PEEK_DIST) {
+                interrupt("blocked_by_zombies");
+                return;
+            }
+            holdStuckWindow(player, nowNs);
+            hand.move = false;
+            return;
+        }
         // advance waypoints
         while (idx < pathLen) {
             boolean last = idx == pathLen - 1;
@@ -1229,6 +1312,8 @@ final class Navigator {
                         }
                         toggleDoor(obj, player);
                         toggles++;
+                        // 0.7.4: what the shut door hid is now in sight: look before walking in
+                        doorPeekFrames = DOOR_PEEK_FRAMES;
                         lastToggleNs = nowNs;
                         telemetry.event(frame, "door_toggle", "at " + pathX[idx - 1] + "," + pathY[idx - 1] + "->" + pathX[idx] + "," + pathY[idx]);
                     }
@@ -1257,7 +1342,8 @@ final class Navigator {
             return;
         }
         hand.setWorldMove(wx - px, wy - py);
-        hand.run = run && straightAhead(px, py) && !stairsAhead();
+        // 0.7.4: never run in a bush or among trees (the branches cut): walk through, run only on open ground
+        hand.run = run && straightAhead(px, py) && !stairsAhead() && !noRunHere(player);
     }
 
     /**
@@ -1582,6 +1668,7 @@ final class Navigator {
         status = newStatus;
         reason = why;
         pathLen = 0;
+        doorPeekFrames = 0;
     }
 
     // ------------------------------------------------------------------------------------------------------

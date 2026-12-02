@@ -60,6 +60,12 @@ export interface InjuryEntry {
   splint?: boolean;
   /** The dressing has gone dirty (`BodyPart.isBandageDirty`, bridge 0.7.3). */
   bandageDirty?: boolean;
+  /** How long the part still bleeds on the game's own clock (`BodyPart.getBleedingTime`, bridge 0.7.4); 0 = run out. */
+  bleedingTime?: number;
+  /** How long a deep wound still has to close (`BodyPart.getDeepWoundTime`, bridge 0.7.4): > 0 is not a healed part. */
+  deepWoundTime?: number;
+  /** The wound itself is infected (`BodyPart.isInfectedWound`, bridge 0.7.4; the zombie infection is `infected`). */
+  woundInfected?: boolean;
   bandageLife?: number;
   pain?: number;
   health?: number;
@@ -133,6 +139,11 @@ export interface PlayerState {
   pain: number;
   inventoryWeight: number;
   maxWeight: number;
+  /**
+   * Wear left on the worn shoes (`ItemBodyLocation.SHOES`) — bridge 0.7.4: null = nothing on the feet, 0 = worn through.
+   * Both are bare feet to the engine (`IsoPlayer.updateFootInjuries`): walking outdoors or on broken glass keeps cutting them.
+   */
+  shoesCondition?: number | null;
   injuries: InjuryEntry[];
   gameTime: string;
   /** Fractional hour of day, 0..24. */
@@ -236,7 +247,18 @@ export interface GameItem {
   /** A HandWeapon (bridge 0.5.0): what the melee scoring in `skills/combat.ts` needs. */
   weapon?: { maxDamage?: number; minDamage?: number; maxRange?: number; condition?: number; conditionMax?: number; twoHanded?: boolean; ranged?: boolean };
   /** A piece of clothing (bridge 0.5.1): the body slot `wear_item` puts it in. */
-  clothing?: { bodyLocation?: string | null; dirtiness?: number; bloodLevel?: number; /** 0..100, bridge 0.6.0 */ wetness?: number };
+  clothing?: {
+    bodyLocation?: string | null;
+    dirtiness?: number;
+    bloodLevel?: number;
+    /** 0..100, bridge 0.6.0 */
+    wetness?: number;
+    /** Wear left (bridge 0.7.4): shoes at 0 are bare feet to the engine on broken glass. */
+    condition?: number;
+    conditionMax?: number;
+    /** Holes in the garment (`Clothing.getHolesNumber`, bridge 0.7.4): it keeps less off the body. */
+    holes?: number;
+  };
   /** The craft recipe that tears this carried, not-worn item into rags (`RipClothing` / `RipSheets`), bridge 0.5.2. */
   rippable?: "RipClothing" | "RipSheets";
   /** A garment on the body that `rip_clothing{allowEquipped:true}` would take off and tear (bridge 0.5.3; never shoes, bags or hats). */
@@ -334,6 +356,11 @@ export interface DoorEntry {
   barricaded: boolean;
   /** Glass window the bridge may climb through (unlocked, not barricaded, not smashed). */
   climbable?: boolean;
+  /** A smashed window (`IsoWindow.isSmashed`, bridge 0.7.4). */
+  smashed?: boolean;
+  /** The glass has been cleared out of the frame (`IsoWindow.isGlassRemoved`, bridge 0.7.4): a smashed window with the
+   * glass still in it is no way through — climbing it cuts the body open. */
+  glassRemoved?: boolean;
   exterior: boolean | null;
   hasCurtain: boolean;
   curtainOpen: boolean;

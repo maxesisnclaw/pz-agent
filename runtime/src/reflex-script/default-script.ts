@@ -33,6 +33,15 @@ function standingOf(list) {
   for (var i = 0; i < list.length; i++) if (!list[i].down && !list[i].crawling) out.push(list[i]);
   return out;
 }
+// 站桩/交互时身边的怪：没隔墙、没倒地；盯着人的 4.5 格内算，没盯着的 3.5 格内也算（背对僵尸翻柜子会被一口咬住）
+function deskThreat(snap) {
+  for (var i = 0; i < snap.zombies.length; i++) {
+    var z = snap.zombies[i];
+    if (z.walled || z.down || z.crawling) continue;
+    if (z.targetPlayer ? z.dist <= 4.5 : z.dist <= 3.5) return z;
+  }
+  return null;
+}
 
 function sectorScore(s) {
   var open = Math.min(s.clearDist, 14);
@@ -126,12 +135,19 @@ function track(snap, mem) {
 
 function reflex(snap, mem) {
   track(snap, mem);
-  if (snap.busy) return null;                               // 正在包扎/换武：别打断（驱动层自己遇咬会收手）
   var threats = threatsOf(snap);
   var near = nearestOf(threats);
   var stand = standingOf(threats);
   var healthy = snap.hp >= 60 && snap.endurance >= 0.35;
+  // 能打才打：困得举不起武器（疲劳 >= 0.6）、喘不上气（耐力 < 0.35）、背着超重，都只拉开不迎战
+  var engageOk = healthy && snap.fatigue < 0.6 && !snap.overweight;
   var armed = !snap.weaponBroken || snap.hasSpareWeapon;
+
+  // 0. 站桩交互（翻柜子/看书/洗衣/睡觉）时背后有怪：先拉距，绝不背对僵尸翻箱。
+  //    包扎和换武器这种短动作不打断（小脑贴身时会自己收手），其余持续中的动作都按站桩算。
+  var busyShort = snap.busy && (snap.bleeding > 0 || (snap.weaponBroken && snap.hasSpareWeapon));
+  if ((snap.planKind === "interact" || snap.busy) && !busyShort && deskThreat(snap)) return peel(snap, mem, threats);
+  if (snap.busy) return null;                               // 正在包扎/换武：别打断（驱动层自己遇咬会收手）
 
   // 1. 流血且有绷带：先拉开再包，绝不贪刀
   if (snap.bleeding > 0 && snap.hasBandage) {
@@ -155,6 +171,19 @@ function reflex(snap, mem) {
     return peel(snap, mem, threats);
   }
 
+  // 2b. 提前控距：不在打的时候，3 只以上站立怪进了 5.5 格、或室内 2 只进了 4 格，就先拉开，不等贴到 1 格再躲
+  if (snap.planKind !== "combat") {
+    var crowd = 0;
+    var tight = 0;
+    for (var c = 0; c < snap.zombies.length; c++) {
+      var zc = snap.zombies[c];
+      if (zc.walled || zc.down || zc.crawling) continue;
+      if (zc.dist <= 5.5) crowd++;
+      if (zc.dist <= 4) tight++;
+    }
+    if (crowd >= 3 || (snap.indoors && tight >= 2)) return peel(snap, mem, threats);
+  }
+
   // 3. 导航途中前方扇区有怪群（含休眠的）或贴脸怪：中断，转向安全方向，或健康持械时交战
   if (snap.planKind === "navigate" && snap.zombiesAhead > 0) {
     var ahead = [];
@@ -166,7 +195,7 @@ function reflex(snap, mem) {
     }
     var aheadNear = nearestOf(ahead);
     if (ahead.length >= 2 || aheadNear < 2.2) {
-      if (ahead.length === 1 && healthy && armed && ahead[0].targetPlayer) return { type: "combat", stance: "clear_pocket" };
+      if (ahead.length === 1 && engageOk && armed && ahead[0].targetPlayer) return { type: "combat", stance: "clear_pocket" };
       var pick = openDir(snap, { avoid: coneDirs(snap.heading || snap.planTarget), away: awayFrom(snap, ahead), minClear: 6 });
       if (pick) return { type: "navigate", mode: "head", dir: pick.dir, dist: 12, run: true };
       return peel(snap, mem, ahead);
@@ -182,7 +211,7 @@ function reflex(snap, mem) {
     for (var j = 0; j < threats.length; j++) if (!threats[j].down && !threats[j].crawling && (threats[j].dist <= 9)) live.push(threats[j]);
     var fallenNear = threats.length > live.length && near < 3;
     if (live.length > 0 || fallenNear) {
-      if (live.length <= 2 && healthy && armed && snap.bleeding === 0) return { type: "combat", stance: "clear_pocket" };
+      if (live.length <= 2 && engageOk && armed && snap.bleeding === 0) return { type: "combat", stance: "clear_pocket" };
       return peel(snap, mem, threats);
     }
   }

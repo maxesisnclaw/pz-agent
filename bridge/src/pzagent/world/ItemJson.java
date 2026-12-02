@@ -155,6 +155,11 @@ public final class ItemJson {
             json.put("bloodLevel", Round.two(clothing.getBloodlevel()));
             // 0..100: a wet garment can be wrung out (generic interact) and chills the body until it dries
             json.put("wetness", Round.two(clothing.getWetness()));
+            // 0.7.4: wear and holes. Shoes at condition 0 are bare feet to the engine (`IsoPlayer.updateFootInjuries`), so a
+            // worn-through pair read off the inventory is the same as no shoes at all on broken glass.
+            json.put("condition", clothing.getCondition());
+            json.put("conditionMax", clothing.getConditionMax());
+            json.put("holes", clothing.getHolesNumber());
         }
         return json;
     }

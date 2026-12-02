@@ -16,16 +16,16 @@ const bodyOf = (html: string) => /<body[^>]*>([\s\S]*)<\/body>/.exec(html)![1]!.
 describe("changelog.json: the release notes in the viewer's words", () => {
   const view = loadChangelog(DEFAULT_CHANGELOG_FILE, 1_000)!;
 
-  test("the newest release is v0.8.4 (the fuller medical treatment and the self-check), and the card recaps v0.8.3", () => {
-    expect(view.version).toBe("v0.8.4");
+  test("the newest release is v0.8.5 (the five no-bleed instincts), and the card recaps v0.8.4", () => {
+    expect(view.version).toBe("v0.8.5");
     expect(view.date).toBe("12/02");
     expect(view.items).toEqual([
-      "身上扎了碎玻璃会自己拆绷带拔出来再包好，脏了失效的绷带会换成新的",
-      "长好的伤口上的旧绷带会拆掉；走路掉血时先分清是又受伤还是慢性掉血",
-      "没人看直播时，现场出异常会自己发一条数字提醒给维护，直播不中断",
+      "砸碎没清玻璃的窗户不翻，地上碎玻璃不光脚踩；灌木和树林里只走不跑",
+      "推开门先看一眼门后，门后有僵尸就不进；几只僵尸靠近时提前拉开，不等贴脸",
+      "屋里有僵尸就不站着翻柜子；困了、喘不上气或背太重先脱身；鞋磨穿、深伤没好都会提示",
     ]);
     expect(view.items).toHaveLength(3);
-    expect(view.prev).toEqual({ version: "v0.8.3", summary: "活得越来越短或发展停滞时会叫维护来看，不打断应急反应的进化" });
+    expect(view.prev).toEqual({ version: "v0.8.4", summary: "包扎更完整：拔玻璃、换脏绷带、拆旧绷带；掉血原因分得清；出异常会自己叫人" });
     expect(view.startedAt).toBe(1_000);
   });
 

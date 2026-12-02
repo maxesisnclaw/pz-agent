@@ -66,6 +66,10 @@ export interface ReflexSnapshot {
   bleedingRate: number;
   /** Endurance, 0-1 (1 = fresh; the cerebellum's own stamina fuse blows near 0.15). */
   endurance: number;
+  /** Tiredness, 0-1 (`/state.vitals.fatigue`, 1 = dropping where it stands). Bridge 0.7.4. */
+  fatigue: number;
+  /** Carrying more than the backpack takes (`inventoryWeight > maxWeight`): slow, clumsy, and a fight is lost before it starts. */
+  overweight: boolean;
   /** Stress / panic, 0-1. */
   panic: number;
   /** A usable dressing (or a spare garment that can be torn into one) is in the pack. */

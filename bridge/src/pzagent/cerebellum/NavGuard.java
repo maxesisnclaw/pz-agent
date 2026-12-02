@@ -8,10 +8,10 @@ package pzagent.cerebellum;
 final class NavGuard {
     private NavGuard() { }
 
-    /** One standing zombie this close, from any side, stops a walk. */
-    static final float ONE_DIST = 2.2f;
-    /** Two standing zombies this close that are ahead of the walk or closing in stop it. */
-    static final float PAIR_DIST = 4.0f;
+    /** One standing zombie this close, from any side, stops a walk. 0.7.4: 2.2 -> 2.8 (an ordinary player stops two and a half tiles out, never inside two). */
+    static final float ONE_DIST = 2.8f;
+    /** Two standing zombies this close that are ahead of the walk or closing in stop it. 0.7.4: 4.0 -> 4.5. */
+    static final float PAIR_DIST = 4.5f;
     /** A crawler bites from this far (IsoZombie.CRAWLER_DAMAGE_RANGE is 1.5) but is slow: farther ones are not a reason to stop. */
     static final float CRAWLER_DIST = 1.5f;
     /** A zombie within the pair distance counts when its offset makes at least this cosine with the heading... */

@@ -361,7 +361,11 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
       .map((injury) => `${injury.part}（骨折（${injury.splint === true ? "已打夹板" : "未打夹板"}））`);
     const weak = state.injuries.filter((injury) => injury.bandaged === true && injury.bleeding !== true && typeof injury.health === "number" && injury.health < 90)
       .map((injury) => `${injury.part}（包着绷带，这一处只有 ${Math.round(injury.health ?? 0)}%，在持续掉血）`);
-    const extra = [...glass, ...fractures, ...weak];
+    // bridge 0.7.4: the wound itself still has to close — a part whose surface scabbed over but whose deep wound has not run
+    // out is not healed, and taking its bandage off opens it again
+    const deep = state.injuries.filter((injury) => (injury.deepWoundTime ?? 0) > 0)
+      .map((injury) => `${injury.part}（深伤未愈）`);
+    const extra = [...glass, ...fractures, ...weak, ...deep];
     if (bleeding.length === 0 && wounds.length === 0 && aching.length === 0 && extra.length === 0) lines.push("伤势：没有伤口");
     else {
       const parts = bleeding.length > 0 ? `流血：${bleeding.map((injury) => injury.part).join("、")}` : null;
@@ -374,6 +378,11 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
         ? `武器：${weapon.name}（挥击 ${meters(weapon.maxRange)}，耐久 ${weapon.condition}/${weapon.conditionMax}，${weapon.twoHanded ? "双手" : "单手"}）`
         : `武器：空手（徒手挥击 ${meters(reach)}）`,
     );
+    // bridge 0.7.4: bare feet or shoes worn through (condition 0) — the engine treats both as bare feet and keeps cutting
+    // them on outdoor ground and on broken glass. Only an explicit null (nothing worn) or 0 says it: an older bridge sends
+    // no field at all and must not be reported as barefoot.
+    if (state.shoesCondition === 0) lines.push("脚：鞋已磨穿（等同于赤脚，在室外路面或碎玻璃上走动会持续伤脚，换双好鞋再出门）");
+    else if (state.shoesCondition === null) lines.push("脚：赤脚（在室外路面或碎玻璃上走动会持续伤脚，先找双鞋穿上）");
     const gaps = clothingGaps(state, items, inventoryResult !== null);
     const worn = items.filter((item) => item.equipped).map(itemName);
     lines.push(`衣着：${worn.length > 0 ? `已穿 ${worn.slice(0, 5).join("、")}` : "身上没穿什么"}${gaps.length > 0 ? `；${gaps.join("、")}` : ""}`);

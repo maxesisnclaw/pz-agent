@@ -41,9 +41,13 @@ public final class BandageAction {
                 || part.bitten() || part.isBurnt();
     }
 
-    /** Nothing left to cover: no wound at all and the part back to full health. */
+    /**
+     * Nothing left to cover: no wound at all, the part back to full health, and the wound itself run out — 0.7.4: a deep wound
+     * that is still closing ({@code getDeepWoundTime() > 0}) or a part still bleeding on the game's own clock keeps its bandage
+     * (0.7.3 read a part whose surface had scabbed over as healed and stripped a still-deep wound bare).
+     */
     private static boolean sound(BodyPart part) {
-        return !wounded(part) && part.getHealth() >= 99f;
+        return !wounded(part) && part.getHealth() >= 99f && part.getDeepWoundTime() <= 0f && part.getBleedingTime() <= 0f;
     }
 
     public static Map<String, Object> run(IsoPlayer player, boolean emergency) {
@@ -52,7 +56,6 @@ public final class BandageAction {
         int[] spare = {0};
         List<Map<String, Object>> queued = new ArrayList<>();
         List<String> untreated = new ArrayList<>();
-        boolean canDress = !bandages.isEmpty();
 
         // 1. the unbandaged wounds (bleeding ones first). A part with glass left in it is treated by step 2 in full mode,
         //    which re-dresses it at the end; the emergency path has no glass procedure, so it dresses it like any wound.
@@ -147,14 +150,14 @@ public final class BandageAction {
         }
 
         if (queued.isEmpty()) {
-            if (!untreated.isEmpty() && !canDress) {
+            // 0.7.4: a part whose dressing has gone dirty and needs a clean one, with none left in the pack, is a missing
+            // supply — whatever earlier steps may have used up. It used to fall through to `no_action`/`no_wounds`, which told
+            // the thinking layer there was nothing to dress while a soiled dressing sat on an open wound.
+            if (!untreated.isEmpty()) {
                 throw new ApiException(409, "missing_supplies", "no clean bandage or clean rag is carried",
                         Json.obj("needs", "bandage, alcohol bandage or clean ripped sheet",
                                 "woundCount", untreated.size(),
                                 "note", "tearing clothes into rags is a crafting recipe in B42 and is not automated in M1"));
-            }
-            if (!untreated.isEmpty()) {
-                throw ApiException.conflict("no_action", "nothing could be queued for the wounds listed");
             }
             throw ApiException.conflict("no_wounds", "no wound, dirty bandage or embedded glass to treat");
         }

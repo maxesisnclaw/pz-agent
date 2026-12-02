@@ -26,6 +26,7 @@ public final class PureLogicTest {
         finalSoakStunLock();
         finalSoakProgressWatch();
         finalSoakNavGuard();
+        navHazardGlassAndBush();
         finalSoakPeelCalm();
         gen14GuardPace();
         gen14Breakout();
@@ -277,8 +278,14 @@ public final class PureLogicTest {
         check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.CLEAR, "a single zombie 3.9 tiles ahead: keep walking");
         dist[0] = 2.1f;
         check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.ONE_CLOSE, "a single zombie 2.1 tiles off stops the walk");
+        // 0.7.4: an ordinary player stops 2.5-2.8 tiles out, never inside two — the single-zombie distance is 2.8
         dist[0] = 2.3f;
-        check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.CLEAR, "a single zombie 2.3 tiles off does not");
+        check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.ONE_CLOSE, "a single zombie 2.3 tiles off now stops the walk (0.7.3 walked on until 2.2)");
+        dist[0] = 2.7f;
+        check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.ONE_CLOSE, "2.7 tiles is still inside the 2.8 stop line");
+        dist[0] = 2.9f;
+        check(NavGuard.verdict(1, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.CLEAR, "2.9 tiles is outside the 2.8 stop line");
+        check(NavGuard.ONE_DIST == 2.8f && NavGuard.PAIR_DIST == 4.5f, "0.7.4 distances: one at 2.8, a pair at 4.5");
         // behind us, not closing: two at 3 tiles do not count; closing in they do
         for (int i = 0; i < 2; i++) {
             dist[i] = 3f;
@@ -289,6 +296,15 @@ public final class PureLogicTest {
         closing[0] = 0.6f;
         closing[1] = 0.5f;
         check(NavGuard.verdict(2, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.PAIR_CLOSE, "the same two closing in at 0.5 tiles/s stop the walk");
+        // 0.7.4: the pair distance is 4.5 (two zombies advancing stop the walk a tile and a half further out)
+        for (int i = 0; i < 2; i++) {
+            dist[i] = 4.4f;
+            cos[i] = 0.9f;
+        }
+        check(NavGuard.verdict(2, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.PAIR_CLOSE, "two zombies 4.4 tiles ahead stop the walk");
+        dist[0] = 4.6f;
+        dist[1] = 4.6f;
+        check(NavGuard.verdict(2, dist, cos, closing, prone, crawling, window, climbing) == NavGuard.CLEAR, "two zombies 4.6 tiles ahead do not (the old 4.0 line was inside this)");
         // fallen, crawling, behind a window: do not count
         prone[0] = true;
         prone[1] = true;
@@ -477,4 +493,28 @@ public final class PureLogicTest {
         free.restart(0L, 0f, 0f);
         free.check(100 * MS, 0L, 0f, 0f, true);
         check(free.check(900 * MS, 0L, 0f, 0f, false) == StuckWatch.Verdict.STUCK, "once the engine takes input again the normal window rules apply");
-    }}
+    }
+
+    /**
+     * Bridge 0.7.4: the zero-bleed tile rules. Broken glass under a bare foot (no shoes, or shoes at condition 0 — the engine's
+     * own bare-foot test) is never stepped on during an ordinary walk, an escape crosses it at a price, a shod foot walks round
+     * for six tiles, a bush is worth twelve (five on the way out of a house), and a bush or a tree never gets run through.
+     */
+    private static void navHazardGlassAndBush() {
+        check(NavHazard.tilePenalty(false, true, false, false) == 0f, "clean ground costs nothing");
+        check(NavHazard.tilePenalty(true, true, false, false) == NavHazard.INF, "broken glass under a bare foot is never stepped on");
+        check(NavHazard.tilePenalty(true, true, false, true) == 40f, "an escape crosses broken glass barefoot for 40");
+        check(NavHazard.tilePenalty(true, false, false, false) == 6f, "a shod foot walks round glass for 6");
+        check(NavHazard.tilePenalty(true, false, false, true) == 6f, "shoes cost the same in an escape");
+        check(NavHazard.tilePenalty(false, true, true, false) == 12f, "a bush is 12 on an ordinary walk");
+        check(NavHazard.tilePenalty(false, true, true, true) == 5f, "a bush is 5 on the way out of a house");
+        check(NavHazard.tilePenalty(true, true, true, true) == 45f, "glass and a bush add up in an escape");
+        check(NavHazard.tilePenalty(true, true, true, false) == NavHazard.INF, "barefoot glass stays a wall whatever else is on the tile");
+        check(!NavHazard.noRun(false, false, false, false, false), "open ground: running is allowed");
+        check(NavHazard.noRun(true, false, false, false, false), "in trees: never run");
+        check(NavHazard.noRun(false, true, false, false, false), "standing in a bush: never run");
+        check(NavHazard.noRun(false, false, true, false, false), "a tree on this square: never run");
+        check(NavHazard.noRun(false, false, false, true, false), "a bush as the next waypoint: never run");
+        check(NavHazard.noRun(false, false, false, false, true), "a tree as the next waypoint: never run");
+    }
+}

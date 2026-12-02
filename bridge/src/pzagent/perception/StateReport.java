@@ -133,7 +133,16 @@ public final class StateReport {
                 "stress", Round.two(stats.get(CharacterStat.STRESS)),
                 "pain", Round.two(stats.get(CharacterStat.PAIN)),
                 "inventoryWeight", Round.two(player.getInventoryWeight()),
-                "maxWeight", player.getMaxWeight());
+                "maxWeight", player.getMaxWeight(),
+                // 0.7.4: the shoes' wear (null = nothing on the feet, 0 = worn through). Both are bare feet to the engine on
+                // broken glass, so the runtime and the thinking layer can see it without opening the inventory.
+                "shoesCondition", shoesCondition(player));
+    }
+
+    /** The condition of the worn shoes ({@code ItemBodyLocation.SHOES}), or null when nothing is worn there. */
+    private static Integer shoesCondition(IsoPlayer player) {
+        InventoryItem worn = player.getWornItems() == null ? null : player.getWornItems().getItem(ItemBodyLocation.SHOES);
+        return worn == null ? null : worn.getCondition();
     }
 
     /** Only body parts with something wrong with them are listed. */
@@ -159,6 +168,11 @@ public final class StateReport {
                         "fractured", part.getFractureTime() > 0f,
                         "splint", part.isSplint(),
                         "bandageDirty", part.isBandageDirty(),
+                        // 0.7.4: how far the wound still has to go. A deep wound keeps bleeding and a scratch keeps stinging
+                        // long after the bandage says nothing: 0.7.3's healed test read a still-deep part as healed.
+                        "bleedingTime", Round.two(part.getBleedingTime()),
+                        "deepWoundTime", Round.two(part.getDeepWoundTime()),
+                        "woundInfected", part.isInfectedWound(),
                         "pain", Round.two(part.getPain()),
                         "health", Round.two(part.getHealth())));
             }

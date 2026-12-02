@@ -94,7 +94,7 @@ function reflex(snap, mem) { ... }  // 主计划在跑，或在等新计划时�
 function dmn(snap, mem) { ... }     // 无计划（或等新计划）、且 reflex 返回 null 时每 ~250ms 求值：空闲期的意图惯性，可返回 null。
 mem 是你自己的状态袋（纯 JSON，≤4KB，每代清空，别依赖 Date / Math.random）。snap 是只读冻结快照：
 
-玩家：hp(0-100) bleeding(流血部位数) bleedingRate(估计每秒掉血) endurance(0-1) panic(0-1) hasBandage weaponBroken hasSpareWeapon indoors room z onStairs(人在楼梯斜坡上：游戏会取消楼梯上的包扎，别在原地返回 bandage) x y busy(正在包扎/换武等定时动作)
+玩家：hp(0-100) bleeding(流血部位数) bleedingRate(估计每秒掉血) endurance(0-1) fatigue(0-1，>=0.6 就是困得举不起武器，别主动开打) overweight(背包超重：走得慢又打不动) panic(0-1) hasBandage weaponBroken hasSpareWeapon indoors room z onStairs(人在楼梯斜坡上：游戏会取消楼梯上的包扎，别在原地返回 bandage) x y busy(正在包扎/换武等定时动作)
 意图：planKind("combat"|"navigate"|"interact"|"idle"|"waiting_plan") planStance planTarget(罗盘方向/房间名) bodyOrder(小脑当前指令，如 "combat/peel_retreat"，空串=手空着) fusedReason(小脑熔断原因，如 stamina / bleeding / too_many:3 / trapped_indoors) dmnHint(计划写的空闲偏好：tidy_home / loot_more / cautious_drift / sit_rest / stand_still，空串=没有) heading(正在朝哪个罗盘方向走)
 威胁：zombies[] 每只 {id, dx, dy, dist, speed, down(倒地会再爬起), crawling(爬行), walled(隔墙/关着的门，够不着也过不来), dormant(没发现你), targetPlayer(盯着你)}；快捷字段 zombiesReachable standingReachable zombiesAhead(前方 100° 扇形 6 格内) nearestAnyDist nearestStandingDist(无怪=99) shoveReady
 地形：sectors.N/NE/E/SE/S/SW/W/NW 各 {clearDist(0-15), zombies, nearestZombie(无怪=99)}；nearestFence = {dir, dist} 或 null。坐标：x 向东增大，y 向南增大（N 是 -y）。

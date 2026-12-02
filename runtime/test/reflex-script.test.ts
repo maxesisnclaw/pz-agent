@@ -30,7 +30,7 @@ const plan = (raw: unknown) => {
 
 /** A calm, empty snapshot to build specific pictures from. */
 const calm = (over: Partial<ReflexSnapshot> = {}): ReflexSnapshot => ({
-  t: 1_000, hp: 100, bleeding: 0, bleedingRate: 0, endurance: 1, panic: 0, hasBandage: false, weaponBroken: false, hasSpareWeapon: false, indoors: false, room: "", z: 0, onStairs: false, x: 0, y: 0, busy: false,
+  t: 1_000, hp: 100, bleeding: 0, bleedingRate: 0, endurance: 1, fatigue: 0, overweight: false, panic: 0, hasBandage: false, weaponBroken: false, hasSpareWeapon: false, indoors: false, room: "", z: 0, onStairs: false, x: 0, y: 0, busy: false,
   planKind: "waiting_plan", planStance: "", planTarget: "", bodyOrder: "", fusedReason: "", dmnHint: "", heading: "", zombies: [], zombiesReachable: 0, standingReachable: 0, zombiesAhead: 0,
   nearestAnyDist: 99, nearestStandingDist: 99, shoveReady: true, sectors: emptySectors(), nearestFence: null, ...over,
 });

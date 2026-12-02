@@ -9,6 +9,7 @@ $src = @(
     (Join-Path $BridgeRoot 'src\pzagent\cerebellum\SpinWatch.java'),
     (Join-Path $BridgeRoot 'src\pzagent\cerebellum\ProgressWatch.java'),
     (Join-Path $BridgeRoot 'src\pzagent\cerebellum\NavGuard.java'),
+    (Join-Path $BridgeRoot 'src\pzagent\cerebellum\NavHazard.java'),
     (Join-Path $BridgeRoot 'src\pzagent\cerebellum\DoorCourtesy.java'),
     (Join-Path $BridgeRoot 'src\pzagent\cerebellum\StuckWatch.java'),
     (Join-Path $BridgeRoot 'src\pzagent\perception\CalendarDay.java'),
