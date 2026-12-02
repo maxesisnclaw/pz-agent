@@ -52,6 +52,14 @@ export interface InjuryEntry {
   infected?: boolean;
   stitched?: boolean;
   bandaged?: boolean;
+  /** A shard still in the part (`BodyPart.haveGlass`, bridge 0.7.3): it has to come out with tweezers or bare hands. */
+  haveGlass?: boolean;
+  /** `BodyPart.getFractureTime() > 0` (bridge 0.7.3). */
+  fractured?: boolean;
+  /** A splint on the part (`BodyPart.isSplint`, bridge 0.7.3). */
+  splint?: boolean;
+  /** The dressing has gone dirty (`BodyPart.isBandageDirty`, bridge 0.7.3). */
+  bandageDirty?: boolean;
   bandageLife?: number;
   pain?: number;
   health?: number;
@@ -1097,7 +1105,8 @@ export interface BridgeApi {
   stop(): Promise<{ ok: true; activeMove: ActiveMove }>;
   eat(args?: { itemId?: number; percent?: number }): Promise<QueuedReply>;
   drink(args?: { itemId?: number; percent?: number }): Promise<QueuedReply>;
-  bandage(): Promise<QueuedReply>;
+  /** `/action/bandage` (bridge 0.7.3): `emergency: true` only dresses the unbandaged wounds, `false` (default) also pulls glass, swaps a dirty dressing and takes a healed part's bandage off. */
+  bandage(args?: { emergency?: boolean }): Promise<QueuedReply>;
   /** Tears a carried, not-worn garment or sheet into `Base.RippedSheets` (`/action/rip_clothing`, bridge 0.5.2); no `itemId` = the least useful one. */
   ripClothing(args?: { itemId?: number; allowEquipped?: boolean }): Promise<RipClothingReply>;
   /** Takes a worn garment / held item off (`/action/unequip_item`, bridge 0.5.3: the game's own `ISUnequipAction`). */

@@ -156,8 +156,8 @@ export class BridgeClient implements BridgeApi {
   drink(args: { itemId?: number; percent?: number } = {}) {
     return this.request<QueuedReply>("POST", "/action/drink", args);
   }
-  bandage() {
-    return this.request<QueuedReply>("POST", "/action/bandage", {});
+  bandage(args: { emergency?: boolean } = {}) {
+    return this.request<QueuedReply>("POST", "/action/bandage", args);
   }
   ripClothing(args: { itemId?: number; allowEquipped?: boolean } = {}) {
     return this.request<RipClothingReply>("POST", "/action/rip_clothing", args);

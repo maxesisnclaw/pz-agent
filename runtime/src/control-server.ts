@@ -17,6 +17,7 @@ import type { MaintainerPingStatus } from "./maintainer-ping";
 import type { GenerationStatus } from "./generations";
 import type { ReflexSurface } from "./reflex-script/surface";
 import type { EvolutionMonitorStatus } from "./evolution-monitor";
+import type { AnomalyWatchStatus } from "./anomaly-watch";
 import { silentLog, type LogFn } from "./infra";
 import type { ObsController } from "./obs-controller";
 import type { LivehimeLink, LivehimeStreamStatus } from "./livehime-ipc";
@@ -57,6 +58,8 @@ export interface ControlDeps {
   reflex?: ReflexSurface;
   /** Cross-generation health for `/control/status` → `evolutionMonitor` (read-only); absent = null. */
   evolutionMonitor?: () => EvolutionMonitorStatus;
+  /** The single-life anomaly watch for `/control/status` → `anomalyWatch` (read-only, numbers only); absent = null. */
+  anomalyWatch?: () => AnomalyWatchStatus;
   /** The release notes of this build (`changelog.json`, read at daemon start): the overlay's version card. */
   changelog?: ChangelogView | null;
   log?: LogFn;
@@ -200,6 +203,8 @@ export function createControlHandler(deps: ControlDeps): (request: Request) => P
       reflex: deps.reflex?.status() ?? null,
       /** Cross-generation health: how many lives the monitor has seen and when it last rang (read-only). */
       evolutionMonitor: deps.evolutionMonitor ? deps.evolutionMonitor() : null,
+      /** The single-life self-check: what it has seen, how far a no-wound health decline has got, and the last thing it rang about (read-only). */
+      anomalyWatch: deps.anomalyWatch ? deps.anomalyWatch() : null,
       feed: feed.recent(120),
       neighborhood: { summary: explored.summary(), ledger: explored.list() },
     };

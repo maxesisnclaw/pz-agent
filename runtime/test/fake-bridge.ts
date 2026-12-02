@@ -22,6 +22,7 @@ import type {
   DoorsReply,
   EquipWeaponReply,
   GameItem,
+  InjuryEntry,
   InteractCloseUiReply,
   InteractUiStatusReply,
   InteractInvokeReply,
@@ -548,17 +549,67 @@ export class FakeBridge implements BridgeApi {
     return { ok: true, accepted: true };
   }
 
-  async bandage(): Promise<QueuedReply> {
-    this.record("bandage");
-    if (!this.player.injuries.some((entry) => entry.bleeding)) this.http("/action/bandage", "no_wounds");
-    // the game's own test: a dirty rag (Base.RippedSheetsDirty) is no dressing
-    const bandage = this.inventoryItems.find((entry) => entry.medical?.canBandage && !entry.fullType.includes("Dirty"));
-    if (!bandage) this.http("/action/bandage", "missing_supplies");
-    this.queue("ISApplyBandage", () => {
+  async bandage(args: { emergency?: boolean } = {}): Promise<QueuedReply> {
+    this.record("bandage", args);
+    // bridge 0.7.3: `emergency` dresses the unbandaged wounds only; the full treatment (the thinking layer's own step)
+    // also pulls glass, swaps a dressing gone dirty or dead, and takes a healed part's bandage off
+    const emergency = args.emergency === true;
+    const hurt = (entry: InjuryEntry): boolean => Boolean(entry.bleeding || entry.scratched || entry.cut || entry.deepWounded || entry.bitten || entry.burnt);
+    const stale = (entry: InjuryEntry): boolean => entry.bandaged === true && (entry.bandageDirty === true || (entry.bandageLife ?? 1) <= 0);
+    const open = this.player.injuries.filter((entry) => hurt(entry) && entry.bandaged !== true && (emergency || entry.haveGlass !== true));
+    const glass = emergency ? [] : this.player.injuries.filter((entry) => entry.haveGlass === true);
+    const dirty = emergency ? [] : this.player.injuries.filter((entry) => entry.haveGlass !== true && stale(entry));
+    const healed = emergency
+      ? []
+      : this.player.injuries.filter((entry) => entry.haveGlass !== true && entry.bandaged === true && !hurt(entry) && !stale(entry) && (entry.health ?? 100) >= 99);
+    if (open.length + glass.length + dirty.length + healed.length === 0) this.http("/action/bandage", "no_wounds");
+    const patch = (part: string, change: (entry: InjuryEntry) => InjuryEntry): void => {
+      this.player.injuries = this.player.injuries.map((entry) => (entry.part === part ? change(entry) : entry));
+    };
+    const clean = (): GameItem | undefined => this.inventoryItems.find((entry) => entry.medical?.canBandage && !entry.fullType.includes("Dirty"));
+    const steps: Array<{ type: string; part: string; do: () => void }> = [];
+    const dress = (part: string): boolean => {
+      const bandage = clean();
+      if (!bandage) return false;
       this.inventoryItems = this.inventoryItems.filter((entry) => entry.id !== bandage.id);
-      this.player.injuries = this.player.injuries.map((entry) => ({ ...entry, bleeding: false, bandaged: true }));
+      steps.push({ type: "ISApplyBandage", part, do: () => patch(part, (entry) => ({ ...entry, bleeding: false, bandaged: true, bandageDirty: false, bandageLife: 12 })) });
+      return true;
+    };
+    const undress = (part: string): void => {
+      steps.push({ type: "ISApplyBandage", part, do: () => patch(part, (entry) => ({ ...entry, bandaged: false, bandageDirty: false, bandageLife: 0 })) });
+    };
+    let untreated = 0;
+    for (const entry of open) if (!dress(entry.part)) untreated += 1;
+    for (const entry of glass) {
+      const canReDress = clean() !== undefined;
+      // a wounded part is never stripped bare: without a replacement the shard waits for the next pass
+      if (hurt(entry) && !canReDress) {
+        untreated += 1;
+        continue;
+      }
+      if (entry.bandaged === true) undress(entry.part);
+      steps.push({ type: "ISRemoveGlass", part: entry.part, do: () => patch(entry.part, (injury) => ({ ...injury, haveGlass: false })) });
+      if (canReDress) dress(entry.part);
+    }
+    for (const entry of dirty) {
+      if (!hurt(entry) && (entry.health ?? 100) >= 99) {
+        undress(entry.part);
+        continue;
+      }
+      if (clean() === undefined) {
+        untreated += 1;
+        continue;
+      }
+      undress(entry.part);
+      dress(entry.part);
+    }
+    for (const entry of healed) undress(entry.part);
+    if (steps.length === 0) this.http("/action/bandage", untreated > 0 ? "missing_supplies" : "no_wounds");
+    // the game runs one action after another; the fake applies the whole treatment when the queue entry finishes
+    this.queue("ISApplyBandage", () => {
+      for (const step of steps) step.do();
     });
-    return { ok: true, accepted: true };
+    return { ok: true, accepted: true, queued: steps.map((step) => ({ type: step.type, bodyPart: step.part })), untreatedForLackOfBandages: [] };
   }
 
   async ripClothing(args: { itemId?: number; allowEquipped?: boolean } = {}): Promise<RipClothingReply> {

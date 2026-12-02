@@ -353,11 +353,20 @@ export async function readSituation(bridge: BridgeApi, options: SituationOptions
     // a dressed wound can still hurt (the game's pain blocks sleep from 25): name the part, so a sleepless night has a visible cause
     const dirtyBandage = (injury: { bandaged?: boolean; bandageLife?: number }): boolean => injury.bandaged === true && typeof injury.bandageLife === "number" && injury.bandageLife <= 0;
     const aching = state.injuries.filter((injury) => injury.bandaged && ((injury.pain ?? 0) >= 15 || dirtyBandage(injury))).map((injury) => `${injury.part}(已包扎${(injury.pain ?? 0) >= 15 ? `，痛${Math.round(injury.pain ?? 0)}` : ""}${dirtyBandage(injury) ? "，绷带脏了，建议换干净布/绷带" : ""})`);
-    if (bleeding.length === 0 && wounds.length === 0 && aching.length === 0) lines.push("伤势：没有伤口");
+    // bridge 0.7.3: a shard still in a part, a fracture and a dressed part that keeps losing health are conditions the
+    // plain wound list never showed. A viewer never sees the word bandage: that line is this one (see view.injuryLines).
+    const glass = state.injuries.filter((injury) => injury.haveGlass === true)
+      .map((injury) => `${injury.part}（嵌有碎玻璃，需用 bandage 拆布拔玻璃重包${injury.bandaged === true ? "，现包着绷带" : "，未包扎"}）`);
+    const fractures = state.injuries.filter((injury) => injury.fractured === true)
+      .map((injury) => `${injury.part}（骨折（${injury.splint === true ? "已打夹板" : "未打夹板"}））`);
+    const weak = state.injuries.filter((injury) => injury.bandaged === true && injury.bleeding !== true && typeof injury.health === "number" && injury.health < 90)
+      .map((injury) => `${injury.part}（包着绷带，这一处只有 ${Math.round(injury.health ?? 0)}%，在持续掉血）`);
+    const extra = [...glass, ...fractures, ...weak];
+    if (bleeding.length === 0 && wounds.length === 0 && aching.length === 0 && extra.length === 0) lines.push("伤势：没有伤口");
     else {
       const parts = bleeding.length > 0 ? `流血：${bleeding.map((injury) => injury.part).join("、")}` : null;
       const others = wounds.filter((injury) => !injury.bleeding).map((injury) => `${injury.part}（${[injury.bitten ? "被咬" : null, injury.deepWounded ? "深伤" : null, injury.scratched ? "抓伤" : null, injury.cut ? "割伤" : null].filter(Boolean).join("、") || "伤口"}，未包扎）`);
-      lines.push(`伤势：${[parts, others.length > 0 ? others.join("、") : null, aching.length > 0 ? aching.join("、") : null].filter(Boolean).join("；")}`);
+      lines.push(`伤势：${[parts, others.length > 0 ? others.join("、") : null, aching.length > 0 ? aching.join("、") : null, extra.length > 0 ? extra.join("、") : null].filter(Boolean).join("；")}`);
     }
     const weapon = state.equippedWeapon;
     lines.push(

@@ -208,7 +208,7 @@ describe("bandage and craft are read back from the game", () => {
     exec.load(plan({ default_while_thinking: "stand_still", nodes: [{ id: "n1", label: "包扎", action: { type: "bandage" }, on: { blocked: "ask_l2:stand_still" } }] }));
     await until(() => wakes.length > 0, 4_000, "the wake");
     expect(wakes[0]).toMatchObject({ event: "blocked" });
-    expect(wakes[0]!.note).toContain("伤口没有好转");
+    expect(wakes[0]!.note).toContain("没有好转");
   });
 
   test("a real bandage is ok", async () => {

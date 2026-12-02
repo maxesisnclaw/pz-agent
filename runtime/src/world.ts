@@ -59,6 +59,76 @@ export function huntersWithin(state: Pick<PlayerState, "nearestZombies" | "z" | 
   return zombiesWithin(state, radius).filter((zombie) => zombie.targetsPlayer && !isShutOut(state, zombie));
 }
 
+// ---- what is still to do on the body (bridge 0.7.3) -------------------------------------------------------------
+
+/** The wounds the game itself dresses: bleeding, scratched, cut, deep, bitten or burnt. */
+export const isWounded = (injury: InjuryEntry): boolean =>
+  Boolean(injury.bleeding || injury.scratched || injury.cut || injury.deepWounded || injury.bitten || injury.burnt);
+
+/** A part at this health or above with nothing on it is whole again: a bandage over it is only in the way. */
+export const HEALED_PART_HEALTH = 99;
+
+/** A dressing that no longer protects: the bridge's own `isBandageDirty`, or its life ran out. */
+export const isDirtyDressing = (injury: InjuryEntry): boolean =>
+  injury.bandaged === true && (injury.bandageDirty === true || (injury.bandageLife ?? 1) <= 0);
+
+/** Everything one `/action/bandage` in full mode would deal with, as counts and part names. */
+export interface MedicalWork {
+  /** Unbandaged wounds. */
+  wounds: number;
+  /** Parts still bleeding (bandaged or not). */
+  bleeding: number;
+  glass: string[];
+  dirty: string[];
+  /** A clean bandage left over a part that has healed completely. */
+  healed: string[];
+  /** Every part a bandage sits on right now. */
+  dressed: string[];
+}
+
+export function medicalWork(state: Pick<PlayerState, "injuries">): MedicalWork {
+  const work: MedicalWork = { wounds: 0, bleeding: 0, glass: [], dirty: [], healed: [], dressed: [] };
+  for (const injury of state.injuries) {
+    const wounded = isWounded(injury);
+    if (injury.bleeding) work.bleeding += 1;
+    if (wounded && injury.bandaged !== true) work.wounds += 1;
+    if (injury.bandaged === true) work.dressed.push(injury.part);
+    if (injury.haveGlass === true) work.glass.push(injury.part);
+    else if (isDirtyDressing(injury)) work.dirty.push(injury.part);
+    else if (injury.bandaged === true && !wounded && (injury.health ?? 100) >= HEALED_PART_HEALTH) work.healed.push(injury.part);
+  }
+  return work;
+}
+
+/** Whether a full treatment has anything to do at all (an emergency dressing only cares about `wounds`). */
+export const needsMedical = (state: Pick<PlayerState, "injuries">): boolean => {
+  const work = medicalWork(state);
+  return work.wounds > 0 || work.glass.length > 0 || work.dirty.length > 0 || work.healed.length > 0;
+};
+
+/** The body part in the words the thinking layer and the stream use (`Foot_L` → 左脚). */
+export const BODY_PART_NAMES: Record<string, string> = {
+  Hand_L: "左手",
+  Hand_R: "右手",
+  ForeArm_L: "左前臂",
+  ForeArm_R: "右前臂",
+  UpperArm_L: "左上臂",
+  UpperArm_R: "右上臂",
+  Torso_Upper: "上身",
+  Torso_Lower: "腹部",
+  Head: "头部",
+  Neck: "脖子",
+  Groin: "胯部",
+  UpperLeg_L: "左大腿",
+  UpperLeg_R: "右大腿",
+  LowerLeg_L: "左小腿",
+  LowerLeg_R: "右小腿",
+  Foot_L: "左脚",
+  Foot_R: "右脚",
+};
+
+export const bodyPartName = (part: string): string => BODY_PART_NAMES[part] ?? part;
+
 export const bleedingParts = (state: Pick<PlayerState, "injuries">): InjuryEntry[] => state.injuries.filter((injury) => injury.bleeding);
 
 export function untreatedWounds(state: Pick<PlayerState, "injuries">): InjuryEntry[] {

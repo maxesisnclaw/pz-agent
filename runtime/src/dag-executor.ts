@@ -56,7 +56,7 @@ import { chooseFence } from "./terrain";
 import { shortFn } from "./interact-view";
 import { containerFreeWeight, isPrescriptionGlasses, isFluidContainer, isFloorContainer, isUsableBandage, isVehicleContainer } from "./items";
 import { LiveMonitor, snapshotOf, type LiveEvent } from "./live-monitor";
-import { bleedingParts, inSafehouse, isShutOut, isWalledOff, untreatedWounds, zombiesWithin } from "./world";
+import { bleedingParts, bodyPartName, inSafehouse, isShutOut, isWalledOff, medicalWork, untreatedWounds, zombiesWithin, type MedicalWork } from "./world";
 
 export const DEFAULT_PLAN_POLL_MS = 250;
 
@@ -73,6 +73,22 @@ export interface PlanWake {
   dmn?: DmnAction;
 }
 
+/** One finished plan step, as the daemon's anomaly watch sees it (the plan's own vocabulary). */
+export interface PlanNodeEnd {
+  plan: string;
+  nodeId: string;
+  label: string;
+  /** 1-based position in the plan. */
+  step: number;
+  nodes: number;
+  action: DagAction["type"];
+  /** `ok` only when the step did what it was written for. */
+  ok: boolean;
+  event: DagEvent;
+  note: string;
+  source: "result" | "live";
+}
+
 export interface DagExecutorDeps {
   bridge: BridgeApi;
   /** Woken with everything it needs to re-plan: the step it stopped at, the event, and what the body is doing. */
@@ -82,6 +98,8 @@ export interface DagExecutorDeps {
   pollMs?: number;
   onKill?: (kind: "solo" | "crowded") => void;
   onNote?: (text: string) => void;
+  /** Every plan step that finished, for the daemon's unattended anomaly watch (`anomaly-watch.ts`); a throw here never breaks a plan. */
+  onPlanNode?: (end: PlanNodeEnd) => void;
   /** Whether the character stands in its registered safehouse (the tidy-home DMN only puts loot away there). */
   inSafehouse?: (state: PlayerState) => boolean;
   /** The registered safehouse (`go_home` walks there). */
@@ -127,6 +145,30 @@ export function isDressingStep(step: DagAction): boolean {
   if (step.type === "interact") return DRESSING_FN.test(step.fn) || (step.label !== undefined && DRESSING_LABEL.test(step.label));
   if (step.type === "craft") return /^Rip(Clothing|Sheets)/i.test(step.recipe) || (step.label !== undefined && DRESSING_LABEL.test(step.label));
   return false;
+}
+
+/**
+ * What a finished `/action/bandage` really changed (bridge 0.7.3), in words the thinking layer can act on; null when nothing
+ * did. A shard pulled, a soiled dressing swapped or a healed part's bandage taken off is a success just as much as a wound
+ * dressed: the old rule saw only "fewer unbandaged wounds" and told the model 「伤口没有好转」 after every glass removal.
+ */
+export function describeMedical(before: MedicalWork, after: MedicalWork): string | null {
+  const said: string[] = [];
+  for (const part of before.glass) {
+    if (after.glass.includes(part)) continue;
+    said.push(`拔除了${bodyPartName(part)}的碎玻璃${after.dressed.includes(part) ? "，换好了干净绷带" : ""}`);
+  }
+  for (const part of before.dirty) {
+    if (after.dirty.includes(part)) continue;
+    said.push(`换掉了${bodyPartName(part)}的脏绷带`);
+  }
+  for (const part of before.healed) {
+    if (after.healed.includes(part)) continue;
+    said.push(`拆掉了${bodyPartName(part)}已经长好的旧绷带`);
+  }
+  if (after.wounds < before.wounds) said.push(`包好了 ${before.wounds - after.wounds} 处伤口`);
+  else if (after.bleeding < before.bleeding) said.push(`止住了 ${before.bleeding - after.bleeding} 处出血`);
+  return said.length > 0 ? said.join("，") : null;
 }
 
 const CARRIED = "inventory";
@@ -221,6 +263,8 @@ const NAV_FAIL_WORDS: Record<string, string> = {
   timeout: "走了很久还没走到",
   aborted_zombie: "旁边有僵尸太近，走路中止了",
   bleed_new: "走路时身上新添了伤、开始流血，已经停下，要先脱身止血",
+  // bridge 0.7.3: nothing bit the character — this is the same body losing health on its own
+  health_drop: "走路途中血量一直往下掉（没有新伤口）：多半是扎了碎玻璃、绷带脏了失效、生病或超重",
   blocked_by_zombies: "前面（或身边）有僵尸逼近，已经停下，没往尸群里走",
   stalled: "半路被卡在一个路点上过不去",
   stuck: "原地没挪动，前面多半被堵死了",
@@ -610,6 +654,24 @@ export class DagExecutor {
         this.states[node.id] = handedBack && outcome.event !== "ok" && outcome.finished !== true ? "current" : "done";
         this.hitEvent = outcome.event;
         this.log("plan_node_done", { id: node.id, event: outcome.event, note: outcome.note, source: outcome.source });
+        // the daemon's unattended anomaly watch sees every finished step (a plan that keeps dying on its first step is a
+        // fact no single wake shows); a throw in the observer is logged, never carried into the plan loop
+        try {
+          this.deps.onPlanNode?.({
+            plan: plan.title,
+            nodeId: node.id,
+            label: node.label,
+            step: plan.nodes.indexOf(node) + 1,
+            nodes: plan.nodes.length,
+            action: node.action.type,
+            ok: outcome.event === "ok",
+            event: outcome.event,
+            note: outcome.note,
+            source: outcome.source,
+          });
+        } catch (error) {
+          this.log("plan_observer_failed", { error: (error as Error).message });
+        }
         const target = node.branches[outcome.event];
         if (isAskTarget(target)) {
           if (outcome.event === "ok" && plan.nodes.every((candidate) => candidate.action.type === "wait")) {
@@ -1334,7 +1396,7 @@ export class DagExecutor {
       let dressed = false;
       for (let attempt = 0; attempt < 2 && !dressed; attempt++) {
         try {
-          await this.bridge.bandage();
+          await this.bridge.bandage({ emergency: true });
           dressed = true;
         } catch (error) {
           if (notInGame(error)) throw new AbortedError();
@@ -1673,12 +1735,6 @@ export class DagExecutor {
     return inventory ? inventory.items.some((entry) => entry.id === itemId) : null;
   }
 
-  /** The state of the wounds now: true when fewer of them bleed, or fewer are left untreated, than before. */
-  private async woundsEased(before: { bleeding: number; untreated: number }): Promise<boolean> {
-    const now = await this.bridge.state().catch(() => null);
-    return now !== null && (bleedingParts(now).length < before.bleeding || untreatedWounds(now).length < before.untreated);
-  }
-
   /** Waits until the game's action queue is empty and no walk is running (two consecutive idle polls). */
   private async waitIdle(signal: AbortSignal, timeoutMs = 15_000): Promise<boolean> {
     const deadline = this.clock.now() + timeoutMs;
@@ -1786,6 +1842,12 @@ export class DagExecutor {
       case "failed": {
         // the walk was stopped by the cerebellum's own guard (bridge 0.7.0): they are the plan's own events, not a broken route
         if (end.reason === "bleed_new") return { ok: false, event: "bleeding", code: "nav_bleed_new", note: `${words.what}走到半路身上新添了伤、开始流血，已经停下（没有顶着流血接着走）：先脱身再止血` };
+        // bridge 0.7.3: the same body losing health with no new wound is NOT a bite; reported as its own reason so the
+        // thinking layer looks at glass, a soiled dressing, illness or an overload instead of hunting for a wound
+        if (end.reason === "health_drop") {
+          this.log("plan_nav_health_drop", { what: words.what });
+          return { ok: false, event: "blocked", code: "nav_health_drop", note: `${words.what}走到半路血量一直在下降（不是新流血、也没有被咬）：先停下看看是不是扎了碎玻璃、绷带脏了失效、生病或超重，别当成伤口处理` };
+        }
         if (end.reason === "blocked_by_zombies") {
           const near = end.state.pocket?.live ?? end.state.pocket?.standing ?? 2;
           return { ok: false, event: near >= 2 ? "zombie_2plus" : "zombie_1", code: "nav_blocked_by_zombies", note: `${words.what}走到半路前面（或身边）有 ${near >= 2 ? "两只以上" : "一只"}僵尸逼近，已经停下（没往里闯）：换个方向，或先拉开、关门` };
@@ -2202,23 +2264,31 @@ export class DagExecutor {
   private async bandage(signal: AbortSignal): Promise<ActionOutcome> {
     const state = await this.state(signal);
     // first aid only (eating, drinking and the rest are the game's own menu entries now): nothing to dress is not an error
-    const bandage = bleedingParts(state).length > 0 || untreatedWounds(state).length > 0;
+    // the thinking layer's own treatment is the FULL one (bridge 0.7.3): the unbandaged wounds, the glass still in a part, a
+    // dressing gone dirty or dead, and a bandage left over a part that has healed. Nothing to do is still not an error.
+    const before = medicalWork(state);
+    const bandage = before.wounds > 0 || before.glass.length > 0 || before.dirty.length > 0 || before.healed.length > 0;
     const notes: string[] = [];
     let done = 0;
-    // The dressing counts only when the engine finished it AND the wounds really eased (fewer bleeding or fewer left untreated):
-    // an emptied action queue is also what a cancelled bandage looks like.
-    const woundsBefore = { bleeding: bleedingParts(state).length, untreated: untreatedWounds(state).length };
+    // The treatment counts only when the engine finished it AND the body really changed (a shard gone, a dirty dressing
+    // swapped, a healed part's bandage off, a wound dressed): an emptied action queue is also what a cancelled action looks like.
     let cancelled = false;
     const dress = async (): Promise<void> => {
       const since = await this.actionCursor();
-      await this.bridge.bandage();
+      await this.bridge.bandage({ emergency: false });
       const wait = await this.waitActionOutcome(since, signal);
       if (wait.status === "cancelled") {
         cancelled = true;
         notes.push("包扎被游戏取消了（被打断，或没包成）");
       } else if (wait.status === "timeout") notes.push("包扎超时");
-      else if (await this.woundsEased(woundsBefore)) done += 1;
-      else notes.push("包扎的动作做完了，可伤口没有好转");
+      else {
+        const after = await this.bridge.state().catch(() => null);
+        const eased = after === null ? null : describeMedical(before, medicalWork(after));
+        if (eased !== null) {
+          done += 1;
+          notes.push(eased);
+        } else notes.push("包扎的动作做完了，可伤情没有好转（玻璃还在、脏绷带没换，或伤口没包上）");
+      }
     };
     if (bandage) {
       try {
@@ -2255,7 +2325,7 @@ export class DagExecutor {
       }
     }
     if (!bandage) return { ok: true, note: "身上没有要包的伤" };
-    return { ok: done > 0, note: done > 0 ? `包扎好了${notes.length ? `（${notes.join("；")}）` : ""}` : `什么也没做成：${notes.join("；")}`, code: done > 0 ? undefined : cancelled ? "action_cancelled" : "needs_failed" };
+    return { ok: done > 0, note: done > 0 ? notes.join("；") : `什么也没做成：${notes.join("；")}`, code: done > 0 ? undefined : cancelled ? "action_cancelled" : "needs_failed" };
   }
 
   /**

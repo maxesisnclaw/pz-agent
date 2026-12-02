@@ -60,7 +60,23 @@ final class NavGuard {
      * order was adopted.
      */
     static boolean hurt(int bleedingParts, int baseBleeding, float health, float baseHealth) {
-        return bleedingParts > baseBleeding || health < baseHealth - HURT_HEALTH;
+        return hurtReason(bleedingParts, baseBleeding, health, baseHealth) != null;
+    }
+
+    /**
+     * Why the walk has to end, or null (bridge 0.7.3). A new bleeding part is {@code bleed_new}: the character was hurt on the
+     * way. Health going down with no new wound is {@code health_drop}: glass in a part, a soiled dressing, an illness, an
+     * overload — nothing bit the character, and telling the thinking layer it "started bleeding" sent it hunting for a
+     * wound that is not there.
+     */
+    static String hurtReason(int bleedingParts, int baseBleeding, float health, float baseHealth) {
+        if (bleedingParts > baseBleeding) {
+            return "bleed_new";
+        }
+        if (health < baseHealth - HURT_HEALTH) {
+            return "health_drop";
+        }
+        return null;
     }
 
     /** Health lost since the order began that ends a walk even without a new wound. */

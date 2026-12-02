@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AlertLog } from "./alerts";
+import { RuntimeAnomalyWatch, type AnomalyAlert } from "./anomaly-watch";
 import { BilibiliDanmaku, DanmakuInbox, danmakuWakeAllowed } from "./bilibili-danmaku";
 import { MaintainerPing } from "./maintainer-ping";
 import { BridgeClient } from "./bridge-client";
@@ -37,6 +38,8 @@ import { ReflexStore } from "./reflex-script/store";
 import { ReflexSurface } from "./reflex-script/surface";
 import { systemPromptFor } from "./prompt";
 import { TokenCostLedger } from "./token-cost";
+import { isShutOut, medicalWork, weightRatio, zombiesWithin } from "./world";
+import type { PlanNodeEnd } from "./dag-executor";
 
 /** A stable id per install: sent as the configured session header so the endpoint keeps prompt-cache affinity. */
 function stableSessionId(dataDir: string): string {
@@ -179,6 +182,51 @@ export async function startDaemon(config: RuntimeConfig) {
 
   // what this life has learned of the map (entered, searched out, locked, clues, what home holds): thrown away with the life
   const mapLedger = new MapLedger({ file: join(config.dataDir, "map-ledger.json"), generation: () => ledger.generation });
+
+  // Unattended self-check of one life (bridge 0.7.3 / changelog 0.8.4): glass nobody pulled, a treatment that keeps coming
+  // back empty, or plans that keep dying on their first step rings the maintainer doorbell with numbers. It never stops the
+  // stream, never pauses the 4 Hz evolution and never touches the game.
+  const anomalyWatch = new RuntimeAnomalyWatch({ log });
+  /** A standing zombie this close can hit the character (about a bite reach). */
+  const BITE_REACH = 2.4;
+  /** The body as the watch reads it, or null when there is no picture (a menu, a restart). */
+  const bodySample = () => {
+    const state = engine.latestState();
+    if (!state) return null;
+    const work = medicalWork(state);
+    const close = zombiesWithin(state, BITE_REACH).filter((zombie) => zombie.knockedDown !== true && !isShutOut(state, zombie) && zombie.targetsPlayer !== false);
+    return {
+      alive: state.playerDead !== true,
+      health: state.bodyHealth,
+      unbandagedBleeding: state.injuries.filter((injury) => injury.bleeding === true && injury.bandaged !== true).length,
+      wounds: work.wounds,
+      glass: work.glass.length,
+      huntersNear: close.length,
+      weightRatio: weightRatio(state),
+      hunger: state.hunger,
+      thirst: state.thirst,
+    };
+  };
+  const fireAnomaly = (alert: AnomalyAlert) => {
+    log("runtime_anomaly_alert", { generation: Math.max(1, ledger.generation), kind: alert.kind, summary: alert.summary, reasons: alert.reasons, numbers: alert.numbers });
+    engine.feed.push("assistant", `现场异常自检：${alert.summary}`, { tag: "system" });
+    maintainerPing.trigger({ senderId: "pz-anomaly", senderName: "PZ 现场异常监控", text: alert.pingText, bypassCooldown: true });
+  };
+  /** Every finished plan step: the stall rule, and the verdict on a `bandage` step. */
+  const observePlanNode = (end: PlanNodeEnd) => {
+    const stalled = anomalyWatch.planEnded({ step: end.step, event: end.event, ok: end.ok, plan: end.plan });
+    if (stalled) fireAnomaly(stalled);
+    if (end.action !== "bandage") return;
+    const sample = bodySample();
+    const failed = anomalyWatch.medicalAction({
+      // a step that found nothing to do, or finished without changing the body, is the loop this rule is for
+      effective: end.ok && !/没有要包的伤|没有好转/.test(end.note),
+      note: end.note,
+      ...(sample ? { body: { bleeding: sample.unbandagedBleeding, glass: sample.glass, health: sample.health } } : {}),
+    });
+    if (failed) fireAnomaly(failed);
+  };
+
   const engine = new L1Engine({
     bridge,
     policy,
@@ -189,6 +237,7 @@ export async function startDaemon(config: RuntimeConfig) {
     reflex: reflexRuntime,
     options: { tickMs: config.tickMs },
     onDeath: (facts) => void handleDeath(facts),
+    onPlanNode: (end) => observePlanNode(end),
   });
   const outbox = new ChatOutbox(bridge, () => engine.actionBlock());
 
@@ -239,6 +288,7 @@ export async function startDaemon(config: RuntimeConfig) {
     log("shutdown_begin");
     server.stop(true);
     clearInterval(obsTimer);
+    clearInterval(anomalyTimer);
     clearInterval(cycleTimer);
     clearInterval(danmakuTimer);
     danmaku.stop();
@@ -262,6 +312,13 @@ export async function startDaemon(config: RuntimeConfig) {
   obs.update({ bridgeReachable: false, inGame: false, gameState: "unknown", loggedOut: false, paused: false });
   engine.onChange(pushScene);
   const obsTimer = setInterval(pushScene, 2_000); // backstop: a manual scene change in OBS is corrected within seconds
+  // the anomaly watch reads the body on its own tick: a health decline needs a minute of samples, 5 s apart is plenty
+  const anomalyTimer = setInterval(() => {
+    const sample = bodySample();
+    if (!sample) return;
+    const alert = anomalyWatch.sample(sample);
+    if (alert) fireAnomaly(alert);
+  }, 5_000);
   obs.start();
 
   // Livehime hands its local RTMP relay over this channel, and tells us when to stop; the module is idle unless PZ_LIVEHIME_IPC=true
@@ -303,6 +360,8 @@ export async function startDaemon(config: RuntimeConfig) {
       engine.beginSession();
       // the new life starts on whatever version is live now (an evolution that finished meanwhile is already in), with a clean `mem`
       reflexRuntime.newLife();
+      // a new life starts the anomaly counts from zero (the cooldowns stay: a fresh body is no reason to ring again)
+      anomalyWatch.reset();
       log("generation_brain_started", { generation: state.generation });
     },
   };
@@ -381,6 +440,7 @@ export async function startDaemon(config: RuntimeConfig) {
     danmaku: { status: () => danmaku.status(), reply: () => inbox.currentReply() },
     maintainerPing: () => maintainerPing.status(),
     evolutionMonitor: () => evolutionMonitorStatus(ledger.runs(), ledger.monitorState()),
+    anomalyWatch: () => anomalyWatch.status(),
     reflex: reflexSurface,
     changelog: loadChangelog(undefined, Date.now(), log),
     log,

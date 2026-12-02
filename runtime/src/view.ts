@@ -6,7 +6,7 @@ import { FOCUS_LABELS, type Policy, type StrategyField } from "./policy";
 import { CARRY_LIMIT_RATIO } from "./opportunistic";
 import { plainWords } from "./plain";
 import type { TaskKind } from "./skills/context";
-import { distance2d, gameDayOf, inSafehouse, round, weightRatio } from "./world";
+import { bodyPartName, distance2d, gameDayOf, inSafehouse, round, weightRatio } from "./world";
 
 /** What the owner sees in the header: one of three states (plus "not in game" while the client is on a menu). */
 export type RunState = "active" | "paused" | "logged_out" | "offline";
@@ -32,26 +32,6 @@ const ROOM_NAMES: Record<string, string> = {
   storage: "储藏室",
   office: "办公室",
   shed: "棚屋",
-};
-
-const PART_NAMES: Record<string, string> = {
-  Hand_L: "左手",
-  Hand_R: "右手",
-  ForeArm_L: "左前臂",
-  ForeArm_R: "右前臂",
-  UpperArm_L: "左上臂",
-  UpperArm_R: "右上臂",
-  Torso_Upper: "上身",
-  Torso_Lower: "腹部",
-  Head: "头部",
-  Neck: "脖子",
-  Groin: "胯部",
-  UpperLeg_L: "左大腿",
-  UpperLeg_R: "右大腿",
-  LowerLeg_L: "左小腿",
-  LowerLeg_R: "右小腿",
-  Foot_L: "左脚",
-  Foot_R: "右脚",
 };
 
 const COMPASS = ["东", "东南", "南", "西南", "西", "西北", "北", "东北"] as const;
@@ -89,10 +69,15 @@ export function injuryLines(injuries: InjuryEntry[]): string[] {
       injury.cut ? "割伤" : null,
       injury.scratched ? "擦伤" : null,
       injury.burnt ? "烧伤" : null,
+      // bridge 0.7.3: a shard the character can feel but the wound alone never showed, and a fracture with or without its splint
+      injury.haveGlass ? "嵌着碎玻璃" : null,
+      injury.fractured ? (injury.splint ? "骨折（已打夹板）" : "骨折（没打夹板）") : null,
       injury.infected ? "感染" : null,
     ].filter((kind): kind is string => kind !== null);
     if (kinds.length === 0) continue;
-    lines.push(`${PART_NAMES[injury.part] ?? injury.part}${kinds.join("、")}${injury.bandaged ? "（已包扎）" : "（未包扎）"}`);
+    // the dressing word is about a wound being covered; one that has gone bad says so in plain words
+    const dressing = injury.bandaged !== true ? "（未包扎）" : injury.bandageDirty === true || (injury.bandageLife ?? 1) <= 0 ? "（绷带该换了）" : "（已包扎）";
+    lines.push(`${bodyPartName(injury.part)}${kinds.join("、")}${dressing}`);
   }
   return lines;
 }

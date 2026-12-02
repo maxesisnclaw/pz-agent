@@ -313,6 +313,13 @@ public final class PureLogicTest {
         check(!NavGuard.hurt(1, 1, 99f, 100f), "the same wounds as at the start: no new reason");
         check(NavGuard.hurt(1, 1, 90f, 100f), "ten health lost since the start ends the walk even without a new wound");
         check(!NavGuard.hurt(0, 0, 100f, 100f), "a healthy walk is left alone");
+        // 0.7.3: the reason is named, so a bare health drop is not reported as a new wound
+        check("bleed_new".equals(NavGuard.hurtReason(2, 1, 100f, 100f)), "a new bleeding part is named bleed_new");
+        check("bleed_new".equals(NavGuard.hurtReason(1, 0, 80f, 100f)), "a new wound wins over the health it cost");
+        check("health_drop".equals(NavGuard.hurtReason(1, 1, 90f, 100f)), "health falling with the same wounds is health_drop, not bleed_new");
+        check("health_drop".equals(NavGuard.hurtReason(0, 0, 94.5f, 100f)), "5.5 health lost with no wound at all is health_drop");
+        check(NavGuard.hurtReason(0, 0, 96.5f, 100f) == null, "3.5 health lost is inside the guard's slack: no reason at all");
+        check(NavGuard.hurtReason(1, 1, 100f, 100f) == null, "nothing new and full health: null");
     }
 
     /**

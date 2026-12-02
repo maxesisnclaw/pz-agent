@@ -153,6 +153,12 @@ public final class StateReport {
                         "stitched", part.stitched(),
                         "bandaged", part.bandaged(),
                         "bandageLife", Round.two(part.getBandageLife()),
+                        // bridge 0.7.3: what a bandage alone does not show — a shard still in the part, a fracture, a
+                        // splint, and a dressing that has gone dirty (its life ran out or it was soaked)
+                        "haveGlass", part.haveGlass(),
+                        "fractured", part.getFractureTime() > 0f,
+                        "splint", part.isSplint(),
+                        "bandageDirty", part.isBandageDirty(),
                         "pain", Round.two(part.getPain()),
                         "health", Round.two(part.getHealth())));
             }
@@ -161,8 +167,11 @@ public final class StateReport {
     }
 
     public static boolean hasCondition(BodyPart part) {
+        // bridge 0.7.3: glass, a fracture or a splint outlives the dressing — a part whose bandage came off and whose
+        // surface wounds healed would otherwise never be reported again, and the shard in it never treated
         return part.bleeding() || part.scratched() || part.isCut() || part.deepWounded() || part.bitten()
-                || part.isBurnt() || part.bandaged() || part.IsInfected() || part.stitched();
+                || part.isBurnt() || part.bandaged() || part.IsInfected() || part.stitched()
+                || part.haveGlass() || part.getFractureTime() > 0f || part.isSplint();
     }
 
     private static Map<String, Object> gameTime() {

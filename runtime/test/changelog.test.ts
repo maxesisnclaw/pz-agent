@@ -16,12 +16,16 @@ const bodyOf = (html: string) => /<body[^>]*>([\s\S]*)<\/body>/.exec(html)![1]!.
 describe("changelog.json: the release notes in the viewer's words", () => {
   const view = loadChangelog(DEFAULT_CHANGELOG_FILE, 1_000)!;
 
-  test("the newest release is v0.8.3 with two big lines, and the card recaps v0.8.2 (the reflex baseline release)", () => {
-    expect(view.version).toBe("v0.8.3");
+  test("the newest release is v0.8.4 (the fuller medical treatment and the self-check), and the card recaps v0.8.3", () => {
+    expect(view.version).toBe("v0.8.4");
     expect(view.date).toBe("12/02");
-    expect(view.items).toEqual(["新增跨代存活与发展监控：连续几代活得越来越短或发展停滞时，自动通知维护排查", "监控只在门铃上提醒，不会自动暂停应急反应的进化"]);
-    expect(view.items).toHaveLength(2);
-    expect(view.prev).toEqual({ version: "v0.8.2", summary: "修好近身僵尸漏看导致的瞎包扎，应急反应回到干净基线，只在多代同因时才改" });
+    expect(view.items).toEqual([
+      "身上扎了碎玻璃会自己拆绷带拔出来再包好，脏了失效的绷带会换成新的",
+      "长好的伤口上的旧绷带会拆掉；走路掉血时先分清是又受伤还是慢性掉血",
+      "没人看直播时，现场出异常会自己发一条数字提醒给维护，直播不中断",
+    ]);
+    expect(view.items).toHaveLength(3);
+    expect(view.prev).toEqual({ version: "v0.8.3", summary: "活得越来越短或发展停滞时会叫维护来看，不打断应急反应的进化" });
     expect(view.startedAt).toBe(1_000);
   });
 

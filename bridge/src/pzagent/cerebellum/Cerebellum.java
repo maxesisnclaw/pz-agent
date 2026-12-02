@@ -421,8 +421,10 @@ public final class Cerebellum {
     }
 
     /**
-     * The two guards of a navigation order, run before every step of it. Fresh bleeding (or a real loss of health) since the order was
-     * adopted ends the walk at once as {@code bleed_new}: gen 30 walked eleven seconds into a house with a bitten neck losing 3.7 hp/s.
+     * The two guards of a navigation order, run before every step of it. Fresh bleeding since the order was adopted ends the
+     * walk at once as {@code bleed_new}: gen 30 walked eleven seconds into a house with a bitten neck losing 3.7 hp/s. Health
+     * lost with no new wound ends it as {@code health_drop} (bridge 0.7.3: nothing bit the character — glass, a soiled
+     * dressing, an illness or an overload - so the thinking layer is not sent hunting for a bite).
      * Two standing zombies within 4 tiles (ahead of the walk or closing in), or one within 2.2, end it as {@code blocked_by_zombies}:
      * gen 31 walked into a pack of seven with 4, 5 and 5-7 of them in view on the way. Only zombies the character can be reached by
      * are in {@link Threats} (walled-off ones and other floors are not), so a zombie behind the wall of the safehouse never trips it.
@@ -432,11 +434,15 @@ public final class Cerebellum {
         if (navBleedGuard && frame % 3 == 0) {
             int bleeding = Combat.bleedingParts(player);
             float hp = player.getBodyDamage().getOverallBodyHealth();
-            if (NavGuard.hurt(bleeding, navBleedBase, hp, navHealthBase)) {
+            // 0.7.3: a new wound and health going down with no new wound are two different reasons, and the navigation end
+            // reason says which (the thinking layer no longer hunts for a bite that never happened)
+            String why = NavGuard.hurtReason(bleeding, navBleedBase, hp, navHealthBase);
+            if (why != null) {
                 navInterrupts++;
-                tel.event(frame, "bleed_new", "navigate/" + intent.stance + ": bleeding/bitten parts " + navBleedBase + " -> " + bleeding
-                        + ", health " + Math.round(navHealthBase) + " -> " + Math.round(hp) + ": walk interrupted");
-                return "bleed_new";
+                tel.event(frame, why, "navigate/" + intent.stance + ": bleeding/bitten parts " + navBleedBase + " -> " + bleeding
+                        + ", health " + Math.round(navHealthBase) + " -> " + Math.round(hp)
+                        + ("health_drop".equals(why) ? ": health fell with no new wound, walk interrupted" : ": walk interrupted"));
+                return why;
             }
         }
         if (navThreatGuard && threats.n > 0 && nav.active()) {
@@ -679,7 +685,7 @@ public final class Cerebellum {
 
     public Map<String, Object> stateJson() {
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("version", "0.7.2");
+        out.put("version", "0.7.3");
         out.put("installed", comp != null);
         out.put("armed", comp != null && comp.hand.armed);
         out.put("faulted", permanentFault);

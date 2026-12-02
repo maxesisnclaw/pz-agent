@@ -70,6 +70,8 @@ export interface EngineDeps {
   shift?: ShiftTracker;
   /** Called once per death with the generation's final numbers, the last minute of telemetry and the recent actions. */
   onDeath?: (facts: DeathFacts) => void | Promise<void>;
+  /** Every plan step that finished (the daemon's unattended anomaly watch); optional. */
+  onPlanNode?: (end: import("./dag-executor").PlanNodeEnd) => void;
   /** The 4 Hz script engine the plan executor runs (reflex / dmn); an in-memory one on the factory script when none is given. */
   reflex?: import("./reflex-script/runtime").ReflexRuntime;
 }
@@ -218,6 +220,7 @@ export class L1Engine {
       ...(this.options.body ? { body: this.options.body } : {}),
       ...(deps.reflex ? { reflex: deps.reflex } : {}),
       onNote: (text) => this.feed.push("assistant", text, { tag: "task" }),
+      onPlanNode: (end) => this.deps.onPlanNode?.(end),
     });
   }
 
