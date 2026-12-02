@@ -143,10 +143,11 @@ function reflex(snap, mem) {
   var engageOk = healthy && snap.fatigue < 0.6 && !snap.overweight;
   var armed = !snap.weaponBroken || snap.hasSpareWeapon;
 
-  // 0. 站桩交互（翻柜子/看书/洗衣/睡觉）时背后有怪：先拉距，绝不背对僵尸翻箱。
-  //    包扎和换武器这种短动作不打断（小脑贴身时会自己收手），其余持续中的动作都按站桩算。
+  // 0. 站桩交互（翻柜子/存物/看书/洗衣/制作/睡觉）时背后有怪：先拉距，绝不背对僵尸翻箱。
+  //    关门、翻窗、包扎、等待不在此列（各自有专门规则），正在包扎/换武也不打断。
+  var deskStance = snap.planStance === "" || snap.planStance === "loot_nearby" || snap.planStance === "store_loot" || snap.planStance === "interact" || snap.planStance === "craft" || snap.planStance === "sleep";
   var busyShort = snap.busy && (snap.bleeding > 0 || (snap.weaponBroken && snap.hasSpareWeapon));
-  if ((snap.planKind === "interact" || snap.busy) && !busyShort && deskThreat(snap)) return peel(snap, mem, threats);
+  if (((snap.planKind === "interact" && deskStance) || (snap.busy && snap.planKind === "waiting_plan")) && !busyShort && deskThreat(snap)) return peel(snap, mem, threats);
   if (snap.busy) return null;                               // 正在包扎/换武：别打断（驱动层自己遇咬会收手）
 
   // 1. 流血且有绷带：先拉开再包，绝不贪刀

@@ -1296,8 +1296,9 @@ export class DagExecutor {
           }
         }
         // The 4 Hz script's own watch over the step: a non-null answer pre-empts it the way a live event does.
+        // A short step that `hold_and_finish` explicitly kept running (like a 200 ms wear) is only cut by fresh bleeding.
         const guarded = await this.reflexGuard(node, generation, signal);
-        if (guarded) {
+        if (guarded && (held === null || guarded.event === "bleeding")) {
           await this.interrupt(abort);
           return { event: guarded.event, source: "live", note: guarded.note, noteOverride: guarded.note, whileOverride: guarded.whileLabel };
         }
