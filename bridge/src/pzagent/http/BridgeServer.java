@@ -26,7 +26,7 @@ public final class BridgeServer {
 
     public BridgeServer(int port) throws IOException {
         server = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 32);
-        server.setExecutor(Executors.newFixedThreadPool(4, runnable -> {
+        server.setExecutor(Executors.newFixedThreadPool(8, runnable -> {
             Thread thread = new Thread(runnable, "pz-agent-http");
             thread.setDaemon(true);
             return thread;

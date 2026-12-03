@@ -131,6 +131,7 @@ public final class Cerebellum {
             }
             if (installedFor != player) {
                 comp = null;
+                resetSessionCounters();
             }
             if (wantInstalled && !permanentFault && comp == null) {
                 install(player);
@@ -365,6 +366,7 @@ public final class Cerebellum {
         }
         if (player.isDead()) {
             releaseHand(h, "dead");
+            resetSessionCounters();
             return;
         }
         if (t0 > leaseUntilNs) {
@@ -625,6 +627,15 @@ public final class Cerebellum {
         }
     }
 
+    private void resetSessionCounters() {
+        navInterrupts = 0;
+        humanTakeovers = 0;
+        navDetours = 0;
+        navDetourActive = false;
+        navDetourMode = "";
+        navDetourCalmFrames = 0;
+    }
+
     /** Between frames (HTTP job on the main thread): drop the hand without waiting for the next frameStep. */
     private void releaseOnMain(String reason) {
         if (comp != null) {
@@ -778,7 +789,7 @@ public final class Cerebellum {
 
     public Map<String, Object> stateJson() {
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("version", "0.7.9");
+        out.put("version", "0.7.10");
         out.put("installed", comp != null);
         out.put("armed", comp != null && comp.hand.armed);
         out.put("faulted", permanentFault);

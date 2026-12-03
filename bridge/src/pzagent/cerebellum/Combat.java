@@ -114,6 +114,9 @@ final class Combat {
     private boolean peelHasDir;
     private float peelStartX;
     private float peelStartY;
+    private float peelPrevX;
+    private float peelPrevY;
+    private float peelPathTravelled;
     private float calmSince;
 
     // ---- peel_retreat: self-defence, the way out of a building, the going-nowhere watch ----
@@ -314,6 +317,9 @@ final class Combat {
             }
             peelStartX = player.getX();
             peelStartY = player.getY();
+            peelPrevX = peelStartX;
+            peelPrevY = peelStartY;
+            peelPathTravelled = 0f;
         }
         fused = false;
         fuseReason = "";
@@ -1330,6 +1336,9 @@ final class Combat {
             }
         }
         float travelled = (float) Math.hypot(px - peelStartX, py - peelStartY);
+        peelPathTravelled += (float) Math.hypot(px - peelPrevX, py - peelPrevY);
+        peelPrevX = px;
+        peelPrevY = py;
         if (calm) {
             if (calmSince == 0f) {
                 calmRef = t.nearestAny;
@@ -1339,7 +1348,7 @@ final class Combat {
         } else {
             calmSince = 0f;
         }
-        if (stance == PEEL && Tactics.peelFinished(travelled, peelDistance, calmSince, t.n, indoors)) {
+        if (stance == PEEL && Tactics.peelFinished(travelled, peelPathTravelled, peelDistance, calmSince, t.n, indoors, t.nearestAny)) {
             h.clear();
             tel.event(frame, "peeled", "travelled " + round2(travelled) + " tiles, calm " + round2(calmSince) + " s");
             peelDone = true;

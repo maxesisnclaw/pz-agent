@@ -519,13 +519,16 @@ public final class PureLogicTest {
         check(NavHazard.noRun(false, false, false, false, true), "a tree as the next waypoint: never run");
     }
 
-    /** Bridge 0.7.8: small-room/zero-threat peel exit + smooth outdoor lateral steering + onThreat defaults. */
+    /** Bridge 0.7.10: small-room/zero-threat peel exit + outdoor max-distance cap + smooth outdoor lateral steering + onThreat defaults. */
     private static void peelFinishedAndNavSteering() {
-        check(!Tactics.peelFinished(1.0f, 18f, 2.0f, 2, false), "outdoors with 2 zombies under 3 tiles: keep peeling");
-        check(Tactics.peelFinished(3.2f, 18f, 2.0f, 2, false), "outdoors calm > PEEL_CALM_SECONDS and >3 tiles: done");
-        check(Tactics.peelFinished(0.4f, 18f, 2.0f, 0, true), "small upper-floor bedroom with 0 reachable zombies: exits calmly without pacing");
-        check(Tactics.peelFinished(1.2f, 18f, 3.2f, 1, true), "indoors enclosed and calm for PEEL_CALM_SECONDS + 1.5s: exits cleanly");
-        check(!Tactics.peelFinished(1.2f, 18f, 2.0f, 1, true), "indoors with 1 zombie and calm just 2s: wait full indoor grace");
+        check(!Tactics.peelFinished(1.0f, 1.0f, 18f, 2.0f, 2, false, 4.0f), "outdoors with 2 zombies under 3 tiles: keep peeling");
+        check(Tactics.peelFinished(3.2f, 3.2f, 18f, 2.0f, 2, false, 7.0f), "outdoors calm > PEEL_CALM_SECONDS and >3 tiles: done");
+        check(Tactics.peelFinished(0.4f, 0.4f, 18f, 2.0f, 0, true, Float.POSITIVE_INFINITY), "small upper-floor bedroom with 0 reachable zombies: exits calmly without pacing");
+        check(Tactics.peelFinished(1.2f, 1.2f, 18f, 3.2f, 1, true, 5.0f), "indoors enclosed and calm for PEEL_CALM_SECONDS + 1.5s: exits cleanly");
+        check(!Tactics.peelFinished(1.2f, 1.2f, 18f, 2.0f, 1, true, 5.0f), "indoors with 1 zombie and calm just 2s: wait full indoor grace");
+        check(Tactics.peelFinished(10.0f, 32.4f, 18f, 0.0f, 2, false, 3.5f), "outdoors path >= max(1.8*18, 18+12)=32.4 and nearest > 3.0m: cap peel and yield to L2");
+        check(!Tactics.peelFinished(10.0f, 40.0f, 18f, 0.0f, 2, false, 2.5f), "outdoors path >= cap but zombie within 3.0m: do not end peel in bite range");
+        check(!Tactics.peelFinished(10.0f, 40.0f, 18f, 0.0f, 2, true, 5.0f), "indoors does not trigger outdoor path cap early");
 
         check("stop".equals(NavGuard.normalizeOnThreat("", "head")), "HEAD defaults to stop");
         check("stop".equals(NavGuard.normalizeOnThreat("", "goto")), "GOTO defaults to stop");

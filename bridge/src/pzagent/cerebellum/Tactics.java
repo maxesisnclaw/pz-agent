@@ -24,12 +24,18 @@ final class Tactics {
     /** A fallen zombie within this distance is work for the fight (the harvest ignores farther ones). */
     static final float WORK_RANGE = 4.5f;
     /**
-     * Bridge 0.7.8: peel_retreat completion rule. In a small upper-floor room a straight displacement of 3 tiles
+     * Bridge 0.7.10: peel_retreat completion rule. In a small upper-floor room a straight displacement of 3 tiles
      * is unreachable even when zero zombies remain; staying calm with zero reachable threats (or enclosed indoors
-     * past PEEL_CALM_SECONDS + 1.5 s) completes cleanly instead of pacing forever.
+     * past PEEL_CALM_SECONDS + 1.5 s) completes cleanly instead of pacing forever. Outdoors, also cap total straight/path
+     * displacement at max(1.8 * peelDistance, peelDistance + 12) when no reachable zombie is within 3.0 tiles.
      */
-    static boolean peelFinished(float travelled, float peelDistance, float calmSince, int reachableZombies, boolean indoors) {
+    static boolean peelFinished(float travelled, float pathTravelled, float peelDistance, float calmSince,
+            int reachableZombies, boolean indoors, float nearestReachable) {
         if (travelled > peelDistance) {
+            return true;
+        }
+        if (!indoors && Math.max(travelled, pathTravelled) >= Math.max(peelDistance * 1.8f, peelDistance + 12f)
+                && nearestReachable > 3.0f) {
             return true;
         }
         if (calmSince > PEEL_CALM_SECONDS && (travelled > 3f || reachableZombies == 0)) {
