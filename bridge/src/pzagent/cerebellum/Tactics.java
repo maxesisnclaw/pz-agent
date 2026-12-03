@@ -23,6 +23,21 @@ final class Tactics {
     static final float LIVE_RANGE = 9f;
     /** A fallen zombie within this distance is work for the fight (the harvest ignores farther ones). */
     static final float WORK_RANGE = 4.5f;
+    /**
+     * Bridge 0.7.8: peel_retreat completion rule. In a small upper-floor room a straight displacement of 3 tiles
+     * is unreachable even when zero zombies remain; staying calm with zero reachable threats (or enclosed indoors
+     * past PEEL_CALM_SECONDS + 1.5 s) completes cleanly instead of pacing forever.
+     */
+    static boolean peelFinished(float travelled, float peelDistance, float calmSince, int reachableZombies, boolean indoors) {
+        if (travelled > peelDistance) {
+            return true;
+        }
+        if (calmSince > PEEL_CALM_SECONDS && (travelled > 3f || reachableZombies == 0)) {
+            return true;
+        }
+        return indoors && calmSince > PEEL_CALM_SECONDS + 1.5f;
+    }
+
     /** A standing zombie this close (and connected) is shoved before the retreat goes on. */
     static final float GUARD_GAP = 1.15f;
     /** Net movement under this in three seconds with zombies closing in = trapped. */

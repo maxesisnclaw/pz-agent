@@ -1339,7 +1339,7 @@ final class Combat {
         } else {
             calmSince = 0f;
         }
-        if (stance == PEEL && (travelled > peelDistance || (calmSince > Tactics.PEEL_CALM_SECONDS && travelled > 3f))) {
+        if (stance == PEEL && Tactics.peelFinished(travelled, peelDistance, calmSince, t.n, indoors)) {
             h.clear();
             tel.event(frame, "peeled", "travelled " + round2(travelled) + " tiles, calm " + round2(calmSince) + " s");
             peelDone = true;

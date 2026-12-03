@@ -1341,7 +1341,27 @@ final class Navigator {
         if (!MOVING.equals(status)) {
             return;
         }
-        hand.setWorldMove(wx - px, wy - py);
+        float moveDx = wx - px;
+        float moveDy = wy - py;
+        if (threats.n > 0 && !stairsAhead() && !pathTight[idx] && player.getCurrentSquare() != null && player.getCurrentSquare().getRoom() == null) {
+            float[] steered = new float[2];
+            if (NavGuard.steerVector(px, py, moveDx, moveDy, threats.n, threats.x, threats.y, threats.dist,
+                    threats.prone, threats.window, threats.climbing, steered)) {
+                float sLen = (float) Math.hypot(steered[0], steered[1]);
+                if (sLen > 1e-3f) {
+                    IsoCell cell = IsoWorld.instance == null ? null : IsoWorld.instance.currentCell;
+                    IsoGridSquare here = player.getCurrentSquare();
+                    int probeX = (int) Math.floor(px + steered[0] / sLen);
+                    int probeY = (int) Math.floor(py + steered[1] / sLen);
+                    IsoGridSquare probeSq = cell == null ? null : squareAt(cell, probeX, probeY, here.getZ());
+                    if (probeSq != null && (probeSq == here || Edges.classify(here, probeSq, player) == Edges.OPEN)) {
+                        moveDx = steered[0];
+                        moveDy = steered[1];
+                    }
+                }
+            }
+        }
+        hand.setWorldMove(moveDx, moveDy);
         // 0.7.4: never run in a bush or among trees (the branches cut): walk through, run only on open ground
         hand.run = run && straightAhead(px, py) && !stairsAhead() && !noRunHere(player);
     }

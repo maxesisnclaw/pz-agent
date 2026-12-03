@@ -91,6 +91,12 @@ public final class Cerebellum {
     // ---- navigation guards (soak-v2-final gens 30 and 31) ----
     private boolean navBleedGuard = true;
     private boolean navThreatGuard = true;
+    private String navOnThreat = NavGuard.ON_THREAT_STOP;
+    private int navMaxDetours = 3;
+    private boolean navDetourActive;
+    private String navDetourMode = "";
+    private int navDetours;
+    private int navDetourCalmFrames;
     private int navBleedBase;
     private float navHealthBase;
     private final float[] navCos = new float[Threats.MAX];
@@ -391,17 +397,76 @@ public final class Cerebellum {
                 }
             }
             case Intent.NAVIGATE -> {
-                h.clear();
-                String stop = navGuard(player, frame);
-                if (stop != null) {
-                    nav.interrupt(stop);
+                if (navDetourActive) {
+                    String hurt = navHurtGuard(player, frame);
+                    if (hurt != null) {
+                        navDetourActive = false;
+                        navDetourMode = "";
+                        nav.interrupt(hurt);
+                        tel.event(frame, "nav_" + nav.status, nav.verb + ": " + nav.reason + " " + Json.stringify(nav.describe()));
+                        releaseHand(h, "nav_" + nav.status);
+                    } else {
+                        if (NavGuard.ON_THREAT_FIGHT.equals(navDetourMode) && !canInlineFight(player)) {
+                            navDetourMode = NavGuard.ON_THREAT_EVADE;
+                            combat.peelDone = false;
+                            combat.configure(Intent.inlineCombat(Intent.PEEL_RETREAT, Map.of("distance", 14)), player);
+                            tel.event(frame, "nav_detour_switch", "fight_single -> evade");
+                        }
+                        flags = combat.step(this, player, h, threats, t0, frame, tel, 1f / 60f);
+                        combatSlice = System.nanoTime() - c0;
+                        boolean fightCleared = false;
+                        if (NavGuard.ON_THREAT_FIGHT.equals(navDetourMode)) {
+                            if (threats.standingCount == 0 && threats.nearestAny > 4.0f) {
+                                navDetourCalmFrames++;
+                                fightCleared = navDetourCalmFrames >= 30;
+                            } else {
+                                navDetourCalmFrames = 0;
+                            }
+                        }
+                        if (combat.peelDone || fightCleared) {
+                            combat.peelDone = false;
+                            navDetourActive = false;
+                            navDetourMode = "";
+                            navDetourCalmFrames = 0;
+                            h.clear();
+                            boolean resumed = nav.begin(player, intent, t0);
+                            tel.event(frame, "nav_detour_resume", intent.stance + " resumed=" + resumed + " detours=" + navDetours);
+                            if (!resumed) {
+                                tel.event(frame, "nav_failed", intent.stance + ": " + nav.reason + " " + Json.stringify(nav.describe()));
+                                releaseHand(h, "nav_failed");
+                            }
+                        }
+                    }
                 } else {
-                    nav.step(player, h, threats, t0, tel, frame);
-                }
-                navSlice = System.nanoTime() - c0;
-                if (!nav.active()) {
-                    tel.event(frame, "nav_" + nav.status, nav.verb + ": " + nav.reason + " " + Json.stringify(nav.describe()));
-                    releaseHand(h, "nav_" + nav.status);
+                    h.clear();
+                    String stop = navGuard(player, frame);
+                    if ("blocked_by_zombies".equals(stop) && !NavGuard.ON_THREAT_STOP.equals(navOnThreat) && navDetours < navMaxDetours) {
+                        navDetours++;
+                        navDetourActive = true;
+                        navDetourCalmFrames = 0;
+                        combat.peelDone = false;
+                        if (NavGuard.ON_THREAT_FIGHT.equals(navOnThreat) && canInlineFight(player)) {
+                            navDetourMode = NavGuard.ON_THREAT_FIGHT;
+                            combat.configure(Intent.inlineCombat(Intent.CLEAR_POCKET, Map.of("maxEngaged", 2, "staminaFloor", 0.25)), player);
+                        } else {
+                            navDetourMode = NavGuard.ON_THREAT_EVADE;
+                            combat.configure(Intent.inlineCombat(Intent.PEEL_RETREAT, Map.of("distance", 14)), player);
+                        }
+                        tel.event(frame, "nav_detour_begin", intent.stance + " mode=" + navDetourMode + " #" + navDetours);
+                        flags = combat.step(this, player, h, threats, t0, frame, tel, 1f / 60f);
+                        combatSlice = System.nanoTime() - c0;
+                    } else {
+                        if (stop != null) {
+                            nav.interrupt(stop);
+                        } else {
+                            nav.step(player, h, threats, t0, tel, frame);
+                        }
+                        navSlice = System.nanoTime() - c0;
+                        if (!nav.active()) {
+                            tel.event(frame, "nav_" + nav.status, nav.verb + ": " + nav.reason + " " + Json.stringify(nav.describe()));
+                            releaseHand(h, "nav_" + nav.status);
+                        }
+                    }
                 }
             }
             default -> h.clear();
@@ -430,12 +495,10 @@ public final class Cerebellum {
      * are in {@link Threats} (walled-off ones and other floors are not), so a zombie behind the wall of the safehouse never trips it.
      * Returns the reason, or null.
      */
-    private String navGuard(IsoPlayer player, long frame) {
+    private String navHurtGuard(IsoPlayer player, long frame) {
         if (navBleedGuard && frame % 3 == 0) {
             int bleeding = Combat.bleedingParts(player);
             float hp = player.getBodyDamage().getOverallBodyHealth();
-            // 0.7.3: a new wound and health going down with no new wound are two different reasons, and the navigation end
-            // reason says which (the thinking layer no longer hunts for a bite that never happened)
             String why = NavGuard.hurtReason(bleeding, navBleedBase, hp, navHealthBase);
             if (why != null) {
                 navInterrupts++;
@@ -444,6 +507,30 @@ public final class Cerebellum {
                         + ("health_drop".equals(why) ? ": health fell with no new wound, walk interrupted" : ": walk interrupted"));
                 return why;
             }
+        }
+        return null;
+    }
+
+    private boolean canInlineFight(IsoPlayer player) {
+        if (threats.standingCount != 1) {
+            return false;
+        }
+        float hp = player.getBodyDamage().getOverallBodyHealth();
+        float end = player.getStats().get(zombie.characters.CharacterStat.ENDURANCE);
+        if (hp < 65f || end < 0.30f) {
+            return false;
+        }
+        zombie.inventory.InventoryItem primary = player.getPrimaryHandItem();
+        if (!(primary instanceof zombie.inventory.types.HandWeapon weapon) || weapon.isRanged()) {
+            return false;
+        }
+        return weapon.getCondition() > 0 && weapon.getMaxRange() >= 1.05f && weapon.getMaxDamage() >= 0.8f;
+    }
+
+    private String navGuard(IsoPlayer player, long frame) {
+        String hurt = navHurtGuard(player, frame);
+        if (hurt != null) {
+            return hurt;
         }
         if (navThreatGuard && threats.n > 0 && nav.active()) {
             float px = player.getX();
@@ -511,6 +598,10 @@ public final class Cerebellum {
         aimErrDeg = 0f;
         nav.reset();
         combat.peelDone = false;
+        navDetourActive = false;
+        navDetourMode = "";
+        navDetours = 0;
+        navDetourCalmFrames = 0;
         switch (in.kind) {
             case Intent.COMBAT -> {
                 combat.configure(in, player);
@@ -519,6 +610,8 @@ public final class Cerebellum {
             case Intent.NAVIGATE -> {
                 navBleedGuard = Intent.flag(in.params, "bleedGuard", true);
                 navThreatGuard = Intent.flag(in.params, "threatGuard", true);
+                navOnThreat = NavGuard.normalizeOnThreat(Intent.text(in.params, "onThreat", ""), in.stance);
+                navMaxDetours = (int) Math.max(0, Math.min(8, Intent.num(in.params, "maxDetours", 3)));
                 navBleedBase = Combat.bleedingParts(player);
                 navHealthBase = player.getBodyDamage().getOverallBodyHealth();
                 boolean ok = nav.begin(player, in, nowNs);
@@ -685,7 +778,7 @@ public final class Cerebellum {
 
     public Map<String, Object> stateJson() {
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("version", "0.7.5");
+        out.put("version", "0.7.8");
         out.put("installed", comp != null);
         out.put("armed", comp != null && comp.hand.armed);
         out.put("faulted", permanentFault);
@@ -722,7 +815,8 @@ public final class Cerebellum {
         out.put("pocket", pocket);
         out.put("combat", combat.stats());
         out.put("navigator", nav.describe());
-        out.put("navGuard", Json.obj("bleed", navBleedGuard, "threat", navThreatGuard, "interrupts", navInterrupts));
+        out.put("navGuard", Json.obj("bleed", navBleedGuard, "threat", navThreatGuard, "interrupts", navInterrupts,
+                "onThreat", navOnThreat, "detourActive", navDetourActive, "detourMode", navDetourMode, "detours", navDetours));
         out.put("aimErrDeg", Math.round(aimErrDeg * 10.0) / 10.0);
         out.put("events", tel.eventsSince(Math.max(0, tel.eventSeq() - 24), 24));
         out.put("eventSeq", tel.eventSeq());

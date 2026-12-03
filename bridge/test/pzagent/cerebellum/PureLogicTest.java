@@ -27,6 +27,7 @@ public final class PureLogicTest {
         finalSoakProgressWatch();
         finalSoakNavGuard();
         navHazardGlassAndBush();
+        peelFinishedAndNavSteering();
         finalSoakPeelCalm();
         gen14GuardPace();
         gen14Breakout();
@@ -516,5 +517,35 @@ public final class PureLogicTest {
         check(NavHazard.noRun(false, false, true, false, false), "a tree on this square: never run");
         check(NavHazard.noRun(false, false, false, true, false), "a bush as the next waypoint: never run");
         check(NavHazard.noRun(false, false, false, false, true), "a tree as the next waypoint: never run");
+    }
+
+    /** Bridge 0.7.8: small-room/zero-threat peel exit + smooth outdoor lateral steering + onThreat defaults. */
+    private static void peelFinishedAndNavSteering() {
+        check(!Tactics.peelFinished(1.0f, 18f, 2.0f, 2, false), "outdoors with 2 zombies under 3 tiles: keep peeling");
+        check(Tactics.peelFinished(3.2f, 18f, 2.0f, 2, false), "outdoors calm > PEEL_CALM_SECONDS and >3 tiles: done");
+        check(Tactics.peelFinished(0.4f, 18f, 2.0f, 0, true), "small upper-floor bedroom with 0 reachable zombies: exits calmly without pacing");
+        check(Tactics.peelFinished(1.2f, 18f, 3.2f, 1, true), "indoors enclosed and calm for PEEL_CALM_SECONDS + 1.5s: exits cleanly");
+        check(!Tactics.peelFinished(1.2f, 18f, 2.0f, 1, true), "indoors with 1 zombie and calm just 2s: wait full indoor grace");
+
+        check("evade".equals(NavGuard.normalizeOnThreat("", "head")), "HEAD defaults to smooth inline evade");
+        check("evade".equals(NavGuard.normalizeOnThreat("", "goto")), "GOTO defaults to smooth inline evade");
+        check("stop".equals(NavGuard.normalizeOnThreat("", "enter_building")), "ENTER_BUILDING defaults to stop");
+        check("stop".equals(NavGuard.normalizeOnThreat("", "approach")), "APPROACH defaults to stop");
+        check("fight_single".equals(NavGuard.normalizeOnThreat("fight_single", "head")), "explicit fight_single honored");
+        check("stop".equals(NavGuard.normalizeOnThreat("stop", "head")), "explicit stop honored");
+
+        float[] out = new float[2];
+        boolean steered = NavGuard.steerVector(
+                0f, 0f, 1f, 0f,
+                1, new float[]{3f}, new float[]{1f}, new float[]{(float) Math.hypot(3f, 1f)},
+                new boolean[]{false}, new boolean[]{false}, new boolean[]{false}, out);
+        check(steered, "standing zombie ahead-right triggers smooth lateral steering");
+        check(out[0] > 0f && out[1] < -0.1f, "steers forward-left away from zombie on right");
+
+        boolean ignored = NavGuard.steerVector(
+                0f, 0f, 1f, 0f,
+                2, new float[]{3f, 2.5f}, new float[]{0.5f, -0.5f}, new float[]{3.04f, 2.55f},
+                new boolean[]{true, false}, new boolean[]{false, true}, new boolean[]{false, false}, out);
+        check(!ignored, "prone and behind-window zombies do not deflect steering");
     }
 }

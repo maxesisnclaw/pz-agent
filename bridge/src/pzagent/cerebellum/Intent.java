@@ -85,6 +85,10 @@ public final class Intent {
         return new Intent(seq, kind, stance, anchor, params, ttl);
     }
 
+    static Intent inlineCombat(String stance, Map<String, Object> params) {
+        return new Intent(0L, COMBAT, stance, Map.of(), params == null ? Map.of() : params, DEFAULT_COMBAT_TTL_MS);
+    }
+
     /** Same order, ignoring seq and ttl: a renewal only extends the lease and keeps the running state machine. */
     boolean sameShape(Intent other) {
         return other != null && kind.equals(other.kind) && stance.equals(other.stance)

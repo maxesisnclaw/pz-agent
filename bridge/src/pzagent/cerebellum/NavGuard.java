@@ -81,4 +81,84 @@ final class NavGuard {
 
     /** Health lost since the order began that ends a walk even without a new wound. */
     static final float HURT_HEALTH = 4f;
+
+    static final String ON_THREAT_STOP = "stop";
+    static final String ON_THREAT_EVADE = "evade";
+    static final String ON_THREAT_FIGHT = "fight_single";
+
+    /** Outdoor travel defaults to smooth inline evade; indoor approach/enter/room defaults to stop so callers see room threats. */
+    static String defaultOnThreat(String navStance) {
+        if ("head".equals(navStance) || "goto".equals(navStance)) {
+            return ON_THREAT_EVADE;
+        }
+        return ON_THREAT_STOP;
+    }
+
+    static String normalizeOnThreat(String raw, String navStance) {
+        if (raw == null || raw.isBlank()) {
+            return defaultOnThreat(navStance);
+        }
+        String norm = raw.trim().toLowerCase();
+        if (ON_THREAT_EVADE.equals(norm) || ON_THREAT_FIGHT.equals(norm) || ON_THREAT_STOP.equals(norm)) {
+            return norm;
+        }
+        return defaultOnThreat(navStance);
+    }
+
+    static final float STEER_MAX_DIST = 5.5f;
+    static final float STEER_MIN_DIST = 1.6f;
+
+    /**
+     * Bridge 0.7.8: smooth lateral steering around nearby standing zombies (1.6..5.5 tiles) on open ground,
+     * capped to <= 55 deg from the desired heading so the body glides past stragglers without stopping.
+     * Returns true when a lateral offset was applied into {@code outXY}.
+     */
+    static boolean steerVector(
+            float px, float py, float vx, float vy,
+            int n, float[] zx, float[] zy, float[] dist,
+            boolean[] prone, boolean[] window, boolean[] climbing,
+            float[] outXY) {
+        float vLen = (float) Math.hypot(vx, vy);
+        if (vLen < 1e-3f || n <= 0) {
+            outXY[0] = vx;
+            outXY[1] = vy;
+            return false;
+        }
+        float hx = vx / vLen;
+        float hy = vy / vLen;
+        float perpX = -hy;
+        float perpY = hx;
+
+        float latForce = 0f;
+        for (int i = 0; i < n; i++) {
+            if (prone[i] || (window[i] && !climbing[i])) {
+                continue;
+            }
+            float d = dist[i];
+            if (d > STEER_MAX_DIST || d < 0.05f) {
+                continue;
+            }
+            float rx = zx[i] - px;
+            float ry = zy[i] - py;
+            float fwd = (rx * hx + ry * hy) / d;
+            if (fwd < -0.15f) {
+                continue;
+            }
+            float side = (rx * perpX + ry * perpY) / d;
+            float clamped = Math.max(STEER_MIN_DIST, d);
+            float weight = (STEER_MAX_DIST - clamped) / (STEER_MAX_DIST - STEER_MIN_DIST);
+            float pushSign = side >= 0f ? -1f : 1f;
+            latForce += pushSign * weight * (0.45f + 0.55f * Math.max(0f, fwd));
+        }
+        if (Math.abs(latForce) < 0.05f) {
+            outXY[0] = vx;
+            outXY[1] = vy;
+            return false;
+        }
+        // tan(55 deg) ~= 1.42; cap lateral component so steering never reverses the walk
+        float capped = Math.max(-1.25f, Math.min(1.25f, latForce));
+        outXY[0] = (hx + perpX * capped) * vLen;
+        outXY[1] = (hy + perpY * capped) * vLen;
+        return true;
+    }
 }
