@@ -527,10 +527,11 @@ public final class PureLogicTest {
         check(Tactics.peelFinished(1.2f, 18f, 3.2f, 1, true), "indoors enclosed and calm for PEEL_CALM_SECONDS + 1.5s: exits cleanly");
         check(!Tactics.peelFinished(1.2f, 18f, 2.0f, 1, true), "indoors with 1 zombie and calm just 2s: wait full indoor grace");
 
-        check("evade".equals(NavGuard.normalizeOnThreat("", "head")), "HEAD defaults to smooth inline evade");
-        check("evade".equals(NavGuard.normalizeOnThreat("", "goto")), "GOTO defaults to smooth inline evade");
+        check("stop".equals(NavGuard.normalizeOnThreat("", "head")), "HEAD defaults to stop");
+        check("stop".equals(NavGuard.normalizeOnThreat("", "goto")), "GOTO defaults to stop");
         check("stop".equals(NavGuard.normalizeOnThreat("", "enter_building")), "ENTER_BUILDING defaults to stop");
         check("stop".equals(NavGuard.normalizeOnThreat("", "approach")), "APPROACH defaults to stop");
+        check("evade".equals(NavGuard.normalizeOnThreat("evade", "head")), "explicit evade honored");
         check("fight_single".equals(NavGuard.normalizeOnThreat("fight_single", "head")), "explicit fight_single honored");
         check("stop".equals(NavGuard.normalizeOnThreat("stop", "head")), "explicit stop honored");
 

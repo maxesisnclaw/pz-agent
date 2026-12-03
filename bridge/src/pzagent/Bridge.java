@@ -54,7 +54,7 @@ import java.util.concurrent.Callable;
 
 /** Wires the tick pump, walk supervisor and chat log to the HTTP routes. */
 final class Bridge {
-    static final String VERSION = "0.7.8";
+    static final String VERSION = "0.7.9";
     private static final int CONTAINERS_MAX_RADIUS = 24;
     private static final int BEDS_MAX_RADIUS = 24;
     private static final int BUILDINGS_MAX_RADIUS = 120;

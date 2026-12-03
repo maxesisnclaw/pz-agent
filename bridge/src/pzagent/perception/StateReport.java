@@ -18,12 +18,15 @@ import zombie.inventory.types.InventoryContainer;
 import zombie.iso.BuildingDef;
 import zombie.iso.IsoGridSquare;
 import zombie.iso.IsoWorld;
+import zombie.iso.RoomDef;
 import zombie.network.GameClient;
 import zombie.scripting.objects.ItemBodyLocation;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 
 /** Builds the GET /state document (main thread only). */
 public final class StateReport {
@@ -82,10 +85,29 @@ public final class StateReport {
                 "roomName", square != null && square.getRoom() != null ? square.getRoom().getName() : null,
                 "buildingId", inBuilding ? square.getBuilding().getID() : null,
                 "buildingDefId", def == null ? null : Long.toString(def.getID()),
+                "buildingRooms", buildingRooms(def),
                 "sitting", player.isSitOnGround(),
                 "running", player.isRunning(),
                 "sneaking", player.isSneaking(),
                 "backBag", backBag(player));
+    }
+
+    /** Sorted, deduplicated room names of the current building, or an empty list when outside / unknown. */
+    private static List<String> buildingRooms(BuildingDef def) {
+        if (def == null || def.getRooms() == null) {
+            return List.of();
+        }
+        Set<String> names = new TreeSet<>();
+        for (RoomDef room : def.getRooms()) {
+            if (room == null) {
+                continue;
+            }
+            String name = room.getName();
+            if (name != null && !name.isBlank()) {
+                names.add(name);
+            }
+        }
+        return List.copyOf(names);
     }
 
     /** The backpack worn on the back (the game's own worn-item slot), or null when nothing is worn there. */

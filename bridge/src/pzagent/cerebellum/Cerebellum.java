@@ -778,7 +778,7 @@ public final class Cerebellum {
 
     public Map<String, Object> stateJson() {
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("version", "0.7.8");
+        out.put("version", "0.7.9");
         out.put("installed", comp != null);
         out.put("armed", comp != null && comp.hand.armed);
         out.put("faulted", permanentFault);

@@ -86,11 +86,8 @@ final class NavGuard {
     static final String ON_THREAT_EVADE = "evade";
     static final String ON_THREAT_FIGHT = "fight_single";
 
-    /** Outdoor travel defaults to smooth inline evade; indoor approach/enter/room defaults to stop so callers see room threats. */
+    /** Bridge 0.7.9: all navigation orders default to stop on threat; callers may opt in to evade or fight_single explicitly. */
     static String defaultOnThreat(String navStance) {
-        if ("head".equals(navStance) || "goto".equals(navStance)) {
-            return ON_THREAT_EVADE;
-        }
         return ON_THREAT_STOP;
     }
 
