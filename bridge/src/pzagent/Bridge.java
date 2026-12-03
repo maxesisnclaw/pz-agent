@@ -54,7 +54,7 @@ import java.util.concurrent.Callable;
 
 /** Wires the tick pump, walk supervisor and chat log to the HTTP routes. */
 final class Bridge {
-    static final String VERSION = "0.7.6";
+    static final String VERSION = "0.7.7";
     private static final int CONTAINERS_MAX_RADIUS = 24;
     private static final int BEDS_MAX_RADIUS = 24;
     private static final int BUILDINGS_MAX_RADIUS = 120;
@@ -139,6 +139,7 @@ final class Bridge {
         server.post("/interact/ui_status", request -> onMain(() -> GenericInteract.uiStatus(request)));
         server.post("/craft/start", request -> onPlayer(player -> CraftActions.start(player, request)));
         server.post("/ui/dismiss", request -> onMain(() -> UiWindows.dismiss(request)));
+        server.post("/ui/action", request -> onMain(() -> UiWindows.action(request)));
         server.post("/debug/skip_tos", request -> onMain(DevControls::skipTermsOfService));
         server.post("/debug/connect", request -> onMain(() -> DevControls.connect(request)));
         server.post("/debug/new_singleplayer", request -> onMain(() -> NewGameAction.run(request)));
