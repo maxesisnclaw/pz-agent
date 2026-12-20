@@ -104,3 +104,9 @@ scripts/    编译/启动之外的小工具：OBS 场景集合、OBS 探测、�
 * 遇到打不开的门窗不会砸玻璃，走不通就换一家或者回家。
 
 接口细节见 `docs/bridge-api.md`，内部结构、配置项和控制器路由见 `docs/runtime-architecture.md`。
+
+## 许可与 AI 研究互惠
+
+本项目采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE) 许可，源码公开，但不是标准 MIT 许可。此前按 MIT 发布的版本仍适用原许可，第三方材料仍按各自的条款使用。
+
+我们支持开发者使用本项目训练、评估和改进 AI 模型。Anthropic [宣布限制公众使用新模型开展 LLM 预训练研究](https://www.anthropic.com/news/expanding-safeguards-ai-research)，同时豁免了自己的内部研究模型。出于互惠原则，我们不向 Anthropic 及许可第 2 条所列的其他主体授予使用权。如果 Anthropic 取消这种差别限制，我们会重新考虑这项排除条款。
